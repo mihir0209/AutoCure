@@ -47,6 +47,7 @@ class ReplicationResult(str, Enum):
     DIFFERENT_ERROR = "different_error"
     NO_ERROR = "no_error"
     TIMEOUT = "timeout"
+    REQUEST_FAILED = "request_failed"
 
 
 # ==========================================
@@ -222,6 +223,7 @@ class ErrorReplicationSummary(BaseModel):
     different_error_count: int = 0
     no_error_count: int = 0
     timeout_count: int = 0
+    failed_count: int = 0
     conclusion: str = ""
 
 
@@ -238,7 +240,7 @@ class RootCauseAnalysis(BaseModel):
     error_category: str = "unknown"
     severity: str = "medium"
     affected_components: List[str] = Field(default_factory=list)
-    confidence: float = 0.5
+    confidence: float = Field(default=0.5, ge=0, le=1)
     additional_context: str = ""
     analyzed_at: datetime = Field(default_factory=datetime.now)
     
@@ -277,7 +279,7 @@ class FixProposal(BaseModel):
     suggested_code: str = ""
     explanation: str = "No specific fix available"
     risk_level: str = "medium"  # "low", "medium", "high"
-    confidence: float = 0.0
+    confidence: float = Field(default=0.0, ge=0, le=1)
     side_effects: List[str] = Field(default_factory=list)
     test_cases: List[EdgeTestCase] = Field(default_factory=list)  # Edge tests for this fix
 

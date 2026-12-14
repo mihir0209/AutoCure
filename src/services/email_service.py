@@ -760,7 +760,7 @@ class ReportGenerator:
       <tr><td>Type</td><td><strong>{_esc(error_type)}</strong></td></tr>
       <tr><td>Severity</td><td><span class="badge" style="background:{severity_color};">{severity.upper()}</span></td></tr>
       <tr><td>Location</td><td><code>{_esc(source_file)}:{line_number}</code></td></tr>
-      <tr><td>Confidence</td><td>{confidence:.0%}</td></tr>
+      <tr><td>Initial confidence</td><td>{confidence:.0%}</td></tr>
     </table>
     <div style="background:rgba(248,81,73,.08);padding:12px;border-radius:6px;margin-top:14px;border:1px solid rgba(248,81,73,.2);">
       <strong style="color:var(--red);">Error:</strong> <code>{error_msg}</code>
@@ -806,9 +806,7 @@ class ReportGenerator:
         if not vr:
             return ""
         score = vr.confidence_score
-        total = len(vr.iterations) + 1
-        matching = vr.matching_iterations + 1
-        bar_color = "#3fb950" if score >= 75 else ("#d29922" if score >= 50 else "#f85149")
+        bar_color = "#3fb950" if vr.confidence_met else ("#d29922" if score >= 50 else "#f85149")
 
         iter_items = ""
         for it in vr.iterations[:6]:
@@ -827,10 +825,10 @@ class ReportGenerator:
       <span>Confidence Score</span><strong style="color:{bar_color};">{score:.0f}%</strong>
     </div>
     <div class="progress"><div class="progress-fill" style="width:{score}%;background:{bar_color};"></div></div>
-    <p style="color:var(--fg2);font-size:12px;">Threshold 75% &bull; {matching}/{total} iterations matched</p>
-    <details style="margin-top:12px;border-left:none;padding-left:0;">
+    <p style="color:var(--fg2);font-size:12px;">Threshold {vr.threshold:g}% &bull; {_esc(vr.evidence)}</p>
+    <details {'hidden' if not iter_items else ''} style="margin-top:12px;border-left:none;padding-left:0;">
       <summary style="color:var(--accent);font-weight:600;font-size:14px;">View Iteration Details</summary>
-      <div style="margin-top:8px;">{iter_items or "<p style='color:var(--fg2);'>No iteration data.</p>"}</div>
+      <div style="margin-top:8px;">{iter_items}</div>
     </details>
   </div>"""
 
@@ -959,7 +957,7 @@ class ReportGenerator:
     @classmethod
     def _proposals_section(cls, proposals: List[FixProposal]) -> str:
         if not proposals:
-            return ""
+            return '<div class="card"><h2>Fix Proposals</h2><p>No fix proposal was generated.</p></div>'
         items = ""
         for i, p in enumerate(proposals, 1):
             side_fx = ""
@@ -974,18 +972,12 @@ class ReportGenerator:
             if p.test_cases:
                 test_items = ""
                 for j, tc in enumerate(p.test_cases, 1):
-                    status_icon = '<i class="ph ph-check-circle" style="color:#3fb950;"></i>' if tc.fix_would_pass else '<i class="ph ph-x-circle" style="color:#f85149;"></i>'
-                    fail_icon = '<i class="ph ph-x-circle" style="color:#f85149;"></i>' if tc.original_would_fail else '<i class="ph ph-check-circle" style="color:#3fb950;"></i>'
                     test_items += f"""
           <div style="background:rgba(255,255,255,.03);border:1px solid var(--border);
                       border-radius:6px;padding:12px;margin:6px 0;">
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
               <strong style="color:var(--fg);font-size:13px;">{_esc(tc.test_name or f'Test {j}')}</strong>
-              <div style="font-size:11px;">
-                <span style="color:#f85149;">{fail_icon} Original</span>
-                <span style="margin:0 6px;color:var(--fg2);">|</span>
-                <span style="color:#3fb950;">{status_icon} Fixed</span>
-              </div>
+              <span style="font-size:11px;">Suggested test (not run)</span>
             </div>
             <p style="color:var(--fg2);font-size:12px;margin-bottom:6px;">{_esc(tc.description)}</p>
             {f'<pre style="font-size:12px;line-height:1.4;">{_esc(tc.test_code)}</pre>' if tc.test_code else ''}
@@ -1173,7 +1165,7 @@ class EmailService:
         #    Include the report URL so the user can view it online
         #    Use full absolute URL so email links work correctly
         _cfg = get_config()
-        _host = os.getenv("PUBLIC_URL", f"http://localhost:{_cfg.server.port}")
+        _host = (os.getenv('PUBLIC_URL') or f'http://localhost:{_cfg.server.port}').rstrip('/')
         report_url = f"{_host}/api/v1/reports/{report_id}/view"
 
         email_sent = False
@@ -1309,7 +1301,7 @@ class EmailService:
   <div class="hdr">
     <h1 style="margin:0;font-size:20px;">&#9989; Error Analysis Report</h1>
     <p style="margin:8px 0 0;opacity:.9;font-size:14px;">
-      High Confidence ({confidence_score:.0f}%) &ndash; Fix Proposals Ready</p>
+      High Confidence ({confidence_score:.0f}%)</p>
   </div>
   <div class="cnt">
 
@@ -1317,7 +1309,7 @@ class EmailService:
     <div style="background:#dafbe1;border:1px solid #aceebb;border-radius:6px;padding:14px;margin-bottom:18px;">
       <strong style="color:#1a7f37;">&#9989; Confidence: {confidence_score:.0f}%</strong>
       <p style="margin:4px 0 0;color:#1a7f37;font-size:13px;">
-        Validation confirmed the root cause. Fix proposals are below.</p>
+        {'Review and test the proposed changes before using them.' if proposals else 'No fix proposal was generated.'}</p>
     </div>
 
     <!-- Error Summary -->
@@ -1337,7 +1329,6 @@ class EmailService:
     <!-- Report link (placed early to avoid Gmail clipping) -->
     <div style="text-align:center;margin:18px 0;">
       {f'<a href="{report_url}" style="display:inline-block;padding:12px 28px;background:#0969da;color:#fff;border-radius:6px;text-decoration:none;font-weight:600;font-size:15px;">&#128196; View Full Report Online</a>' if report_url else ''}
-      <p style="color:#57606a;font-size:12px;margin-top:6px;">The full report contains interactive AST visualization, detailed proposals, and more.</p>
     </div>
 
     {self._email_branch_section(branch_info)}
@@ -1419,7 +1410,7 @@ class EmailService:
     <div style="background:#fff8c5;border:1px solid #d4a72c;border-radius:6px;padding:14px;margin-bottom:18px;">
       <strong style="color:#9a6700;">&#9888;&#65039; Low Confidence: {confidence_score:.0f}%</strong>
       <p style="margin:4px 0 0;color:#9a6700;font-size:13px;">
-        Validation iterations were inconsistent. Possible causes are listed instead of fix proposals.</p>
+        The score is below the threshold for fix proposals. Review the analysis manually.</p>
     </div>
 
     <!-- Error Summary -->
@@ -1439,7 +1430,6 @@ class EmailService:
     <!-- Report link (placed early to avoid Gmail clipping) -->
     <div style="text-align:center;margin:18px 0;">
       {f'<a href="{report_url}" style="display:inline-block;padding:12px 28px;background:#9a6700;color:#fff;border-radius:6px;text-decoration:none;font-weight:600;font-size:15px;">&#128196; View Full Report Online</a>' if report_url else ''}
-      <p style="color:#57606a;font-size:12px;margin-top:6px;">The full report has interactive AST visualization and detailed analysis.</p>
     </div>
 
     {validation_html}
@@ -1648,9 +1638,7 @@ class EmailService:
         if not vr:
             return ""
         score = vr.confidence_score
-        total = len(vr.iterations) + 1
-        matching = vr.matching_iterations + 1
-        bar_color = "#1a7f37" if score >= 75 else ("#9a6700" if score >= 50 else "#cf222e")
+        bar_color = "#1a7f37" if vr.confidence_met else ("#9a6700" if score >= 50 else "#cf222e")
 
         iter_items = ""
         for it in vr.iterations[:6]:
@@ -1669,10 +1657,10 @@ class EmailService:
         <span>Confidence Score</span><strong style="color:{bar_color};">{score:.0f}%</strong>
       </div>
       <div class="progress-bar"><div class="progress-fill" style="width:{score}%;background:{bar_color};"></div></div>
-      <p style="color:#57606a;font-size:12px;margin-top:4px;">Threshold 75% &bull; {matching}/{total} matched</p>
-      <details style="border-left:none;padding-left:0;margin-top:12px;">
+      <p style="color:#57606a;font-size:12px;margin-top:4px;">Threshold {vr.threshold:g}% &bull; {_esc(vr.evidence)}</p>
+      <details {'hidden' if not iter_items else ''} style="border-left:none;padding-left:0;margin-top:12px;">
         <summary style="color:#0969da;font-weight:600;font-size:13px;">View Iteration Details</summary>
-        <div style="margin-top:6px;">{iter_items or "<p style='color:#57606a;'>No data.</p>"}</div>
+        <div style="margin-top:6px;">{iter_items}</div>
       </details>
     </div>"""
 
@@ -1814,19 +1802,11 @@ class EmailService:
             if p.test_cases:
                 test_items = ""
                 for j, tc in enumerate(p.test_cases, 1):
-                    orig_color = "#cf222e" if tc.original_would_fail else "#1a7f37"
-                    orig_label = "FAIL" if tc.original_would_fail else "PASS"
-                    fix_color = "#1a7f37" if tc.fix_would_pass else "#cf222e"
-                    fix_label = "PASS" if tc.fix_would_pass else "FAIL"
                     test_items += f"""
               <div style="background:#f6f8fa;border:1px solid #d0d7de;border-radius:6px;padding:10px 12px;margin:6px 0;">
                 <div style="margin-bottom:4px;">
                   <strong style="font-size:13px;color:#24292f;">{_esc(tc.test_name or f'Test {j}')}</strong>
-                  <span style="float:right;font-size:11px;">
-                    <span style="color:{orig_color};font-weight:600;">Original: {orig_label}</span>
-                    &nbsp;|&nbsp;
-                    <span style="color:{fix_color};font-weight:600;">Fixed: {fix_label}</span>
-                  </span>
+                  <span style="float:right;font-size:11px;">Suggested test (not run)</span>
                 </div>
                 <p style="color:#57606a;font-size:12px;margin:4px 0;">{_esc(tc.description)}</p>
                 {f'<pre style="background:#f0f0f0;padding:8px;border-radius:4px;font-size:12px;line-height:1.4;overflow-x:auto;">{_esc(tc.test_code)}</pre>' if tc.test_code else ''}

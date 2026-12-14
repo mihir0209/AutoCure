@@ -42,18 +42,11 @@ from utils.models import (
 )
 from services import (
     get_log_analyzer, get_ast_service, get_ai_analyzer, get_email_service,
-    get_github_service, LogAnalyzer,
+    get_github_service, LogAnalyzer, get_ast_trace_service, get_confidence_validator,
 )
 from database.report_store import get_report_store, REPORTS_DIR, save_html_report
 from database.token_store import get_token_store
 from auth import get_auth_manager
-# Import AST trace and confidence validation services
-try:
-    from services.ast_trace_service import get_ast_trace_service
-    from services.confidence_validator import get_confidence_validator
-except ImportError:
-    get_ast_trace_service = None
-    get_confidence_validator = None
 
 logger = setup_colored_logger("server")
 
@@ -78,7 +71,11 @@ class ConnectionManager:
         self.tasks: set[asyncio.Task] = set()
 
     def schedule(self, coroutine):
-        task = asyncio.create_task(coroutine)
+        try:
+            task = asyncio.create_task(coroutine)
+        except RuntimeError:
+            coroutine.close()
+            raise
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
         return task
@@ -174,8 +171,9 @@ class ConnectionManager:
                 "source_file": log_entry.source_file or "",
             }
             self.schedule(self._redis_buffer(user_id, entry_dict))
-        except Exception:
-            pass
+        except RuntimeError:
+            # Synchronous callers only have the in-memory buffer.
+            return
 
     async def _redis_buffer(self, user_id: str, entry: dict):
         from utils.cache import buffer_log
@@ -196,7 +194,7 @@ class ConnectionManager:
             # Clear Redis buffer too
             try:
                 self.schedule(self._redis_clear(user_id))
-            except Exception:
+            except RuntimeError:
                 pass
             return
         # Auto-flush: skip if the buffer contains errors
@@ -528,29 +526,14 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             "user_id": user_id,
         }))
         
-        # 4. Run multi-iteration confidence validation
-        validation_result = None
-        if get_confidence_validator and detected_error.api_endpoint:
-            try:
-                confidence_validator = get_confidence_validator()
-                validation_result = await confidence_validator.validate_error(
-                    error=detected_error,
-                    initial_analysis=analysis,
-                    base_url=None  # Use default from config
-                )
-                logger.info(f"Validation complete - Final Confidence: {validation_result.confidence_score:.0f}%")
-                
-                if not validation_result.confidence_met:
-                    logger.warning(f"Confidence {validation_result.confidence_score:.0f}% below threshold - "
-                                  "will show possible causes instead of fix proposals")
-            except Exception as e:
-                logger.warning(f"Confidence validation failed (using initial analysis): {e}")
-                validation_result = None
+        # 4. Record whether any replay evidence was available.
+        validation_result = await get_confidence_validator().validate_error(detected_error, analysis)
+        confidence_score = validation_result.confidence_score
+        confidence_met = validation_result.confidence_met
+        logger.info('Confidence %.1f%%. %s', confidence_score, validation_result.evidence)
         
         # 5. Generate proposals only above the confidence threshold.
         fix_proposals = []
-        confidence_score = validation_result.confidence_score if validation_result else analysis.confidence * 100
-        confidence_met = validation_result.confidence_met if validation_result else confidence_score >= 75
 
         if confidence_met:
             fix_proposals = await ai_analyzer.generate_fix_proposals(
@@ -605,7 +588,9 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             "confidence": confidence_score,
             "confidence_met": confidence_met,
             "ast_trace_available": ast_trace is not None,
-            "validation_iterations": len(validation_result.iterations) if validation_result else 0,
+            "validation_iterations": validation_result.total_iterations,
+            "matching_iterations": validation_result.matching_iterations,
+            "validation_evidence": validation_result.evidence,
             "fix_proposals_count": len(fix_proposals),
             "fix_summary": fix_proposals[0].explanation[:100] if fix_proposals else "No fix proposal generated",
             "email_sent": email_sent,
@@ -687,15 +672,16 @@ async def lifespan(app: FastAPI):
     config.github.repos_base_path.mkdir(parents=True, exist_ok=True)
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     
-    # Initialize SQLite report store
+    # Initialize the selected report store
     _store = get_report_store()
     logger.info(f"  Report store: {config.database.type} ({_store.count()} reports)")
 
     # Initialize Redis cache (graceful — app works without it)
     try:
         from database.redis_service import redis_service
-        await redis_service.initialize()
-        logger.info("  Redis cache: connected")
+        await asyncio.wait_for(redis_service.initialize(), timeout=2)
+        if redis_service._initialized:
+            logger.info("  Redis cache: connected")
     except Exception as e:
         logger.warning(f"  Redis cache: unavailable ({e}) — running without cache")
 
@@ -1541,7 +1527,8 @@ async def trigger_analysis(user_id: str, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=404, detail="User not found")
     
     logs = manager.log_buffers.get(user_id, [])
-    errors = [log for log in logs if log.level.upper() in ["ERROR", "FATAL", "CRITICAL"]]
+    errors = [log for log in logs if log.level.upper() in ('ERROR', 'FATAL', 'CRITICAL')
+              and not _is_non_actionable_log(log)]
     
     if not errors:
         return {"status": "no_errors", "message": "No errors found in recent logs"}

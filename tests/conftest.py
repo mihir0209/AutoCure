@@ -1,5 +1,6 @@
 """Configure isolated storage and offline providers before server imports."""
 
+from contextlib import contextmanager
 import logging
 import os
 from pathlib import Path
@@ -75,11 +76,10 @@ def offline_server(tmp_path_factory):
     main._registration_owners.clear()
 
 
-@pytest.fixture(scope='module')
-def live_server(offline_server):
+@contextmanager
+def serve_app(app):
     """Bind an ephemeral loopback socket and signal when ASGI startup has completed."""
     import uvicorn
-    main, github, repo = offline_server
     ready = threading.Event()
 
     class Server(uvicorn.Server):
@@ -90,16 +90,23 @@ def live_server(offline_server):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
-        server = Server(uvicorn.Config(main.app, log_config=None, access_log=False))
+        server = Server(uvicorn.Config(app, log_config=None, access_log=False))
         thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
         thread.start()
         try:
-            assert ready.wait(15), 'Local ASGI server failed to start'
+            assert ready.wait(15) and server.started, 'Local ASGI server failed to start'
             yield f'http://127.0.0.1:{port}'
         finally:
             server.should_exit = True
             thread.join(15)
             assert not thread.is_alive(), 'ASGI server failed to shut down'
+
+
+@pytest.fixture(scope='module')
+def live_server(offline_server):
+    main, _, _ = offline_server
+    with serve_app(main.app) as address:
+        yield address
 
 
 @pytest.fixture(scope='module', autouse=True)

@@ -110,6 +110,23 @@ def test_malformed_frames_replacement_replication_and_failed_analysis(offline_se
     assert not main.manager.tasks and not main.manager.log_buffers and not main.manager.active_connections
 
 
+def test_manual_analysis_filters_replays_and_noise_before_limiting(offline_server):
+    main, _, _ = offline_server
+    with TestClient(main.app) as http, patch.object(main, 'analyze_error') as analyze:
+        assert http.post('/api/v1/register', json=dict(REG, user_id='manual')).is_success
+        for log in [LogEntry(level='ERROR', message='favicon.ico'),
+                    LogEntry(level='ERROR', payload={'autocure-try': True}),
+                    LogEntry(level='CRITICAL', metadata={'autocure-try': True}),
+                    LogEntry(level='FATAL', is_autocure_try=True)]:
+            main.manager.add_log('manual', log)
+        assert http.post('/api/v1/analyze/manual').json()['status'] == 'no_errors'
+        for i in range(6):
+            main.manager.add_log('manual', LogEntry(level='ERROR', message=str(i)))
+        main.manager.add_log('manual', LogEntry(level='ERROR', message='robots.txt'))
+        assert http.post('/api/v1/analyze/manual').json()['error_count'] == 6
+        assert [call.args[1].message for call in analyze.await_args_list] == list('12345')
+
+
 def test_shutdown_cancels_inflight_analysis(offline_server):
     main, _, _ = offline_server
     running, stopped = threading.Event(), threading.Event()

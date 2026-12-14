@@ -4,6 +4,7 @@ Provides consistent logging across all components.
 """
 
 import logging
+from copy import copy
 import os
 import sys
 import collections
@@ -142,6 +143,8 @@ class ColoredFormatter(logging.Formatter):
     }
     
     def format(self, record: logging.LogRecord) -> str:
+        # Keep terminal styling out of the file and dashboard handlers.
+        record = copy(record)
         color = self.COLORS.get(record.levelname, self.COLORS["RESET"])
         reset = self.COLORS["RESET"]
         record.levelname = f"{color}{record.levelname}{reset}"

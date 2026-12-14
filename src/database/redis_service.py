@@ -66,16 +66,21 @@ class RedisService:
             await self.redis.ping()
             self._initialized = True
             logger.info(f"Redis connected: {config.redis.host}:{config.redis.port}")
-        except Exception as e:
-            logger.error(f"Failed to connect to Redis: {e}")
+        except (Exception, asyncio.CancelledError):
+            await self.close()
             raise
     
     async def close(self) -> None:
         """Close Redis connection."""
-        if self.redis:
-            await self.redis.close()
-            self._initialized = False
-            logger.info("Redis connection closed")
+        client, self.redis = self.redis, None
+        subscription, self.pubsub = self.pubsub, None
+        self._initialized = False
+        try:
+            if subscription is not None:
+                await subscription.aclose()
+        finally:
+            if client is not None:
+                await client.aclose()
     
     # =========================================================================
     # WebSocket Session Management
