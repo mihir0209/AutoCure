@@ -9,19 +9,74 @@ Handles all GitHub/GitLab repository operations:
 """
 
 import os
+import base64
+import re
+import tempfile
 import subprocess
 import asyncio
 from typing import Optional, List, Dict, Any, Tuple
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timezone
 import aiohttp
 
 from utils.models import RepositoryInfo, PRInfo, UserRegistration
 from utils.logger import setup_colored_logger
-from utils.validators import validate_code_syntax
 
 
 logger = setup_colored_logger("github_service")
+
+
+def _git_env(token: str = '') -> dict:
+    """Supply authentication for this operation without editing the remote URL."""
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_LITERAL_PATHSPECS='1')
+    for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY'):
+        env.pop(name, None)
+    if token:
+        value = base64.b64encode(f'x-access-token:{token}'.encode()).decode()
+        env.update(GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='http.extraHeader',
+                   GIT_CONFIG_VALUE_0=f'Authorization: Basic {value}')
+    return env
+
+
+def _edit_source(source: bytes, fixes: list[dict]) -> bytes:
+    """Map every proposal onto the same original file before changing any line."""
+    text = source.decode('utf-8-sig')
+    lines = re.findall(r'[^\r\n]*(?:\r\n?|\n|\Z)', text)[:-1]
+    edits = []
+    for fix in fixes:
+        old = fix['original_code'].splitlines()
+        new = fix['suggested_code'].splitlines()
+        if not old or not new or old == new or not old[0].strip():
+            raise ValueError('Empty or unchanged proposal')
+        number = fix.get('line_number')
+        if number is not None and (type(number) is not int or number < 1):
+            raise ValueError('Invalid proposal location')
+        locations = []
+        for i in range(len(lines) - len(old) + 1):
+            if number is not None and number != i + 1:
+                continue
+            indent = lines[i][:len(lines[i]) - len(lines[i].lstrip(' \t'))] if old[0] == old[0].lstrip() else ''
+            if all(lines[i + j].rstrip('\r\n') == (indent + line if line else '') for j, line in enumerate(old)):
+                locations.append((i, indent))
+        if len(locations) != 1:
+            raise ValueError('Proposal must match exactly one complete source span')
+        start, indent = locations[0]
+        end = start + len(old)
+        newline = lines[start][len(lines[start].rstrip('\r\n')):] or '\n'
+        last = lines[end - 1]
+        ending = last[len(last.rstrip('\r\n')):]
+        replacement = newline.join(indent + line if line else '' for line in new) + ending
+        edits.append((start, end, replacement))
+    boundary = len(lines)
+    for start, end, replacement in sorted(edits, reverse=True):
+        if end > boundary:
+            raise ValueError('Overlapping proposals')
+        lines[start:end] = [replacement]
+        boundary = start
+    updated = ''.join(lines).encode('utf-8-sig' if source.startswith(b'\xef\xbb\xbf') else 'utf-8')
+    if updated == source:
+        raise ValueError('Proposals produced no changes')
+    return updated
 
 
 class GitHubService:
@@ -51,30 +106,7 @@ class GitHubService:
         
         # Track cloned repos
         self.repos: Dict[str, RepositoryInfo] = {}
-        self._safe_directories_configured: set[str] = set()
 
-    def _ensure_safe_directory(self, cwd: str):
-        """Mark repository path as git safe.directory for container bind mounts."""
-        norm = os.path.normpath(cwd)
-        real = os.path.realpath(norm)
-        if norm in self._safe_directories_configured or real in self._safe_directories_configured:
-            return
-
-        try:
-            import subprocess as _sp
-            for path in {norm, real}:
-                proc = _sp.run(
-                    ["git", "config", "--global", "--add", "safe.directory", path],
-                    capture_output=True,
-                    text=True,
-                    timeout=15,
-                )
-                if proc.returncode != 0 and "already exists" not in (proc.stderr or "").lower():
-                    logger.warning(f"Could not mark safe.directory for {path}: {proc.stderr.strip()}")
-                self._safe_directories_configured.add(path)
-        except Exception as e:
-            logger.warning(f"Failed to configure safe.directory for {cwd}: {e}")
-    
     def _detect_language(self, file_path: str) -> Optional[str]:
         """Detect programming language from file extension."""
         ext_map = {
@@ -82,7 +114,7 @@ class GitHubService:
             ".js": "javascript",
             ".jsx": "javascript",
             ".ts": "typescript",
-            ".tsx": "typescript",
+            ".tsx": "tsx",
             ".java": "java",
             ".c": "c",
             ".cpp": "cpp",
@@ -90,7 +122,7 @@ class GitHubService:
             ".cxx": "cpp",
             ".go": "go",
             ".rs": "rust",
-            ".cs": "csharp",
+            ".cs": "c_sharp",
         }
         ext = Path(file_path).suffix.lower()
         return ext_map.get(ext)
@@ -99,7 +131,13 @@ class GitHubService:
         """Get the local path for a user's repository."""
         # Sanitize repo name
         safe_name = repo_name.replace("/", "_").replace("\\", "_")
-        return self.repos_base_path / user_id / safe_name
+        if not re.fullmatch(r'[\w-][\w.-]*', user_id):
+            raise ValueError('Invalid service identifier')
+        root = self.repos_base_path.resolve()
+        path = root / user_id / safe_name
+        if path.resolve() != path or not path.is_relative_to(root):
+            raise ValueError('Invalid repository directory')
+        return path
     
     def _parse_repo_url(self, repo_url: str) -> Tuple[str, str, str]:
         """
@@ -127,14 +165,13 @@ class GitHubService:
             return parts[-3] if len(parts) > 2 else "", parts[-2] if len(parts) > 1 else "", parts[-1]
     
     async def clone_repository(
-        self, user: UserRegistration, force: bool = False
+        self, user: UserRegistration
     ) -> Optional[RepositoryInfo]:
         """
         Clone a repository for a user.
         
         Args:
             user: User registration with repo URL and token
-            force: If True, remove existing repo and re-clone
             
         Returns:
             RepositoryInfo or None if clone fails
@@ -142,39 +179,12 @@ class GitHubService:
         host, owner, repo_name = self._parse_repo_url(user.repo_url)
         local_path = self._get_repo_path(user.user_id, f"{owner}_{repo_name}")
         
-        # Check direct path if specific subfolder doesn't exist
-        if not local_path.exists():
-            direct_path = self.repos_base_path / user.user_id
-            if direct_path.exists() and (direct_path / ".git").exists():
-                local_path = direct_path
-
         # Check if already cloned
-        if local_path.exists() and not force:
+        if local_path.exists():
+            if not (local_path / '.git').is_dir():
+                return None
             logger.info(f"Repository already exists: {local_path}")
-            self._ensure_safe_directory(str(local_path))
-            repo_info = await self.get_repo_info(user.user_id, local_path)
-            if repo_info:
-                self.repos[user.user_id] = repo_info
-            return repo_info
-        
-        # Remove existing if force
-        if local_path.exists() and force:
-            import shutil
-            shutil.rmtree(local_path)
-        
-        # Build clone URL with token
-        token = user.access_token or user.repo_token or self.default_token
-        if token:
-            if "github.com" in user.repo_url:
-                clone_url = user.repo_url.replace(
-                    "https://", f"https://x-access-token:{token}@"
-                )
-            else:
-                clone_url = user.repo_url.replace(
-                    "https://", f"https://oauth2:{token}@"
-                )
-        else:
-            clone_url = user.repo_url
+            return await self._attach(user, local_path)
         
         # Create parent directory
         local_path.parent.mkdir(parents=True, exist_ok=True)
@@ -187,9 +197,10 @@ class GitHubService:
             try:
                 # Use subprocess.run for cross-platform reliability (async subprocess
                 # can fail in background tasks on Windows)
-                proc = _sp.run(
+                proc = await asyncio.to_thread(_sp.run,
                     ["git", "clone", "--depth", "1", "-b", user.base_branch,
-                     clone_url, str(local_path)],
+                     '--', user.repo_url, str(local_path)],
+                    env=_git_env(user.repo_token or self.default_token),
                     capture_output=True, text=True, timeout=120,
                 )
                 if proc.returncode != 0:
@@ -200,19 +211,26 @@ class GitHubService:
                 return None
             
             logger.info(f"✓ Repository cloned successfully: {local_path}")
-            self._ensure_safe_directory(str(local_path))
             
-            # Get repo info
-            repo_info = await self.get_repo_info(user.user_id, local_path)
-            if repo_info:
-                self.repos[user.user_id] = repo_info
-            
-            return repo_info
+            return await self._attach(user, local_path)
             
         except Exception as e:
             logger.error(f"Error cloning repository: {e}")
             return None
     
+    async def _attach(self, user: UserRegistration, path: Path) -> Optional[RepositoryInfo]:
+        remote = await asyncio.to_thread(subprocess.run, ['git', 'remote', 'get-url', 'origin'],
+                                         cwd=path, env=_git_env(), capture_output=True, text=True, timeout=15)
+        if remote.returncode or remote.stdout.strip().rstrip('/').removesuffix('.git') != user.repo_url.rstrip('/').removesuffix('.git'):
+            logger.warning('Existing repository does not match registration for %s', user.user_id)
+            return None
+        info = await self.get_repo_info(user.user_id, path)
+        if info:
+            info.repo_url = user.repo_url
+            info.base_branch = user.base_branch
+            self.repos[user.user_id] = info
+        return info
+
     async def pull_repository(self, user_id: str, token: str = "") -> bool:
         """
         Pull latest changes for a user's repository.
@@ -230,69 +248,23 @@ class GitHubService:
         try:
             import subprocess as _sp
             cwd = str(repo_info.local_path)
-            self._ensure_safe_directory(cwd)
-
-            # ── Ensure clean working tree before pulling ──
-            # Fix-branch operations may leave uncommitted changes that block rebase.
-            # These repos are remote mirrors — local edits are never intentional.
-            _sp.run(["git", "reset", "--hard", "HEAD"],
-                    cwd=cwd, capture_output=True, text=True, timeout=15)
-            _sp.run(["git", "clean", "-fd"],
-                    cwd=cwd, capture_output=True, text=True, timeout=15)
-
-            # Unshallow if needed (repos cloned with --depth 1)
-            is_shallow = _sp.run(
-                ["git", "rev-parse", "--is-shallow-repository"],
-                cwd=cwd, capture_output=True, text=True, timeout=15,
-            )
-            if is_shallow.stdout.strip() == "true":
-                logger.info(f"Unshallowing repo for {user_id}...")
-                # Inject token for fetch auth if available
-                if token:
-                    remote_proc = _sp.run(
-                        ["git", "remote", "get-url", "origin"],
-                        cwd=cwd, capture_output=True, text=True, timeout=15,
-                    )
-                    original_url = remote_proc.stdout.strip()
-                    auth_url = self._inject_token_in_url(original_url, token)
-                    _sp.run(["git", "remote", "set-url", "origin", auth_url],
-                            cwd=cwd, capture_output=True, text=True, timeout=15)
-
-                _sp.run(["git", "fetch", "--unshallow"],
-                        cwd=cwd, capture_output=True, text=True, timeout=120)
-
-                # Restore URL
-                if token:
-                    self._strip_token_from_remote(cwd)
-
-            # Inject token for pull auth if available
-            if token:
-                remote_proc = _sp.run(
-                    ["git", "remote", "get-url", "origin"],
-                    cwd=cwd, capture_output=True, text=True, timeout=15,
-                )
-                original_url = remote_proc.stdout.strip()
-                auth_url = self._inject_token_in_url(original_url, token)
-                _sp.run(["git", "remote", "set-url", "origin", auth_url],
-                        cwd=cwd, capture_output=True, text=True, timeout=15)
-
-            proc = _sp.run(
-                ["git", "pull", "--rebase"],
-                cwd=cwd,
-                capture_output=True, text=True, timeout=60,
-            )
-
-            # Restore URL (strip token)
-            if token:
-                self._strip_token_from_remote(cwd)
-            
-            if proc.returncode != 0:
-                logger.error(f"Git pull failed: {proc.stderr}")
+            env = _git_env(token or self.default_token)
+            status = await asyncio.to_thread(_sp.run, ['git', 'status', '--porcelain'], cwd=cwd,
+                                             capture_output=True, timeout=15, env=env, check=True)
+            if status.stdout:
+                logger.warning('Skipping sync because the checkout contains local changes')
                 return False
-            
+            branch = await asyncio.to_thread(_sp.run, ['git', 'branch', '--show-current'], cwd=cwd,
+                                             capture_output=True, timeout=15, env=env, check=True, text=True)
+            if branch.stdout.strip() != repo_info.base_branch:
+                return False
+            await asyncio.to_thread(_sp.run, ['git', 'pull', '--ff-only', 'origin', f'refs/heads/{repo_info.base_branch}'], cwd=cwd,
+                                    capture_output=True, timeout=60, env=env, check=True)
             # Update repo info
-            repo_info.last_pulled = datetime.utcnow()
-            repo_info.latest_commit = self._get_latest_commit_sync(Path(repo_info.local_path))
+            from .repo_tools import invalidate_repo_index
+            invalidate_repo_index(cwd)
+            repo_info.last_pulled = datetime.now(timezone.utc)
+            repo_info.latest_commit = await asyncio.to_thread(self._get_latest_commit_sync, Path(repo_info.local_path))
             
             logger.info(f"✓ Repository pulled: {repo_info.local_path}")
             return True
@@ -301,33 +273,6 @@ class GitHubService:
             logger.error(f"Error pulling repository: {e}")
             return False
 
-    def _inject_token_in_url(self, url: str, token: str) -> str:
-        """Inject a PAT token into a git remote URL for authenticated operations."""
-        for prefix in ("https://", "http://"):
-            if url.startswith(prefix):
-                after = url[len(prefix):]
-                if "@" in after.split("/")[0]:
-                    after = after.split("@", 1)[1]
-                return f"{prefix}x-access-token:{token}@{after}"
-        return url
-
-    def _strip_token_from_remote(self, cwd: str):
-        """Remove token from the git remote URL for security."""
-        import subprocess as _sp
-        self._ensure_safe_directory(cwd)
-        remote_proc = _sp.run(
-            ["git", "remote", "get-url", "origin"],
-            cwd=cwd, capture_output=True, text=True, timeout=15,
-        )
-        current = remote_proc.stdout.strip()
-        if "@" in current:
-            proto = "https://" if current.startswith("https://") else "http://"
-            after_at = current.split("@", 1)[1] if "@" in current else current
-            _sp.run(
-                ["git", "remote", "set-url", "origin", f"{proto}{after_at}"],
-                cwd=cwd, capture_output=True, text=True, timeout=15,
-            )
-    
     async def get_repo_info(self, user_id: str, local_path: Path) -> Optional[RepositoryInfo]:
         """Get information about a cloned repository."""
         
@@ -336,24 +281,25 @@ class GitHubService:
         
         try:
             import subprocess as _sp
-            self._ensure_safe_directory(str(local_path))
             # Get current branch
-            branch_proc = _sp.run(
+            branch_proc = await asyncio.to_thread(_sp.run,
                 ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                cwd=str(local_path),
+                cwd=str(local_path), env=_git_env(),
                 capture_output=True, text=True, timeout=15,
             )
-            current_branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else "unknown"
+            if branch_proc.returncode:
+                return None
+            current_branch = branch_proc.stdout.strip()
             
             # Get latest commit
-            latest_commit = self._get_latest_commit_sync(local_path)
+            latest_commit = await asyncio.to_thread(self._get_latest_commit_sync, local_path)
             
             return RepositoryInfo(
                 user_id=user_id,
                 local_path=str(local_path),
                 current_branch=current_branch,
                 latest_commit=latest_commit,
-                last_pulled=datetime.utcnow(),
+                last_pulled=datetime.now(timezone.utc),
             )
             
         except Exception as e:
@@ -364,10 +310,9 @@ class GitHubService:
         """Get the latest commit hash (sync for Windows compatibility)."""
         try:
             import subprocess as _sp
-            self._ensure_safe_directory(str(local_path))
             proc = _sp.run(
                 ["git", "rev-parse", "HEAD"],
-                cwd=str(local_path),
+                cwd=str(local_path), env=_git_env(),
                 capture_output=True, text=True, timeout=15,
             )
             return proc.stdout.strip() if proc.returncode == 0 else "unknown"
@@ -544,9 +489,9 @@ class GitHubService:
         if not repo_info:
             return None
         
-        full_path = Path(repo_info.local_path) / file_path
-        
-        if not full_path.exists():
+        root = Path(repo_info.local_path).resolve()
+        full_path = (root / file_path).resolve()
+        if not full_path.is_relative_to(root) or not full_path.is_file():
             return None
         
         try:
@@ -556,254 +501,76 @@ class GitHubService:
             logger.error(f"Error reading file: {e}")
             return None
     
-    async def create_branch(self, user_id: str, branch_name: str, base_branch: str = "main") -> bool:
-        """Create a new branch from the base branch in the user's local repo."""
-        repo_info = self.repos.get(user_id)
-        if not repo_info:
-            logger.warning(f"No repository found for user: {user_id}")
-            return False
+    def _review_commit(self, cwd: str, base: str, fixes: list[dict], message: str) -> str:
+        """Build an all-or-nothing commit without switching or staging in the shared checkout."""
+        with tempfile.TemporaryDirectory(prefix='autocure-index-') as temp:
+            env = dict(_git_env(), GIT_INDEX_FILE=str(Path(temp) / 'index'),
+                       GIT_AUTHOR_NAME='AutoCure Bot', GIT_AUTHOR_EMAIL='autocure@selfhealer.ai',
+                       GIT_COMMITTER_NAME='AutoCure Bot', GIT_COMMITTER_EMAIL='autocure@selfhealer.ai')
 
-        try:
-            import subprocess as _sp
-            cwd = str(repo_info.local_path)
-            self._ensure_safe_directory(cwd)
+            def git(*args, data=None):
+                return subprocess.run(['git', *args], cwd=cwd, input=data, env=env,
+                                      capture_output=True, timeout=30, check=True).stdout
 
-            # Fetch latest from remote
-            _sp.run(["git", "fetch", "origin"], cwd=cwd, capture_output=True, text=True, timeout=60)
-
-            # Create new branch from origin/base_branch (or local base_branch if no remote)
-            proc = _sp.run(
-                ["git", "checkout", "-b", branch_name, f"origin/{base_branch}"],
-                cwd=cwd, capture_output=True, text=True, timeout=30,
-            )
-            if proc.returncode != 0:
-                # Fallback to local base_branch
-                proc = _sp.run(
-                    ["git", "checkout", "-b", branch_name, base_branch],
-                    cwd=cwd, capture_output=True, text=True, timeout=30,
-                )
-            if proc.returncode != 0:
-                # Branch may already exist, try switching to it
-                proc = _sp.run(
-                    ["git", "checkout", branch_name],
-                    cwd=cwd, capture_output=True, text=True, timeout=30,
-                )
-                if proc.returncode != 0:
-                    logger.error(f"Failed to create/switch to branch {branch_name}: {proc.stderr}")
-                    return False
-
-            logger.info(f"✓ Created/switched to branch: {branch_name}")
-            return True
-        except Exception as e:
-            logger.error(f"Error creating branch: {e}")
-            return False
-
-    async def apply_fix_to_file(
-        self, user_id: str, file_path: str, original_code: str, suggested_code: str
-    ) -> bool:
-        """Apply a code fix by replacing original_code with suggested_code in the file."""
-        repo_info = self.repos.get(user_id)
-        if not repo_info:
-            return False
-
-        full_path = Path(repo_info.local_path) / file_path
-        if not full_path.exists():
-            logger.error(f"File not found: {full_path}")
-            return False
-
-        # Safety: ensure file is within the repo
-        try:
-            full_path.resolve().relative_to(Path(repo_info.local_path).resolve())
-        except ValueError:
-            logger.error(f"Path traversal attempt blocked: {file_path}")
-            return False
-
-        # Validate syntax before applying fix
-        language = self._detect_language(file_path)
-        if language:
-            is_valid, error_msg = validate_code_syntax(suggested_code, language)
-            if not is_valid:
-                logger.error(f"Syntax validation failed for {file_path}: {error_msg}")
-                logger.warning(f"Skipping invalid fix: {suggested_code[:100]}...")
-                return False
-
-        try:
-            content = full_path.read_text(encoding="utf-8")
-
-            orig = original_code.strip() if original_code else ""
-            repl = suggested_code.strip() if suggested_code else ""
-
-            # Strip AI-generated line-number markers like ">>>   18 |" or "  18 |"
-            import re as _re_mod
-            _line_marker = _re_mod.compile(r'^(?:>>>)?\s*\d+\s*\|\s?', _re_mod.MULTILINE)
-            orig = _line_marker.sub('', orig).strip()
-            repl = _line_marker.sub('', repl).strip()
-
-            if not orig or not repl:
-                logger.warning(f"Empty original_code or suggested_code for {file_path}")
-                return False
-
-            if orig in content:
-                new_content = content.replace(orig, repl, 1)
-            else:
-                # Fuzzy match: normalise whitespace before comparing
-                import re as _ws_re
-                _norm = lambda s: _ws_re.sub(r'\s+', ' ', s.strip())
-                if _norm(orig) in _norm(content):
-                    # Line-by-line fallback: find matching lines and replace
-                    orig_lines = [l.strip() for l in orig.splitlines() if l.strip()]
-                    content_lines = content.splitlines(keepends=True)
-                    matched_start = None
-                    for i in range(len(content_lines)):
-                        if orig_lines and orig_lines[0] in content_lines[i]:
-                            # Check if subsequent lines match
-                            match = True
-                            for j, ol in enumerate(orig_lines):
-                                if i + j >= len(content_lines) or ol not in content_lines[i + j]:
-                                    match = False
-                                    break
-                            if match:
-                                matched_start = i
-                                break
-                    if matched_start is not None:
-                        before = content_lines[:matched_start]
-                        after = content_lines[matched_start + len(orig_lines):]
-                        # Preserve the indentation of the first matched line
-                        indent = content_lines[matched_start][:len(content_lines[matched_start]) - len(content_lines[matched_start].lstrip())]
-                        repl_lines = repl.splitlines(keepends=True)
-                        indented_repl = []
-                        for k, rl in enumerate(repl_lines):
-                            indented_repl.append(indent + rl.lstrip() if k > 0 else indent + rl.lstrip())
-                        new_content = "".join(before) + "".join(indented_repl) + ("\n" if indented_repl and not indented_repl[-1].endswith("\n") else "") + "".join(after)
-                        logger.info(f"Fix applied to {file_path} (fuzzy whitespace match)")
-                    else:
-                        logger.warning(f"Original code not found in {file_path} — fix skipped")
-                        return False
+            git('read-tree', base)
+            groups = {}
+            for fix in fixes:
+                name = fix['target_file'].replace('\\', '/')
+                if (not self._detect_language(name) or ':' in name or '\x00' in name
+                        or any(p in ('', '.', '..', '.git') for p in name.split('/'))):
+                    raise ValueError('Expected a repository-relative source file')
+                groups.setdefault(name, []).append(fix)
+            if not groups:
+                raise ValueError('No changes requested')
+            for name, proposals in groups.items():
+                entry = git('ls-tree', '-z', base, '--', name)
+                fields, _, filename = entry.partition(b'\t')
+                if filename != name.encode() + b'\0' or not fields.startswith((b'100644 ', b'100755 ')):
+                    raise ValueError('Expected a tracked regular source file')
+                mode, _, blob = fields.decode().split()
+                source = git('cat-file', 'blob', blob)
+                updated = _edit_source(source, proposals)
+                language = self._detect_language(name)
+                if language == 'python':
+                    compile(updated, name, 'exec', dont_inherit=True)
                 else:
-                    logger.warning(f"Original code not found in {file_path} — fix skipped")
-                    return False
+                    try:
+                        from tree_sitter_languages import get_parser
+                        root = get_parser(language).parse(updated).root_node
+                    except (ImportError, OSError, AttributeError, TypeError) as exc:
+                        raise ValueError(f'No parser available for {language}') from exc
+                    if root.has_error:
+                        raise ValueError('Invalid proposed source')
+                sha = git('hash-object', '-w', '--stdin', data=updated).decode().strip()
+                git('update-index', '--cacheinfo', mode, sha, name)
+            tree = git('write-tree').decode().strip()
+            return git('commit-tree', tree, '-p', base, '-F', '-', data=message.encode()).decode().strip()
 
-            full_path.write_text(new_content, encoding="utf-8")
-            logger.info(f"✓ Fix applied to {file_path}")
-            return True
-        except Exception as e:
-            logger.error(f"Error applying fix to {file_path}: {e}")
-            return False
-
-    async def commit_and_push(
-        self, user_id: str, branch_name: str, commit_message: str, token: str = ""
-    ) -> Optional[str]:
-        """Stage all changes, commit, and push the branch to remote.
-
-        Returns the commit SHA on success, None on failure.
-        """
-        repo_info = self.repos.get(user_id)
-        if not repo_info:
+    async def publish_fixes(self, user_id: str, base_branch: str, branch: str, fixes: list[dict],
+                            message: str, token: str) -> Optional[str]:
+        """Publish only to a new review ref after every requested change validates."""
+        if user_id not in self.repos or not branch or branch == base_branch:
             return None
+        cwd = self.repos[user_id].local_path
+
+        async def git(*args):
+            result = await asyncio.to_thread(subprocess.run, ['git', *args], cwd=cwd,
+                                             env=_git_env(token), capture_output=True, timeout=120, check=True)
+            return result.stdout.decode().strip()
 
         try:
-            import subprocess as _sp
-            cwd = str(repo_info.local_path)
-            self._ensure_safe_directory(cwd)
-
-            # Stage only tracked/modified files (avoid picking up untracked utility files)
-            proc = _sp.run(["git", "add", "-u"], cwd=cwd, capture_output=True, text=True, timeout=30)
-            if proc.returncode != 0:
-                logger.error(f"git add -u failed: {proc.stderr}")
-                # Fallback: try adding only .py/.js/.ts files
-                proc = _sp.run(["git", "add", "*.py", "*.js", "*.ts", "*.jsx", "*.tsx"], cwd=cwd, capture_output=True, text=True, timeout=30)
-                if proc.returncode != 0:
-                    logger.error(f"git add fallback also failed: {proc.stderr}")
-                    return None
-
-            # Check if there are changes to commit
-            status = _sp.run(["git", "status", "--porcelain"], cwd=cwd, capture_output=True, text=True, timeout=15)
-            if not status.stdout.strip():
-                logger.warning("No changes to commit")
-                return None
-
-            # Commit
-            proc = _sp.run(
-                ["git", "commit", "-m", commit_message],
-                cwd=cwd, capture_output=True, text=True, timeout=30,
-                env={**os.environ, "GIT_AUTHOR_NAME": "AutoCure Bot",
-                     "GIT_AUTHOR_EMAIL": "autocure@selfhealer.ai",
-                     "GIT_COMMITTER_NAME": "AutoCure Bot",
-                     "GIT_COMMITTER_EMAIL": "autocure@selfhealer.ai"},
-            )
-            if proc.returncode != 0:
-                logger.error(f"git commit failed: {proc.stderr}")
-                return None
-
-            # Get the commit SHA
-            sha_proc = _sp.run(["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, text=True, timeout=15)
-            commit_sha = sha_proc.stdout.strip() if sha_proc.returncode == 0 else "unknown"
-
-            # Check if origin remote exists
-            remote_proc = _sp.run(
-                ["git", "remote", "get-url", "origin"],
-                cwd=cwd, capture_output=True, text=True, timeout=15,
-            )
-            if remote_proc.returncode != 0:
-                logger.info(f"Local commit succeeded ({commit_sha[:8]}); no remote origin to push to")
-                return commit_sha
-
-            # Set remote URL with token for push auth
-            if token:
-                remote_url = remote_proc.stdout.strip()
-                auth_url = self._inject_token_in_url(remote_url, token)
-                _sp.run(
-                    ["git", "remote", "set-url", "origin", auth_url],
-                    cwd=cwd, capture_output=True, text=True, timeout=15,
-                )
-
-            # Push
-            proc = _sp.run(
-                ["git", "push", "-u", "origin", branch_name],
-                cwd=cwd, capture_output=True, text=True, timeout=120,
-            )
-
-            # Restore original remote URL (strip token)
-            if token:
-                self._strip_token_from_remote(cwd)
-
-            if proc.returncode != 0:
-                logger.error(f"git push failed: {proc.stderr}")
-                return None
-
-            logger.info(f"✓ Pushed branch {branch_name} (commit {commit_sha[:8]})")
-            return commit_sha
-        except Exception as e:
-            logger.error(f"Error committing and pushing: {e}")
+            ref = f'refs/heads/{branch}'
+            await git('check-ref-format', ref)
+            await git('check-ref-format', f'refs/heads/{base_branch}')
+            remote_base = f'refs/remotes/origin/{base_branch}'
+            await git('fetch', '--no-tags', '--no-write-fetch-head', 'origin', f'refs/heads/{base_branch}:{remote_base}')
+            base = await git('rev-parse', '--verify', f'{remote_base}^{{commit}}')
+            sha = await asyncio.to_thread(self._review_commit, cwd, base, fixes, message)
+            await git('push', f'--force-with-lease={ref}:', 'origin', f'{sha}:{ref}')
+            return sha
+        except (OSError, subprocess.SubprocessError, SyntaxError, ValueError) as exc:
+            logger.error('Could not publish review branch for %s: %s', user_id, exc)
             return None
-
-    async def switch_branch(self, user_id: str, branch_name: str) -> bool:
-        """Switch to a specific branch in the user's repo, ensuring a clean state."""
-        repo_info = self.repos.get(user_id)
-        if not repo_info:
-            return False
-        try:
-            import subprocess as _sp
-            cwd = str(repo_info.local_path)
-            self._ensure_safe_directory(cwd)
-            # Discard any leftover changes before switching
-            _sp.run(["git", "reset", "--hard", "HEAD"],
-                    cwd=cwd, capture_output=True, text=True, timeout=15)
-            _sp.run(["git", "clean", "-fd"],
-                    cwd=cwd, capture_output=True, text=True, timeout=15)
-            proc = _sp.run(
-                ["git", "checkout", branch_name],
-                cwd=cwd,
-                capture_output=True, text=True, timeout=30,
-            )
-            if proc.returncode != 0:
-                logger.error(f"Failed to switch to {branch_name}: {proc.stderr}")
-                return False
-            logger.info(f"✓ Switched to branch: {branch_name}")
-            return True
-        except Exception as e:
-            logger.error(f"Error switching branch: {e}")
-            return False
 
     async def list_remote_branches(self, user_id: str, token: str = "") -> List[str]:
         """List remote branches for the user's repo via GitHub API."""
@@ -814,7 +581,6 @@ class GitHubService:
         # Try to get owner/repo from remote URL
         try:
             import subprocess as _sp
-            self._ensure_safe_directory(str(repo_info.local_path))
             remote_proc = _sp.run(
                 ["git", "remote", "get-url", "origin"],
                 cwd=str(repo_info.local_path),
@@ -1036,9 +802,7 @@ def get_github_service(repos_base_path: Optional[Path] = None) -> GitHubService:
     """Get or create the GitHub service singleton."""
     global _github_service
     if _github_service is None:
-        if repos_base_path is None:
-            repos_base_path = Path(__file__).parent.parent.parent / "repos"
         from config import get_config
-        default_token = get_config().github.default_token
-        _github_service = GitHubService(repos_base_path, default_token=default_token)
+        config = get_config().github
+        _github_service = GitHubService(repos_base_path or config.repos_base_path, default_token=config.default_token)
     return _github_service

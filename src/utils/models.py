@@ -22,6 +22,7 @@ class LogLevel(str, Enum):
     WARNING = "WARNING"
     ERROR = "ERROR"
     CRITICAL = "CRITICAL"
+    FATAL = "FATAL"
 
 
 class ErrorSeverity(str, Enum):
@@ -109,8 +110,9 @@ class LogEntry(BaseModel):
 
 class DetectedError(BaseModel):
     """Error detected from logs"""
-    model_config = {"extra": "ignore"}  # Ignore extra fields from log_analyzer
-    
+    raw_log: Optional[LogEntry] = Field(default=None, exclude=True)
+    is_autocure_try: bool = False
+
     error_id: str = Field(default_factory=lambda: str(__import__('uuid').uuid4()))
     error_type: str = "UnknownError"
     error_category: str = "runtime"  # e.g., "runtime", "syntax", "type", "reference"

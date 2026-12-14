@@ -11,13 +11,14 @@ import threading
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
+from config import get_config
 
 # Force unbuffered output globally
 os.environ["PYTHONUNBUFFERED"] = "1"
 
 
 # Always log to a file as well, so we never lose webhook logs
-_LOG_DIR = Path(__file__).resolve().parent.parent.parent / "logs"
+_LOG_DIR = get_config().logs_path
 _LOG_DIR.mkdir(parents=True, exist_ok=True)
 _APP_LOG_FILE = _LOG_DIR / "app.log"
 

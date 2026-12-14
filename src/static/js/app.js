@@ -78,9 +78,14 @@ function escapeHtml(s) {
   return d.innerHTML;
 }
 
+function serverDate(iso) {
+  // Older reports saved UTC timestamps without an offset.
+  return new Date(/(Z|[+-]\d{2}:?\d{2})$/i.test(iso) ? iso : iso + 'Z');
+}
+
 function timeAgo(iso) {
   if (!iso) return '';
-  var d = new Date(iso.endsWith('Z') ? iso : iso + 'Z');
+  var d = serverDate(iso);
   var s = (Date.now() - d.getTime()) / 1000;
   if (s < 60) return 'just now';
   if (s < 3600) return Math.floor(s/60) + 'm ago';
@@ -91,7 +96,7 @@ function timeAgo(iso) {
 function formatTime(iso) {
   if (!iso) return '';
   try {
-    var d = new Date(iso.endsWith('Z') ? iso : iso + 'Z');
+    var d = serverDate(iso);
     return d.toLocaleTimeString();
   } catch(e) { return iso; }
 }
@@ -99,7 +104,7 @@ function formatTime(iso) {
 function formatDate(iso) {
   if (!iso) return '';
   try {
-    var d = new Date(iso.endsWith('Z') ? iso : iso + 'Z');
+    var d = serverDate(iso);
     return d.toLocaleDateString() + ' ' + d.toLocaleTimeString();
   } catch(e) { return iso; }
 }

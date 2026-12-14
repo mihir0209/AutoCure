@@ -2,7 +2,7 @@
 Main FastAPI Server for the Self-Healing Software System v2.0
 WebSocket-based log streaming, error detection, and fix proposal system.
 
-No actual fixes or test execution - focuses on:
+Live analysis produces proposals. The dashboard has a separate apply action.
 - Error detection from live logs via WebSocket
 - AST-based root cause analysis
 - Fix proposals via email with interactive AST visualization
@@ -17,7 +17,8 @@ import os
 import importlib.metadata as importlib_metadata
 from pathlib import Path
 from typing import Dict, Optional
-from datetime import datetime
+from datetime import datetime, timezone
+from uuid import uuid4
 from contextlib import asynccontextmanager
 import json
 import re
@@ -41,9 +42,9 @@ from utils.models import (
 )
 from services import (
     get_log_analyzer, get_ast_service, get_ai_analyzer, get_email_service,
-    get_github_service, get_error_replicator,
+    get_github_service, LogAnalyzer,
 )
-from database.report_store import get_report_store, REPORTS_DIR
+from database.report_store import get_report_store, REPORTS_DIR, save_html_report
 from database.token_store import get_token_store
 from auth import get_auth_manager
 # Import AST trace and confidence validation services
@@ -73,75 +74,80 @@ class ConnectionManager:
         self.log_buffers: Dict[str, list[LogEntry]] = {}
         # Track whether each user buffer contains errors (prevents auto-flush)
         self._has_errors: Dict[str, bool] = {}
+        self.dashboard_sockets: list[WebSocket] = []
+        self.tasks: set[asyncio.Task] = set()
+
+    def schedule(self, coroutine):
+        task = asyncio.create_task(coroutine)
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+        return task
         
     async def connect(self, websocket: WebSocket, user_id: str):
         """Accept a new WebSocket connection from a user's service."""
         await websocket.accept()
         
-        import uuid
-        connection_id = str(uuid.uuid4())
+        connection_id = str(uuid4())
         
+        previous = self.websockets.get(user_id)
         self.websockets[user_id] = websocket
         self.active_connections[user_id] = WebSocketConnection(
             connection_id=connection_id,
             user_id=user_id,
-            connected_at=datetime.utcnow(),
+            connected_at=datetime.now(timezone.utc),
         )
-        self.log_buffers[user_id] = []
+        self.log_buffers.setdefault(user_id, [])
+        if previous is not None:
+            try:
+                await previous.close(code=1000)
+            except (RuntimeError, WebSocketDisconnect, OSError):
+                pass
         
         logger.info(f"✓ WebSocket connected: user={user_id}, conn={connection_id[:8]}")
         
-    def disconnect(self, user_id: str):
-        """Handle WebSocket disconnection."""
-        if user_id in self.active_connections:
-            del self.active_connections[user_id]
-        if user_id in self.websockets:
-            del self.websockets[user_id]
+    def disconnect(self, user_id: str, websocket: WebSocket):
+        """An older connection's cleanup must leave its replacement alone."""
+        if self.websockets.get(user_id) is not websocket:
+            return False
+        self.active_connections.pop(user_id, None)
+        self.websockets.pop(user_id, None)
             
         logger.info(f"✗ WebSocket disconnected: user={user_id}")
+        return True
         
     async def send_message(self, user_id: str, message: WebSocketMessage):
         """Send a message to a specific user's service."""
-        if user_id in self.websockets:
+        websocket = self.websockets.get(user_id)
+        if websocket is not None:
             try:
-                await self.websockets[user_id].send_json(message.model_dump(mode='json'))
+                await websocket.send_json(message.model_dump(mode='json'))
             except Exception as e:
                 logger.debug(f"Could not send WebSocket message to user {user_id}: {e}")
-                self.disconnect(user_id)
+                self.disconnect(user_id, websocket)
             
     async def broadcast(self, message: WebSocketMessage):
         """Broadcast a message to all connected services."""
-        for user_id in self.websockets:
+        for user_id in list(self.websockets):
             await self.send_message(user_id, message)
         # Also forward to dashboard watchers
         await self.broadcast_dashboard(message.model_dump(mode='json'))
 
     # ──── Dashboard watchers ────
-    def __init_dashboard__(self):
-        if not hasattr(self, 'dashboard_sockets'):
-            self.dashboard_sockets: list[WebSocket] = []
-
     async def add_dashboard(self, ws: WebSocket):
-        self.__init_dashboard__()
         await ws.accept()
         self.dashboard_sockets.append(ws)
 
     def remove_dashboard(self, ws: WebSocket):
-        self.__init_dashboard__()
         if ws in self.dashboard_sockets:
             self.dashboard_sockets.remove(ws)
 
     async def broadcast_dashboard(self, data: dict):
         """Send an event to all dashboard UI watchers."""
-        self.__init_dashboard__()
-        dead = []
-        for ws in self.dashboard_sockets:
+        for ws in list(self.dashboard_sockets):
             try:
                 await ws.send_json(data)
             except Exception:
-                dead.append(ws)
-        for ws in dead:
-            self.dashboard_sockets.remove(ws)
+                self.remove_dashboard(ws)
 
     def add_log(self, user_id: str, log_entry: LogEntry):
         """Add a log entry to the user's buffer."""
@@ -156,6 +162,8 @@ class ConnectionManager:
         # Keep only last 2000 logs
         if len(self.log_buffers[user_id]) > 2000:
             self.log_buffers[user_id] = self.log_buffers[user_id][-2000:]
+            self._has_errors[user_id] = any(entry.level.upper() in ('ERROR', 'FATAL', 'CRITICAL')
+                                            for entry in self.log_buffers[user_id])
 
         # Persist to Redis (fire-and-forget)
         try:
@@ -165,7 +173,7 @@ class ConnectionManager:
                 "timestamp": log_entry.timestamp.isoformat() if log_entry.timestamp else "",
                 "source_file": log_entry.source_file or "",
             }
-            asyncio.create_task(self._redis_buffer(user_id, entry_dict))
+            self.schedule(self._redis_buffer(user_id, entry_dict))
         except Exception:
             pass
 
@@ -187,7 +195,7 @@ class ConnectionManager:
             self._has_errors[user_id] = False
             # Clear Redis buffer too
             try:
-                asyncio.create_task(self._redis_clear(user_id))
+                self.schedule(self._redis_clear(user_id))
             except Exception:
                 pass
             return
@@ -231,6 +239,7 @@ def _save_registration(reg: UserRegistration, owner: str = ""):
         base_branch=reg.base_branch,
         notification_email=reg.notification_email,
         owner=owner,
+        created_at=reg.created_at.isoformat(),
     )
 
 
@@ -238,7 +247,9 @@ def _load_registrations():
     """Load persisted user registrations from token store."""
     token_store = get_token_store()
     db_regs = token_store.get_all_registrations()
-
+    user_registrations.clear()
+    _registration_owners.clear()
+    user_repos.clear()
     for uid, info in db_regs.items():
         _registration_owners[uid] = info.pop("owner", "")
         # Normalize datetime strings that Pydantic can't parse (e.g. '+00' → '+00:00')
@@ -280,15 +291,16 @@ def _is_repo_relative_file(source_file: str, repo_path: str) -> bool:
 
     try:
         repo_root = Path(repo_path).resolve()
-        candidate = (repo_root / source_file).resolve()
-        candidate.relative_to(repo_root)
-        return candidate.is_file()
+        candidate = repo_root / source_file
+        return '..' not in Path(source_file).parts and candidate.resolve() == candidate and candidate.is_file()
     except Exception:
         return False
 
 
 def _is_non_actionable_log(log_entry: LogEntry) -> bool:
-    """Filter noisy framework/static asset errors that should not trigger analysis."""
+    """Keep replication attempts and noisy framework requests out of analysis."""
+    if LogAnalyzer.is_replication(log_entry):
+        return True
     msg = (log_entry.message or "").lower()
     endpoint = (log_entry.api_endpoint or "").lower()
     source_file = (log_entry.source_file or "").lower()
@@ -310,99 +322,14 @@ def _is_non_actionable_log(log_entry: LogEntry) -> bool:
     return False
 
 def _normalize_source_file(source_file: str, repo_path: str) -> str:
-    """Convert an absolute source_file path to a repo-relative path.
-    
-    Stack traces contain absolute paths from wherever the service runs
-    (e.g. D:/temp/project/app.py) which differ from the cloned repo path
-    (e.g. D:/SelfHealer/repos/user/repo/app.py).  We match by trying
-    increasingly shorter path suffixes against actual files in the repo.
-    """
-    import os as _os
-    src = source_file.replace("\\", "/")
-    repo = repo_path.replace("\\", "/").rstrip("/") + "/"
-
-    # Already relative?
-    if not _is_absolute_path_any_os(src):
-        return source_file
-
-    # If path is already inside the repo clone
-    if src.startswith(repo):
-        return src[len(repo):]
-
-    # Try matching path suffixes against files in the repo
-    parts = src.split("/")
-    for i in range(len(parts)):
-        candidate = "/".join(parts[i:])
-        if _is_absolute_path_any_os(candidate):
-            continue        # skip — would defeat os.path.join on Windows
-        full = _os.path.join(repo_path, candidate)
-        if _os.path.isfile(full):
-            return candidate
-
-    # Unmappable absolute paths are outside the repo and should not be analysed.
-    return "unknown"
-
-
-def _normalize_line_number(
-    reported_line: int,
-    source_file: str,
-    repo_path: str,
-    stack_trace: str | None,
-) -> int:
-    """Map a line number from the running instance to the correct repo line.
-
-    The running instance may have extra lines (e.g. autocure imports) that
-    don't exist in the repo checkout.  We solve this by:
-      1. Extracting the actual source line from the stack trace.
-      2. Finding that exact line in the repo file.
-    Falls back to the original line number if we can't determine a better one.
-    """
-    import os as _os, re as _re
-    if not stack_trace or not source_file or reported_line <= 0:
-        return reported_line
-
-    full_path = _os.path.join(repo_path, source_file)
-    if not _os.path.isfile(full_path):
-        return reported_line
-
-    # Extract the source code line printed in the Python traceback.
-    # Python tracebacks look like:
-    #   File "...", line 103, in test_type_error
-    #       result = "hello" + 42
-    # We look for lines that follow the File ".../source_file", line N pattern.
-    basename = _os.path.basename(source_file)
-    code_lines_from_tb: list[str] = []
-    tb_lines = stack_trace.splitlines()
-    for i, tl in enumerate(tb_lines):
-        if _re.search(rf'File\s+["\'][^"\']*{_re.escape(basename)}["\']\s*,\s*line\s+{reported_line}', tl):
-            # The next line(s) in the traceback are the actual source code
-            for j in range(i + 1, min(i + 3, len(tb_lines))):
-                candidate = tb_lines[j].strip()
-                if candidate and not candidate.startswith("File ") and not candidate.startswith("Traceback"):
-                    code_lines_from_tb.append(candidate)
-                    break
-            break
-
-    if not code_lines_from_tb:
-        return reported_line
-
-    # Read the repo file and search for the extracted code line
-    try:
-        with open(full_path, "r", encoding="utf-8") as fh:
-            repo_lines = fh.readlines()
-    except Exception:
-        return reported_line
-
-    target = code_lines_from_tb[0]
-    # Try exact match first, then stripped match
-    for line_no, repo_line in enumerate(repo_lines, 1):
-        if repo_line.strip() == target:
-            if line_no != reported_line:
-                logger.info(f"Line number remapped: {reported_line} → {line_no} "
-                           f"(matched: {target!r})")
-            return line_no
-
-    return reported_line
+    """Use a repository-relative name or an exact local path only."""
+    source = source_file.replace('\\', '/')
+    if _is_absolute_path_any_os(source):
+        try:
+            source = Path(source).relative_to(Path(repo_path).resolve()).as_posix()
+        except ValueError:
+            return 'unknown'
+    return source if _is_repo_relative_file(source, repo_path) else 'unknown'
 
 
 def _build_call_chain(
@@ -414,12 +341,11 @@ def _build_call_chain(
     Returns frames in innermost-first order (the crash site is at index 0).
     Only frames that resolve to files inside *repo_path* are included.
     """
-    import os as _os, re as _re
     frames: list[tuple[str, int, str]] = []
     if not stack_trace:
         return frames
 
-    for m in _re.finditer(
+    for m in re.finditer(
         r'File\s+["\']([^"\']+)["\']\s*,\s*line\s+(\d+)(?:\s*,\s*in\s+(\S+))?',
         stack_trace,
     ):
@@ -430,8 +356,7 @@ def _build_call_chain(
         # Try to make it repo-relative using _normalize_source_file
         rel = _normalize_source_file(abs_file, repo_path)
         # Verify it actually exists in the repo
-        candidate = _os.path.join(repo_path, rel)
-        if _os.path.isfile(candidate):
+        if rel != 'unknown':
             frames.append((rel, line_no, func_name))
 
     # Stack traces list outermost first; reverse for innermost first
@@ -458,27 +383,6 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
         log_analyzer = get_log_analyzer()
         ai_analyzer = get_ai_analyzer()
         email_service = get_email_service()
-        github_service = get_github_service()
-
-        # 0. Pull the latest repo code before analysis
-        repo_info = user_repos.get(user_id)
-        if repo_info and repo_info.local_path:
-            registration = user_registrations.get(user_id)
-            token = ""
-            if registration:
-                token = registration.access_token or registration.repo_token or ""
-            logger.info(f"Pulling latest code for {user_id} before analysis...")
-            pull_ok = await github_service.pull_repository(user_id, token=token)
-            if pull_ok:
-                logger.info(f"✓ Repo pull succeeded for {user_id}")
-                # Invalidate search index so tools see fresh code
-                try:
-                    from services.repo_tools import invalidate_repo_index
-                    invalidate_repo_index(str(repo_info.local_path))
-                except Exception:
-                    pass
-            else:
-                logger.warning(f"Repo pull failed for {user_id} — analysing with existing code")
 
         # 1. Parse the error
         detected_error = log_analyzer.analyze_log(log_entry)
@@ -501,24 +405,12 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
         logger.info(f"Detected error: {detected_error.error_type} - {detected_error.message[:50]}")
 
         # Normalize source_file to repo-relative path
-        # Stack traces contain absolute paths from the running instance which differ
-        # from the cloned repo path. Convert by matching path suffixes.
         repo_info = user_repos.get(user_id)
         if repo_info and repo_info.local_path and detected_error.source_file:
             detected_error.source_file = _normalize_source_file(
                 detected_error.source_file, str(repo_info.local_path)
             )
             logger.info(f"Normalised source file: {detected_error.source_file}")
-
-            # Normalize line number — the running instance may have extra lines
-            # (e.g. autocure imports) that don't exist in the repo.
-            if detected_error.source_file != "unknown":
-                detected_error.line_number = _normalize_line_number(
-                    reported_line=detected_error.line_number or 0,
-                    source_file=detected_error.source_file,
-                    repo_path=str(repo_info.local_path),
-                    stack_trace=detected_error.stack_trace,
-                )
 
         # Compute repo_path early — used by AST trace AND AI tool-calling
         repo_path = str(repo_info.local_path) if repo_info and repo_info.local_path else ""
@@ -541,7 +433,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             return
 
         # Broadcast to dashboard watchers
-        asyncio.create_task(manager.broadcast_dashboard({
+        manager.schedule(manager.broadcast_dashboard({
             "type": "error",
             "message": f"[{user_id}] {detected_error.error_type}: {detected_error.message[:120]}",
             "user_id": user_id,
@@ -550,7 +442,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
         # 2. Build AST trace for error context (if possible)
         ast_trace = None
         
-        if get_ast_trace_service and detected_error.source_file and detected_error.source_file != "unknown":
+        if get_ast_trace_service and repo_path and detected_error.source_file and detected_error.source_file != "unknown":
             try:
                 ast_trace_service = get_ast_trace_service()
                 
@@ -611,7 +503,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
         # If AI pinpointed a different root-cause location, trace AST for that file too
         if analysis.error_pin_file and analysis.error_pin_line:
             logger.info(f"AI error_pin: {analysis.error_pin_file}:{analysis.error_pin_line} — {analysis.error_pin_reason}")
-            if (get_ast_trace_service and ast_trace
+            if (get_ast_trace_service and ast_trace and _is_repo_relative_file(analysis.error_pin_file, repo_path)
                     and analysis.error_pin_file != detected_error.source_file):
                 try:
                     pin_trace_svc = get_ast_trace_service()
@@ -630,7 +522,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
                     logger.warning(f"Pin file AST trace failed: {e}")
 
         # Broadcast analysis progress to dashboard
-        asyncio.create_task(manager.broadcast_dashboard({
+        manager.schedule(manager.broadcast_dashboard({
             "type": "analysis",
             "message": f"[{user_id}] Root cause: {analysis.root_cause[:120]} (confidence {analysis.confidence:.0%})",
             "user_id": user_id,
@@ -655,14 +547,12 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
                 logger.warning(f"Confidence validation failed (using initial analysis): {e}")
                 validation_result = None
         
-        # 5. Generate fix proposal (only if high confidence or no validation)
+        # 5. Generate proposals only above the confidence threshold.
         fix_proposals = []
-        should_suggest_fixes = True
-        
-        if validation_result:
-            should_suggest_fixes = validation_result.confidence_met
-        
-        if should_suggest_fixes:
+        confidence_score = validation_result.confidence_score if validation_result else analysis.confidence * 100
+        confidence_met = validation_result.confidence_met if validation_result else confidence_score >= 75
+
+        if confidence_met:
             fix_proposals = await ai_analyzer.generate_fix_proposals(
                 error=detected_error,
                 analysis=analysis,
@@ -675,7 +565,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             
             if fix_proposals:
                 logger.info(f"Generated {len(fix_proposals)} fix proposal(s)")
-                asyncio.create_task(manager.broadcast_dashboard({
+                manager.schedule(manager.broadcast_dashboard({
                     "type": "fix",
                     "message": f"[{user_id}] {len(fix_proposals)} fix proposal(s) generated",
                     "user_id": user_id,
@@ -691,147 +581,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
         if registration and hasattr(registration, 'notification_email') and registration.notification_email:
             to_email = registration.notification_email
         
-        # Compute confidence early (needed for auto-apply and email)
-        confidence_score = validation_result.confidence_score if validation_result else (analysis.confidence * 100)
-        confidence_met = validation_result.confidence_met if validation_result else (confidence_score >= 75)
-
-        # 7. Auto-apply fix proposals and push corrected branch (BEFORE email so branch info is included)
-        branch_info = {"branch_name": "", "branch_url": "", "compare_url": "", "fix_status": "pending"}
-
-        if fix_proposals and confidence_met:
-            repo_info = user_repos.get(user_id)
-            token = ""
-            if registration:
-                token = registration.access_token or registration.repo_token or ""
-            _placeholders = {"your_github_token_here", "your_token_here", "changeme", ""}
-            has_token = token and token.strip().lower() not in _placeholders
-            has_repo = repo_info and repo_info.local_path
-
-            if has_token and has_repo and registration:
-                ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-                branch_name = f"autocure/fix-{ts}"
-                base_branch = registration.base_branch or "main"
-                commit_msg = (
-                    f"AutoCure: Fix {detected_error.error_type}\n\n"
-                    f"Root cause: {analysis.root_cause[:200]}\n"
-                    f"Confidence: {confidence_score:.0f}%\n"
-                    f"Automatically generated by the Self-Healing System."
-                )
-
-                logger.info(f"Auto-applying {len(fix_proposals)} fix(es) → branch {branch_name}")
-                asyncio.create_task(manager.broadcast_dashboard({
-                    "type": "fix",
-                    "message": f"[{user_id}] Auto-applying fixes → {branch_name}",
-                    "user_id": user_id,
-                }))
-
-                try:
-                    # Create branch
-                    branch_ok = await github_service.create_branch(user_id, branch_name, base_branch)
-                    if not branch_ok:
-                        raise RuntimeError(f"Failed to create branch {branch_name}")
-
-                    applied = 0
-                    failed_files = []
-                    for prop in fix_proposals:
-                        if prop.target_file and prop.suggested_code:
-                            try:
-                                ok = await github_service.apply_fix_to_file(
-                                    user_id, prop.target_file,
-                                    prop.original_code, prop.suggested_code,
-                                )
-                                if ok:
-                                    applied += 1
-                                    logger.info(f"Fix applied: {prop.target_file}")
-                                else:
-                                    failed_files.append(prop.target_file)
-                                    logger.warning(f"Fix not applied: {prop.target_file}")
-                            except Exception as file_err:
-                                failed_files.append(prop.target_file)
-                                logger.warning(f"Fix error for {prop.target_file}: {file_err}")
-
-                    if applied == 0:
-                        raise RuntimeError(f"No fixes could be applied (failed: {', '.join(failed_files)})")
-
-                    if failed_files:
-                        logger.warning(f"Partial fix: {applied} applied, {len(failed_files)} failed ({', '.join(failed_files)})")
-
-                    commit_sha = await github_service.commit_and_push(
-                        user_id, branch_name, commit_msg, token
-                    )
-                    # Switch back to base
-                    await github_service.switch_branch(user_id, base_branch)
-
-                    if not commit_sha:
-                        raise RuntimeError("Push failed — no commit SHA returned")
-
-                    host, owner, repo_name = github_service._parse_repo_url(registration.repo_url)
-                    branch_info = {
-                        "branch_name": branch_name,
-                        "branch_url": f"https://github.com/{owner}/{repo_name}/tree/{branch_name}",
-                        "compare_url": f"https://github.com/{owner}/{repo_name}/compare/{base_branch}...{branch_name}",
-                        "fix_status": "pushed",
-                        "commit_sha": commit_sha,
-                        "files_modified": applied,
-                    }
-                    logger.info(f"✓ Fix branch pushed: {branch_info['branch_url']}")
-                    try:
-                        fix_comment = (
-                            "## AutoCure Fix Branch Pushed\n"
-                            f"- Error: **{detected_error.error_type}**\n"
-                            f"- Confidence: **{confidence_score:.1f}%**\n"
-                            f"- Branch: `{branch_name}`\n"
-                            f"- Compare: {branch_info['compare_url']}\n\n"
-                            "```mermaid\n"
-                            "flowchart TD\n"
-                            "  A[Error Detected] --> B[AST Trace]\n"
-                            "  B --> C[AI Fix Proposal]\n"
-                            "  C --> D[Auto Apply]\n"
-                            "  D --> E[Commit + Push]\n"
-                            f"  E --> F[{branch_name}]\n"
-                            "```\n"
-                        )
-                        await github_service.post_commit_comment(
-                            owner=owner,
-                            repo_name=repo_name,
-                            commit_sha=commit_sha,
-                            token=token,
-                            body=fix_comment,
-                        )
-                    except Exception as cmt_err:
-                        logger.warning(f"Could not post fix commit comment: {cmt_err}")
-                    asyncio.create_task(manager.broadcast_dashboard({
-                        "type": "fix",
-                        "message": f"[{user_id}] Fix pushed → {branch_name} ({applied} file(s))",
-                        "user_id": user_id,
-                        "branch_url": branch_info["branch_url"],
-                        "compare_url": branch_info["compare_url"],
-                    }))
-
-                except Exception as auto_err:
-                    logger.error(f"Auto-apply failed: {auto_err}")
-                    import traceback as _tb
-                    _tb.print_exc()
-                    branch_info["fix_status"] = "failed"
-                    branch_info["error"] = str(auto_err)
-                    # Try switching back to base branch
-                    try:
-                        base = (registration.base_branch or "main") if registration else "main"
-                        await github_service.switch_branch(user_id, base)
-                    except Exception:
-                        pass
-            else:
-                if not has_token:
-                    logger.info(f"No PAT token for {user_id} — skipping auto-push")
-                    branch_info["fix_status"] = "no_token"
-                if not has_repo:
-                    logger.info(f"No cloned repo for {user_id} — skipping auto-push")
-                    branch_info["fix_status"] = "no_repo"
-        elif not confidence_met:
-            branch_info["fix_status"] = "low_confidence"
-
-        # 8. Send email notification with AST trace, validation results, and branch info
-        #    Also saves HTML report to disk + SQLite index
+        # 7. Store proposals for review. Only the explicit apply endpoint publishes a branch.
         email_result = await email_service.send_analysis_email(
             to_email=to_email,
             analysis=analysis,
@@ -839,7 +589,6 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             ast_trace=ast_trace,
             validation_result=validation_result,
             user_id=user_id,
-            branch_info=branch_info,
         )
         report_id = email_result.get("report_id", "")
         report_url = email_result.get("report_url", "")
@@ -850,22 +599,6 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
         else:
             logger.info(f"Report saved (email {'disabled' if not config.email.enable_notifications else 'skipped'})")
 
-        # Store branch info in report DB
-        if report_id and (branch_info.get("branch_url") or branch_info.get("fix_status") != "pending"):
-            try:
-                from database.report_store import get_report_store
-                store = get_report_store()
-                store.update_branch_info(
-                    report_id=report_id,
-                    branch_name=branch_info.get("branch_name", ""),
-                    branch_url=branch_info.get("branch_url", ""),
-                    compare_url=branch_info.get("compare_url", ""),
-                    fix_status=branch_info.get("fix_status", "pending"),
-                )
-            except Exception as db_err:
-                logger.warning(f"Failed to store branch info in report: {db_err}")
-
-        # 9. Notify via WebSocket
         ws_payload = {
             "error_type": detected_error.error_type,
             "root_cause": analysis.root_cause,
@@ -884,20 +617,6 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             user_id=user_id,
             payload=ws_payload,
         ))
-
-        # If fix was pushed, also send fix_pushed WS notification
-        if branch_info.get("fix_status") == "pushed":
-            await manager.send_message(user_id, WebSocketMessage(
-                type="fix_pushed",
-                user_id=user_id,
-                payload={
-                    "branch_name": branch_info.get("branch_name", ""),
-                    "commit_sha": branch_info.get("commit_sha", ""),
-                    "branch_url": branch_info.get("branch_url", ""),
-                    "compare_url": branch_info.get("compare_url", ""),
-                    "files_modified": branch_info.get("files_modified", 0),
-                },
-            ))
 
         logger.info(f"Analysis complete for user {user_id}")
         
@@ -1013,10 +732,10 @@ async def lifespan(app: FastAPI):
                 repo_info = user_repos.get(uid)
                 if repo_info and repo_info.local_path:
                     try:
-                        success = await github_service.pull_repository(uid)
+                        commit = repo_info.latest_commit or 'head'
+                        success = await github_service.pull_repository(uid, user_registrations[uid].repo_token)
                         if success:
                             # Invalidate visualization cache for this repo
-                            commit = repo_info.latest_commit or "head"
                             from utils.cache import delete_cached
                             await delete_cached(f"ast:repo:{uid}:{commit}")
                             logger.info(f"Cron pull: {uid} updated")
@@ -1026,8 +745,9 @@ async def lifespan(app: FastAPI):
                         logger.warning(f"Cron pull error for {uid}: {e}")
             logger.info(f"Periodic pull completed for {len(user_repos)} repo(s)")
 
-    pull_task = asyncio.create_task(_periodic_pull_loop())
-    logger.info(f"  Periodic pull: every {config.github.pull_interval_minutes} min")
+    pull_task = asyncio.create_task(_periodic_pull_loop()) if pull_interval > 0 else None
+    if pull_task:
+        logger.info(f"  Periodic pull: every {config.github.pull_interval_minutes} min")
 
     # Real-time server log broadcasting to dashboard (drains logger buffer every 1s)
     _ws_buf, _ws_lock = get_ws_log_buffer()
@@ -1050,18 +770,29 @@ async def lifespan(app: FastAPI):
 
     log_broadcast_task = asyncio.create_task(_log_broadcast_loop())
     
-    yield
-
-    flush_task.cancel()
-    pull_task.cancel()
-    log_broadcast_task.cancel()
-
-    # Close Redis
     try:
-        from database.redis_service import redis_service
-        await redis_service.close()
-    except Exception:
-        pass
+        yield
+    finally:
+        tasks = [flush_task, log_broadcast_task, *manager.tasks]
+        if pull_task:
+            tasks.append(pull_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        manager.tasks.clear()
+        manager.active_connections.clear()
+        manager.websockets.clear()
+        manager.dashboard_sockets.clear()
+        manager.log_buffers.clear()
+        manager._has_errors.clear()
+        analyzer = get_log_analyzer()
+        analyzer.recent_logs.clear()
+        analyzer.detected_errors.clear()
+        try:
+            from database.redis_service import redis_service
+            await redis_service.close()
+        except Exception as exc:
+            logger.warning('Redis shutdown failed: %s', exc)
 
     # Cleanup
     logger.info("═" * 60)
@@ -1316,30 +1047,33 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
     await manager.connect(websocket, user_id)
 
     # Broadcast connection event to dashboard watchers
-    asyncio.create_task(manager.broadcast_dashboard({
+    manager.schedule(manager.broadcast_dashboard({
         "type": "connection",
         "message": f"Service connected: {user_id}",
         "user_id": user_id,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }))
 
     try:
         while True:
-            # Receive log data from user's service
-            data = await websocket.receive_json()
-            
             try:
-                # Parse log entry
-                log_entry = LogEntry(**data)
+                frame = await websocket.receive()
+                if frame['type'] == 'websocket.disconnect':
+                    break
+                if manager.websockets.get(user_id) is not websocket:
+                    break
+                data = json.loads(frame.get('text') or frame.get('bytes') or '')
+                log_entry = LogEntry.model_validate(data)
+                log_entry.user_id = user_id
                 manager.add_log(user_id, log_entry)
 
                 # Broadcast ALL logs to dashboard so the Logs page shows live data
-                asyncio.create_task(manager.broadcast_dashboard({
+                manager.schedule(manager.broadcast_dashboard({
                     "type": "log",
                     "user_id": user_id,
                     "level": log_entry.level,
                     "message": log_entry.message[:300],
-                    "timestamp": log_entry.timestamp.isoformat() if log_entry.timestamp else datetime.utcnow().isoformat(),
+                    "timestamp": log_entry.timestamp.isoformat(),
                     "source_file": log_entry.source_file or "",
                 }))
                 
@@ -1353,17 +1087,15 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
                         continue
                     logger.warning(f"Error detected from user {user_id}: {log_entry.message[:100]}")
                     
-                    # Trigger error analysis (in background)
-                    asyncio.create_task(analyze_error(user_id, log_entry))
-                    
                     # Acknowledge receipt
                     await manager.send_message(user_id, WebSocketMessage(
                         type="error_received",
                         user_id=user_id,
                         payload={"message": "Error logged and queued for analysis"},
                     ))
+                    manager.schedule(analyze_error(user_id, log_entry))
                     
-            except ValidationError as e:
+            except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as e:
                 logger.warning(f"Invalid log format from {user_id}: {e}")
                 await manager.send_message(user_id, WebSocketMessage(
                     type="error",
@@ -1372,22 +1104,13 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
                 ))
                 
     except WebSocketDisconnect:
-        manager.disconnect(user_id)
-        asyncio.create_task(manager.broadcast_dashboard({
-            "type": "disconnection",
-            "message": f"Service disconnected: {user_id}",
-            "user_id": user_id,
-            "timestamp": datetime.utcnow().isoformat(),
-        }))
-    except Exception as e:
-        logger.error(f"WebSocket error for {user_id}: {e}")
-        manager.disconnect(user_id)
-        asyncio.create_task(manager.broadcast_dashboard({
-            "type": "disconnection",
-            "message": f"Service disconnected: {user_id}",
-            "user_id": user_id,
-            "timestamp": datetime.utcnow().isoformat(),
-        }))
+        pass
+    finally:
+        if manager.disconnect(user_id, websocket):
+            await manager.broadcast_dashboard({
+                'type': 'disconnection', 'message': f'Service disconnected: {user_id}',
+                'user_id': user_id, 'timestamp': datetime.now(timezone.utc).isoformat(),
+            })
 
 
 @app.websocket("/ws/dashboard")
@@ -1400,12 +1123,11 @@ async def websocket_dashboard(websocket: WebSocket):
     logger.info("Dashboard watcher connected")
     try:
         while True:
-            # Keep alive – dashboard only receives, but we read to detect disconnect
-            await websocket.receive_text()
+            if (await websocket.receive())['type'] == 'websocket.disconnect':
+                break
     except WebSocketDisconnect:
-        manager.remove_dashboard(websocket)
-        logger.info("Dashboard watcher disconnected")
-    except Exception:
+        pass
+    finally:
         manager.remove_dashboard(websocket)
 
 
@@ -1431,6 +1153,8 @@ async def register_user(registration: UserRegistration, request: Request, backgr
     - Returns the WebSocket URL for log streaming
     """
     user_id = registration.user_id
+    if not re.fullmatch(r'[\w-][\w.-]*', user_id):
+        raise HTTPException(status_code=400, detail='Invalid service identifier')
     
     if not registration.repo_url:
         raise HTTPException(status_code=400, detail="repo_url is required. GitHub repository URL must be provided.")
@@ -1441,10 +1165,14 @@ async def register_user(registration: UserRegistration, request: Request, backgr
     # Track which authenticated user created this registration
     caller = _get_user(request)
     owner = caller.username if caller else ""
+    try:
+        _save_registration(registration, owner=owner)
+    except Exception as exc:
+        logger.exception('Failed to persist registration')
+        raise HTTPException(status_code=503, detail='Registration could not be saved') from exc
     _registration_owners[user_id] = owner
 
     user_registrations[user_id] = registration
-    _save_registration(registration, owner=owner)
     
     # Create a viewer account in auth DB so the user appears in the logs filter
     try:
@@ -1460,7 +1188,7 @@ async def register_user(registration: UserRegistration, request: Request, backgr
     async def _clone():
         try:
             result = await github_service.clone_repository(registration)
-            if result:
+            if result and user_registrations.get(user_id) is registration:
                 user_repos[user_id] = result
                 logger.info(f"Repository cloned for {user_id}: {result.local_path}")
                 # Broadcast to dashboard
@@ -1468,7 +1196,7 @@ async def register_user(registration: UserRegistration, request: Request, backgr
                     "type": "connection",
                     "message": f"Repository cloned for {user_id}",
                     "user_id": user_id,
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
             else:
                 logger.warning(f"Repository clone failed for {user_id} (no token or invalid URL)")
@@ -1477,7 +1205,7 @@ async def register_user(registration: UserRegistration, request: Request, backgr
 
     background_tasks.add_task(_clone)
     
-    ws_url = f"ws://localhost:{config.server.port}/ws/logs/{user_id}"
+    ws_url = str(request.url_for('websocket_logs', user_id=user_id))
     
     logger.info(f"User registered: {user_id} - {registration.repo_url}")
     
@@ -1513,18 +1241,26 @@ async def unregister_user(user_id: str):
     if user_id not in user_registrations:
         raise HTTPException(status_code=404, detail="User not found")
     
-    del user_registrations[user_id]
-    # Remove from token store
     try:
-        get_token_store().delete_registration(user_id)
-    except Exception:
-        pass
-
-    if user_id in user_repos:
-        del user_repos[user_id]
-        
-    if user_id in manager.log_buffers:
-        del manager.log_buffers[user_id]
+        deleted = get_token_store().delete_registration(user_id)
+    except Exception as exc:
+        logger.exception('Failed to delete registration')
+        raise HTTPException(status_code=503, detail='Registration could not be deleted') from exc
+    if not deleted:
+        raise HTTPException(status_code=409, detail='Registration is missing from storage')
+    del user_registrations[user_id]
+    _registration_owners.pop(user_id, None)
+    user_repos.pop(user_id, None)
+    get_github_service().repos.pop(user_id, None)
+    manager.log_buffers.pop(user_id, None)
+    manager._has_errors.pop(user_id, None)
+    socket = manager.websockets.get(user_id)
+    if socket is not None:
+        manager.disconnect(user_id, socket)
+        try:
+            await socket.close()
+        except (RuntimeError, WebSocketDisconnect, OSError):
+            pass
         
     logger.info(f"✓ User unregistered: {user_id}")
     
@@ -1551,18 +1287,15 @@ async def sync_repository(user_id: str, background_tasks: BackgroundTasks):
             repo_info = user_repos.get(user_id)
             if repo_info and repo_info.local_path:
                 # Pull existing repo
-                success = await github_service.pull_repository(user_id)
+                success = await github_service.pull_repository(user_id, registration.repo_token)
                 if success:
                     logger.info(f"Repository pulled for {user_id}")
                 else:
-                    logger.warning(f"Pull failed for {user_id}, trying fresh clone")
-                    result = await github_service.clone_repository(registration, force=True)
-                    if result:
-                        user_repos[user_id] = result
+                    logger.warning(f"Pull failed for {user_id}, preserving the existing checkout")
             else:
                 # Fresh clone
                 result = await github_service.clone_repository(registration)
-                if result:
+                if result and user_registrations.get(user_id) is registration:
                     user_repos[user_id] = result
                     logger.info(f"Repository cloned for {user_id}: {result.local_path}")
                 else:
@@ -1605,19 +1338,15 @@ async def list_repo_files(user_id: str, ext: Optional[str] = Query(None)):
     local = Path(repo_info.local_path)
     if not local.exists():
         raise HTTPException(status_code=404, detail="Repository path not found on disk")
-    # Discover repo subdirectory (repos/{user_id}/{owner}_{repo_name}/...)
     sub = local
-    children = [p for p in local.iterdir() if p.is_dir() and not p.name.startswith('.')]
-    if len(children) == 1 and any(children[0].iterdir()):
-        sub = children[0]
     from services.ast_service import EXTENSION_TO_LANGUAGE
     exts = {f".{e}" for e in (ext.split(",") if ext else [])}
     result = []
     for f in sorted(sub.rglob("*")):
-        if not f.is_file():
+        if not f.is_file() or f.resolve() != f.absolute():
             continue
         if any(part.startswith('.') or part in ('node_modules', '__pycache__', 'dist', 'build', '.git')
-               for part in f.parts):
+               for part in f.relative_to(sub).parts):
             continue
         rel = str(f.relative_to(sub)).replace("\\", "/")
         if ext and f.suffix not in exts:
@@ -1640,9 +1369,6 @@ async def visualize_repo(user_id: str):
     if not local.exists():
         raise HTTPException(status_code=404, detail="Repository path not found on disk")
     sub = local
-    children = [p for p in local.iterdir() if p.is_dir() and not p.name.startswith('.')]
-    if len(children) == 1 and any(children[0].iterdir()):
-        sub = children[0]
     # Check Redis cache
     cache_key = f"ast:repo:{user_id}:{repo_info.latest_commit or 'head'}"
     from utils.cache import get_cached, set_cached
@@ -1668,29 +1394,22 @@ async def get_repo_file_ast(user_id: str, request: Request):
     local = Path(repo_info.local_path)
     if not local.exists():
         raise HTTPException(status_code=404, detail="Repository path not found on disk")
-    # Discover repo subdirectory
-    children = [p for p in local.iterdir() if p.is_dir() and not p.name.startswith('.')]
-    if len(children) == 1 and any(children[0].iterdir()):
-        local = children[0]
     try:
         body = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Request body must be valid JSON with {\"file_path\": \"...\"}")
     file_path = body.get("file_path", "") if isinstance(body, dict) else ""
-    if not file_path:
+    if not isinstance(file_path, str) or not file_path:
         raise HTTPException(status_code=400, detail="file_path is required in request body")
-    target = (local / file_path).resolve()
-    # Safety check
-    if not str(target).startswith(str(local.resolve())):
-        raise HTTPException(status_code=403, detail="Path traversal not allowed")
-    if not target.exists():
+    if not _is_repo_relative_file(file_path, str(local)):
         raise HTTPException(status_code=404, detail=f"File not found: {file_path}")
+    target = local / file_path
     from services.ast_visualizer import get_ast_visualizer
     viz = get_ast_visualizer()
     try:
         content = target.read_text(encoding="utf-8", errors="replace")
-    except Exception:
-        content = ""
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail='Source file unavailable') from exc
     result = viz.parse_single_file(str(target), content)
     if result.get("error"):
         raise HTTPException(status_code=400, detail=result["error"])
@@ -1740,7 +1459,7 @@ _SERVER_LOG_RE = _re.compile(
     r" \| (\w+)"                                  # level
     r" \| (.*)$"                                   # message
 )
-_APP_LOG_PATH = Path(__file__).parent.parent / "logs" / "app.log"
+_APP_LOG_PATH = config.logs_path / 'app.log'
 
 @app.get("/api/v1/logs/server")
 async def get_server_logs(limit: int = 200, level: Optional[str] = None):
@@ -1846,11 +1565,8 @@ async def trigger_analysis(user_id: str, background_tasks: BackgroundTasks):
 @app.post("/api/v1/fix/apply/{user_id}")
 async def apply_fix_proposal(user_id: str, request: Request, background_tasks: BackgroundTasks):
     """
-    Apply a fix proposal to the user's repository:
-    1. Create a new branch (autocure/fix-<timestamp>)
-    2. Apply the code edits to the target files
-    3. Commit and push the branch to GitHub
-    4. Return the branch name and push URL
+    Queue an explicit review branch from stored proposals or a submitted batch.
+    A queued response means the request was accepted. Publication runs in the background.
 
     Request body: {
         "fixes": [
@@ -1878,89 +1594,72 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON body")
 
-    fixes = body.get("fixes", [])
-    if not fixes:
+    fixes = body.get('fixes') if isinstance(body, dict) else None
+    report_id = body.get('report_id') if isinstance(body, dict) else None
+    if report_id is not None:
+        if not isinstance(report_id, str) or not report_id or 'fixes' in body:
+            raise HTTPException(status_code=400, detail='Provide a report ID or a fixes array')
+        record = get_report_store().get(report_id)
+        if not record or record.user_id != user_id or record.report_type != 'analysis':
+            raise HTTPException(status_code=404, detail='Analysis report not found for this service')
+        if record.fix_status == 'pushed':
+            raise HTTPException(status_code=409, detail='This report already has a review branch')
+        fixes = json.loads(record.proposals_json or '[]')
+    if not isinstance(fixes, list) or not fixes:
         raise HTTPException(status_code=400, detail="No fixes provided. Expected 'fixes' array.")
+    if any(not isinstance(fix, dict) or any(not isinstance(fix.get(key), str) or not fix[key].strip()
+           for key in ('target_file', 'original_code', 'suggested_code')) for fix in fixes):
+        raise HTTPException(status_code=400, detail='Each fix requires a file, original code and suggested code')
 
     token = registration.access_token or registration.repo_token or ""
     _placeholders = {"your_github_token_here", "your_token_here", "changeme", ""}
     if not token or token.strip().lower() in _placeholders:
         raise HTTPException(status_code=400, detail="No valid GitHub token for this user. Cannot push changes.")
 
-    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-    branch_name = body.get("branch_name", "") or f"autocure/fix-{ts}"
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
+    branch_name = body.get("branch_name", "") or f"autocure/fix-{report_id or ts}"
+    if not isinstance(branch_name, str) or branch_name == registration.base_branch:
+        raise HTTPException(status_code=400, detail='A new review branch is required')
     commit_message = body.get("commit_message", "") or f"AutoCure: Apply {len(fixes)} fix(es)\n\nAutomatically generated by the Self-Healing System."
+    if not isinstance(commit_message, str):
+        raise HTTPException(status_code=400, detail='Expected a text commit message')
 
     github_service = get_github_service()
+
+    def record_status(status, branch_url='', compare_url=''):
+        if report_id:
+            try:
+                get_report_store().update_branch_info(report_id, branch_name, branch_url, compare_url, status)
+            except Exception:
+                logger.exception('Could not record branch status for report %s', report_id)
 
     async def _apply_and_push():
         try:
             base_branch = registration.base_branch or "main"
-
-            # 1. Create fix branch
-            success = await github_service.create_branch(user_id, branch_name, base_branch)
-            if not success:
-                logger.error(f"Failed to create branch {branch_name} for {user_id}")
-                await manager.broadcast_dashboard({
-                    "type": "fix",
-                    "message": f"[{user_id}] Fix branch creation failed: {branch_name}",
-                    "user_id": user_id,
-                    "timestamp": datetime.utcnow().isoformat(),
-                })
-                return
-
-            # 2. Apply each fix
-            applied = 0
-            for fix in fixes:
-                target_file = fix.get("target_file", "")
-                original_code = fix.get("original_code", "")
-                suggested_code = fix.get("suggested_code", "")
-                if not target_file or not suggested_code:
-                    continue
-
-                ok = await github_service.apply_fix_to_file(
-                    user_id, target_file, original_code, suggested_code
-                )
-                if ok:
-                    applied += 1
-                    logger.info(f"Fix applied: {target_file}")
-                else:
-                    logger.warning(f"Fix not applied: {target_file} (original code not found)")
-
-            if applied == 0:
-                logger.warning(f"No fixes were applied for {user_id}")
-                # Switch back to base branch
-                await github_service.switch_branch(user_id, base_branch)
-                await manager.broadcast_dashboard({
-                    "type": "fix",
-                    "message": f"[{user_id}] No fixes could be applied (code not found in files)",
-                    "user_id": user_id,
-                    "timestamp": datetime.utcnow().isoformat(),
-                })
-                return
-
-            # 3. Commit and push
-            commit_sha = await github_service.commit_and_push(
-                user_id, branch_name, commit_message, token
-            )
-
-            # 4. Switch back to base branch
-            await github_service.switch_branch(user_id, base_branch)
-
+            try:
+                commit_sha = await github_service.publish_fixes(user_id, base_branch, branch_name, fixes,
+                                                                commit_message, token)
+            except Exception:
+                logger.exception('Review publication failed for %s', user_id)
+                commit_sha = None
+            applied = len({fix['target_file'] for fix in fixes})
             if commit_sha:
                 # Build the branch URL
                 host, owner, repo_name = github_service._parse_repo_url(registration.repo_url)
                 branch_url = f"https://github.com/{owner}/{repo_name}/tree/{branch_name}"
                 compare_url = f"https://github.com/{owner}/{repo_name}/compare/{base_branch}...{branch_name}"
 
+                record_status('pushed', branch_url, compare_url)
                 logger.info(f"✓ Fix branch pushed: {branch_url}")
                 await manager.broadcast_dashboard({
                     "type": "fix",
+                    "report_id": report_id,
+                    "fix_status": "pushed",
                     "message": f"[{user_id}] Fix pushed: {branch_name} ({applied} file(s) modified)",
                     "user_id": user_id,
                     "branch_url": branch_url,
                     "compare_url": compare_url,
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
 
                 # Send email notification about the fix branch
@@ -1974,7 +1673,7 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
                             subject=f"AutoCure Fix Applied: {branch_name}",
                             html_body=f"""
                             <h2>AutoCure Fix Applied</h2>
-                            <p>A fix has been automatically applied and pushed to your repository.</p>
+                            <p>Your requested changes are ready for review.</p>
                             <ul>
                                 <li><strong>Branch:</strong> {branch_name}</li>
                                 <li><strong>Commit:</strong> {commit_sha[:8]}</li>
@@ -1987,23 +1686,20 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
                     except Exception as e:
                         logger.warning(f"Failed to send fix notification email: {e}")
             else:
+                record_status('failed')
                 logger.error(f"Push failed for {user_id} branch {branch_name}")
                 await manager.broadcast_dashboard({
                     "type": "fix",
+                    "report_id": report_id,
+                    "fix_status": "failed",
                     "message": f"[{user_id}] Fix commit/push failed for {branch_name}",
                     "user_id": user_id,
-                    "timestamp": datetime.utcnow().isoformat(),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
         except Exception as e:
             logger.error(f"Apply-fix pipeline failed: {e}")
             import traceback
             traceback.print_exc()
-            # Ensure we switch back to base branch
-            try:
-                await github_service.switch_branch(user_id, registration.base_branch or "main")
-            except Exception:
-                pass
-
     background_tasks.add_task(_apply_and_push)
     return {
         "status": "queued",
@@ -2029,6 +1725,16 @@ async def list_repo_branches(user_id: str):
     return {"user_id": user_id, "branches": branches}
 
 
+def _save_review(user_id, title, repository, review, email_service):
+    path = REPORTS_DIR / f'review_{uuid4().hex}.html'
+    return save_html_report(
+        path, email_service._build_review_email(review), report_type='review', user_id=user_id,
+        error_type=title, severity=review.overall_assessment or 'comment',
+        confidence=min(review.overall_score / 100, 1.0), root_cause=review.summary[:500],
+        source_file=repository,
+    )
+
+
 @app.post("/api/v1/review/{user_id}/branch")
 async def review_branch(user_id: str, request: Request, background_tasks: BackgroundTasks):
     """Trigger a code review for a specific branch (compared against base branch)."""
@@ -2040,8 +1746,8 @@ async def review_branch(user_id: str, request: Request, background_tasks: Backgr
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON body")
 
-    branch = body.get("branch", "")
-    if not branch:
+    branch = body.get('branch') if isinstance(body, dict) else None
+    if not isinstance(branch, str) or not branch.strip():
         raise HTTPException(status_code=400, detail="'branch' is required")
 
     registration = user_registrations[user_id]
@@ -2095,27 +1801,7 @@ async def review_branch(user_id: str, request: Request, background_tasks: Backgr
             logger.info(f"Branch {branch} reviewed: score={review_result.overall_score}")
 
             # Save report
-            report_html = email_service._build_review_email(review_result)
-            store = get_report_store()
-            import uuid as _uuid
-            ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-            safe_branch = "".join(ch if ch.isalnum() or ch in ("-", "_") else "_" for ch in branch)
-            rpt_filename = f"review_{ts}_branch_{safe_branch}_{_uuid.uuid4().hex[:6]}.html"
-            rpt_path = REPORTS_DIR / rpt_filename
-            rpt_path.write_text(report_html, encoding="utf-8")
-            report_id = store.insert(
-                file_path=str(rpt_path),
-                file_name=rpt_filename,
-                report_type="review",
-                user_id=user_id,
-                error_type=f"Branch Review: {branch}",
-                severity=review_result.overall_assessment or "comment",
-                confidence=min(review_result.overall_score / 100.0, 1.0) if review_result.overall_score else 0.0,
-                root_cause=review_result.summary[:500] if review_result.summary else "",
-                source_file=f"{owner}/{repo_name}",
-                line_number=0,
-                proposals_count=len(review_result.comments),
-            )
+            report_id = _save_review(user_id, pr_info.title, f'{owner}/{repo_name}', review_result, email_service)
 
             # Send email
             cfg = get_config()
@@ -2129,7 +1815,7 @@ async def review_branch(user_id: str, request: Request, background_tasks: Backgr
                 "message": f"[{user_id}] Branch review: {branch} (score: {review_result.overall_score})",
                 "user_id": user_id,
                 "report_id": report_id,
-                "timestamp": datetime.utcnow().isoformat(),
+                "timestamp": datetime.now(timezone.utc).isoformat(),
             })
         except Exception as e:
             logger.error(f"Branch review failed: {e}")
@@ -2210,6 +1896,8 @@ async def review_pull_request(user_id: str, pr_info: PRInfo, background_tasks: B
             except Exception as cmt_err:
                 logger.warning(f"Failed to post PR comment: {cmt_err}")
 
+            report_id = _save_review(user_id, f'PR Review: #{pr_info.pr_number}', registration.repo_url,
+                                     review_result, email_service)
             # Send review email
             cfg = get_config()
             to_email = registration.notification_email or registration.email or cfg.email.admin_email
@@ -2226,6 +1914,7 @@ async def review_pull_request(user_id: str, pr_info: PRInfo, background_tasks: B
                 user_id=user_id,
                 payload={
                     "pr_number": pr_info.pr_number,
+                    "report_id": report_id,
                     "score": review_result.overall_score,
                     "approved": review_result.approved,
                     "comments_count": len(review_result.comments),
@@ -2343,10 +2032,6 @@ def _build_github_review_markdown(
 @app.post("/api/v1/webhook/github")
 async def github_webhook(request: Request, background_tasks: BackgroundTasks):
     """GitHub webhook endpoint for PR and push events."""
-    # Direct stderr print — guaranteed to appear even if logging is broken
-    import sys as _sys
-    print(f"[WEBHOOK HIT] {datetime.utcnow().isoformat()} - /api/v1/webhook/github", file=_sys.stderr, flush=True)
-
     body = await request.body()
 
     # ── Verify HMAC signature if webhook secret is configured ──
@@ -2364,12 +2049,16 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
             logger.warning("Webhook rejected: invalid signature")
             raise HTTPException(status_code=401, detail="Invalid signature")
 
-    payload = json.loads(body)
+    try:
+        payload = json.loads(body)
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(status_code=400, detail='Invalid JSON body') from exc
+    if not isinstance(payload, dict) or not isinstance(payload.get('repository', {}), dict):
+        raise HTTPException(status_code=400, detail='Invalid webhook payload')
     event_type = request.headers.get("X-GitHub-Event", "")
     action = payload.get("action", "")
     repo_name_from_payload = payload.get("repository", {}).get("full_name", "")
 
-    print(f"[WEBHOOK] event={event_type}, action={action}, repo={repo_name_from_payload}", file=_sys.stderr, flush=True)
     logger.info(f"Webhook received: event={event_type}, action={action}, repo={repo_name_from_payload}")
 
     # ── Handle Push events (commit review) ──
@@ -2396,8 +2085,7 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
                     # 1. Pull latest code
                     repo_info = user_repos.get(target_user)
                     if repo_info and repo_info.local_path:
-                        await github_service.pull_repository(target_user)
-                        logger.info(f"Webhook: pulled latest for {target_user}")
+                        await github_service.pull_repository(target_user, token=registration.repo_token)
                     else:
                         result = await github_service.clone_repository(registration)
                         if result:
@@ -2487,27 +2175,8 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
                         logger.warning(f"Webhook: failed to post commit comment: {cmt_err}")
 
                     # 6. Save review report to report store
-                    report_html = email_service._build_review_email(review_result)
-                    store = get_report_store()
-                    import uuid as _uuid
-                    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-                    rpt_filename = f"review_{ts}_{commit_sha[:8]}_{_uuid.uuid4().hex[:6]}.html"
-                    rpt_path = REPORTS_DIR / rpt_filename
-                    rpt_path.write_text(report_html, encoding="utf-8")
-                    report_id = store.insert(
-                        file_path=str(rpt_path),
-                        file_name=rpt_filename,
-                        report_type="review",
-                        user_id=target_user,
-                        error_type=f"Code Review: {commit_msg[:60]}",
-                        severity=review_result.overall_assessment or "comment",
-                        confidence=min(review_result.overall_score / 100.0, 1.0) if review_result.overall_score else 0.0,
-                        root_cause=review_result.summary[:500] if review_result.summary else "",
-                        source_file=f"{owner}/{repo_name}",
-                        line_number=0,
-                        proposals_count=len(review_result.comments),
-                    )
-                    logger.info(f"Webhook: review report saved -> {rpt_filename} (id={report_id})")
+                    report_id = _save_review(target_user, f'Code Review: {commit_msg[:60]}',
+                                             f'{owner}/{repo_name}', review_result, email_service)
 
                     # 7. Send review email
                     cfg = get_config()
@@ -2525,7 +2194,7 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
                         "message": f"[{target_user}] Commit review: {commit_msg[:80]} (score: {review_result.overall_score})",
                         "user_id": target_user,
                         "report_id": report_id,
-                        "timestamp": datetime.utcnow().isoformat(),
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
                     })
 
                 except Exception as e:
@@ -2561,9 +2230,7 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
                 repo_url=repo_url,
             )
             # Trigger auto-review
-            background_tasks.add_task(
-                review_pull_request, target_user, pr_info, background_tasks
-            )
+            await review_pull_request(target_user, pr_info, background_tasks)
             logger.info(f"Webhook: auto-review queued for PR #{pr_info.pr_number} ({target_user})")
 
     return {"status": "received"}
@@ -2578,7 +2245,7 @@ async def health_check():
     """Health check endpoint."""
     return {
         "status": "healthy",
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "version": "2.0.0",
     }
 
@@ -2588,7 +2255,7 @@ async def system_status():
     """Get system status and statistics."""
     return {
         "status": "running",
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "active_connections": len(manager.active_connections),
         "registered_users": len(user_registrations),
         "repositories_synced": len(user_repos),
@@ -2794,7 +2461,8 @@ async def parse_file_endpoint(body: dict):
     if not repo_info or not repo_info.local_path:
         raise HTTPException(status_code=404, detail="Repository not found for user")
 
-    import os
+    if not _is_repo_relative_file(file_path, repo_info.local_path):
+        raise HTTPException(status_code=404, detail='Repository file not found')
     full_path = os.path.join(repo_info.local_path, file_path)
     ast_service = get_ast_service()
     root = ast_service.parse_file(full_path)
@@ -2924,7 +2592,7 @@ async def dashboard_summary(request: Request):
         "total_errors": total_errors,
         "total_reports": report_stats.get("total", 0),
         "ai_provider": config.ai.provider,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
 
@@ -2949,7 +2617,7 @@ async def list_reports(
         limit=limit,
         offset=offset,
     )
-    total = store.count(user_id=user_id, report_type=report_type)
+    total = store.count(user_id=user_id, report_type=report_type, error_type=error_type)
     return {
         "reports": [
             {
@@ -3010,6 +2678,10 @@ async def get_report_meta(report_id: str):
         "line_number": rec.line_number,
         "file_name": rec.file_name,
         "report_type": rec.report_type,
+        "fix_status": rec.fix_status,
+        "branch_name": rec.branch_name,
+        "compare_url": rec.compare_url,
+        "branch_url": rec.branch_url,
         "proposals_count": rec.proposals_count,
         "proposals": proposals,
         "created_at": rec.created_at,
@@ -3057,7 +2729,11 @@ async def delete_report(report_id: str):
     if not rec:
         raise HTTPException(status_code=404, detail="Report not found")
 
-    store.delete_with_file(report_id)
+    try:
+        if not store.delete_with_file(report_id):
+            raise HTTPException(status_code=409, detail='Report was not deleted')
+    except OSError as exc:
+        raise HTTPException(status_code=503, detail='Report file unavailable') from exc
     return {"status": "deleted", "report_id": report_id}
 
 
@@ -3100,12 +2776,13 @@ def main():
     
     config = get_config()
     
+    reload = os.getenv('UVICORN_RELOAD', 'false').lower() in ('1', 'true')
     uvicorn.run(
-        "main:app",
+        'main:app' if reload else app,
         host=config.server.host,
         port=config.server.port,
-        reload=os.getenv("UVICORN_RELOAD", "false").lower() in ("1", "true"),
-        reload_dirs=[str(Path(__file__).parent)],
+        reload=reload,
+        reload_dirs=[str(Path(__file__).parent)] if reload else None,
         log_level="info",
         access_log=True,
         use_colors=True,

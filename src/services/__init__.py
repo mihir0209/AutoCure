@@ -12,27 +12,22 @@ Contains:
 """
 
 from .log_analyzer import LogAnalyzer
-from .ast_service import ASTService
-from .github_service import GitHubService
-from .error_replicator import ErrorReplicator
-from .ai_analyzer import AIAnalyzer
+from .ast_service import ASTService, get_ast_service
+from .github_service import GitHubService, get_github_service
+from .error_replicator import ErrorReplicator, get_error_replicator
+from .ai_analyzer import AIAnalyzer, get_ai_analyzer
 try:
     from .autogen_analyzer import AutoGenAnalyzer, get_autogen_analyzer
 except ImportError:
     AutoGenAnalyzer = None  # type: ignore
     get_autogen_analyzer = None  # type: ignore
-from .email_service import EmailService
+from .email_service import EmailService, get_email_service
 from .ast_trace_service import ASTTraceService, get_ast_trace_service
 from .confidence_validator import ConfidenceValidator, get_confidence_validator
 
 
 # Singleton instances (lazy initialization)
 _log_analyzer = None
-_ast_service = None
-_github_service = None
-_error_replicator = None
-_ai_analyzer = None
-_email_service = None
 
 
 def get_log_analyzer() -> LogAnalyzer:
@@ -40,47 +35,6 @@ def get_log_analyzer() -> LogAnalyzer:
     if _log_analyzer is None:
         _log_analyzer = LogAnalyzer()
     return _log_analyzer
-
-
-def get_ast_service() -> ASTService:
-    global _ast_service
-    if _ast_service is None:
-        _ast_service = ASTService()
-    return _ast_service
-
-
-def get_github_service() -> GitHubService:
-    global _github_service
-    if _github_service is None:
-        from config import get_config
-        config = get_config()
-        _github_service = GitHubService(
-            repos_base_path=config.github.repos_base_path,
-            default_token=config.github.default_token
-        )
-    return _github_service
-
-
-def get_error_replicator() -> ErrorReplicator:
-    global _error_replicator
-    if _error_replicator is None:
-        _error_replicator = ErrorReplicator()
-    return _error_replicator
-
-
-def get_ai_analyzer() -> AIAnalyzer:
-    """Returns the AI analyzer (uses Azure OpenAI / Groq / Cerebras based on config)."""
-    global _ai_analyzer
-    if _ai_analyzer is None:
-        _ai_analyzer = AIAnalyzer()
-    return _ai_analyzer
-
-
-def get_email_service() -> EmailService:
-    global _email_service
-    if _email_service is None:
-        _email_service = EmailService()
-    return _email_service
 
 
 __all__ = [

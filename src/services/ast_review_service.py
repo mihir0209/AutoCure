@@ -59,10 +59,11 @@ class ASTReviewService:
 
             old_code = self._read_at_ref(repo_root, file_path, base_ref)
             new_code = self._read_at_ref(repo_root, file_path, head_ref)
-            if new_code is None:
+            if not head_ref:
                 new_code = self._read_working_file(repo_root, file_path)
-
-            if old_code is None and new_code is None:
+            if ((old_code is None and base_ref and f.get('status') != 'added')
+                    or (new_code is None and f.get('status') != 'removed')
+                    or (old_code is None and new_code is None)):
                 continue
 
             file_diff = self._compare_file(file_path, lang, old_code or "", new_code or "")
@@ -286,7 +287,7 @@ class ASTReviewService:
         if not ref:
             return None
         candidates = [ref]
-        if "/" not in ref and not re.fullmatch(r"[0-9a-f]{7,40}", ref):
+        if not ref.startswith(('refs/', 'origin/')) and not re.fullmatch(r"[0-9a-f]{7,40}", ref):
             candidates.append(f"origin/{ref}")
         for cand in candidates:
             out = self._run_git(repo_root, ["show", f"{cand}:{file_path}"])

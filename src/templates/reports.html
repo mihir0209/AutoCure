@@ -57,7 +57,7 @@
 <div id="showChangesModal" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.55);z-index:1000;align-items:center;justify-content:center;">
   <div style="background:var(--card-bg,#1e1e2e);border-radius:12px;width:700px;max-width:95vw;max-height:80vh;display:flex;flex-direction:column;box-shadow:0 8px 32px rgba(0,0,0,.4);">
     <div style="padding:16px 20px;border-bottom:1px solid var(--border,#333);display:flex;align-items:center;justify-content:space-between;">
-      <h3 style="margin:0;font-size:1.1rem;"><i class="ph ph-git-branch"></i> Changes Applied</h3>
+      <h3 style="margin:0;font-size:1.1rem;"><i class="ph ph-git-branch"></i> Proposed changes</h3>
       <button class="btn btn-sm btn-ghost" onclick="closeChangesModal()"><i class="ph ph-x"></i></button>
     </div>
     <div id="showChangesBody" style="padding:20px;overflow-y:auto;flex:1;"></div>
@@ -126,13 +126,11 @@ async function loadReports() {
         var confPct = Math.min(r.confidence * 100, 100);
         var confCls = confPct >= 75 ? 'badge-success' : (confPct >= 50 ? 'badge-warning' : 'badge-danger');
         var fixStatus = r.fix_status || 'pending';
-        var statusHtml = STATUS_BADGE[fixStatus] || STATUS_BADGE.pending;
+        var statusHtml = r.proposals_count ? (STATUS_BADGE[fixStatus] || STATUS_BADGE.pending) : '';
         var changesBtn = '';
         if (r.proposals_count > 0) {
           changesBtn = '<button class="btn btn-sm btn-primary" onclick="openChangesModal(\'' +
-            r.report_id + '\',\'' + escapeHtml(r.user_id||'') + '\',\'' +
-            escapeHtml(r.compare_url||'') + '\',\'' + escapeHtml(r.branch_name||'') + '\',\'' +
-            fixStatus + '\')"><i class="ph ph-git-diff"></i> Show Changes</button> ';
+            r.report_id + '\')"><i class="ph ph-git-diff"></i> Show Changes</button> ';
         }
         return '<tr>' +
           '<td><span class="badge ' + (SEV_BADGE[r.severity]||'badge-info') + '">' + escapeHtml(r.severity) + '</span></td>' +
@@ -167,7 +165,7 @@ async function loadReports() {
 async function deleteReport(id) {
   if (!confirm('Delete this report?')) return;
   try {
-    await fetch('/api/v1/reports/'+id, { method: 'DELETE' });
+    await api('/api/v1/reports/'+id, { method: 'DELETE' });
     showToast('Report deleted', 'success');
     loadReports(); loadStats();
   } catch(e) {
@@ -179,14 +177,16 @@ loadStats();
 loadReports();
 
 // ── Show Changes Modal ──
-var _changesReportId = '', _changesUserId = '', _changesCompareUrl = '', _changesBranch = '', _changesStatus = '';
+var _changesReportId = '';
 
-async function openChangesModal(reportId, userId, compareUrl, branchName, fixStatus) {
+dashboardWS.onMessage(function(event) {
+  if (event.type !== 'fix' || !event.report_id || !event.fix_status) return;
+  loadReports();
+  if (_changesReportId === event.report_id) openChangesModal(event.report_id);
+});
+
+async function openChangesModal(reportId) {
   _changesReportId = reportId;
-  _changesUserId = userId;
-  _changesCompareUrl = compareUrl;
-  _changesBranch = branchName;
-  _changesStatus = fixStatus;
 
   var modal = document.getElementById('showChangesModal');
   var body = document.getElementById('showChangesBody');
@@ -194,19 +194,39 @@ async function openChangesModal(reportId, userId, compareUrl, branchName, fixSta
   modal.style.display = 'flex';
   body.innerHTML = '<p class="text-muted">Loading proposals…</p>';
 
-  // Build footer buttons based on fix status
-  var footerHtml = '<button class="btn btn-sm btn-ghost" onclick="closeChangesModal()">Close</button>';
-  if (fixStatus === 'pushed' && compareUrl) {
-    footerHtml = '<button class="btn btn-sm btn-ghost" onclick="closeChangesModal()">Close</button>' +
-      '<a href="' + escapeHtml(compareUrl) + '" target="_blank" class="btn btn-sm btn-success">' +
-      '<i class="ph ph-github-logo"></i> View Changes on GitHub</a>';
-  }
-  footer.innerHTML = footerHtml;
+  footer.innerHTML = '<button class="btn btn-sm btn-ghost" onclick="closeChangesModal()">Close</button>';
 
   try {
-    var data = await api('/api/v1/reports/' + reportId + '/proposals');
+    var data = await api('/api/v1/reports/' + reportId);
+    if (_changesReportId !== reportId) return;
     var proposals = data.proposals || [];
-    _changesUserId = data.user_id || userId;
+    var fixStatus = data.fix_status, branchName = data.branch_name;
+    if (fixStatus === 'pushed' && data.compare_url) {
+      var link = document.createElement('a');
+      link.className = 'btn btn-sm btn-success';
+      link.href = data.compare_url;
+      link.target = '_blank';
+      link.textContent = 'View changes on GitHub';
+      footer.appendChild(link);
+    } else if (USER_ROLE === 'admin' && fixStatus !== 'pushed' && proposals.length) {
+      var button = document.createElement('button');
+      button.className = 'btn btn-sm btn-primary';
+      button.textContent = 'Push review branch';
+      button.onclick = async function() {
+        button.disabled = true;
+        try {
+          var result = await api('/api/v1/fix/apply/' + encodeURIComponent(data.user_id), {
+            method: 'POST', body: JSON.stringify({report_id: reportId})
+          });
+          button.textContent = 'Queued';
+          showToast('Queued ' + result.branch_name + ' for publication', 'info');
+        } catch (error) {
+          button.disabled = false;
+          showToast('Could not queue review branch. ' + error.message, 'error');
+        }
+      };
+      footer.appendChild(button);
+    }
 
     // Status banner
     var bannerHtml = '';
@@ -218,13 +238,13 @@ async function openChangesModal(reportId, userId, compareUrl, branchName, fixSta
     } else if (fixStatus === 'failed') {
       bannerHtml = '<div style="background:rgba(207,34,46,0.15);border:1px solid rgba(207,34,46,0.3);border-radius:8px;padding:12px;margin-bottom:16px;display:flex;align-items:center;gap:10px;">' +
         '<i class="ph ph-x-circle" style="font-size:1.4rem;color:#cf222e;"></i>' +
-        '<div><strong style="color:#cf222e;">Auto-fix push failed</strong>' +
+        '<div><strong style="color:#cf222e;">Review branch push failed</strong>' +
         '<p class="text-sm text-muted" style="margin:2px 0 0;">The fix proposals are shown below for reference.</p></div></div>';
     } else if (fixStatus === 'no_token') {
       bannerHtml = '<div style="background:rgba(130,80,223,0.15);border:1px solid rgba(130,80,223,0.3);border-radius:8px;padding:12px;margin-bottom:16px;display:flex;align-items:center;gap:10px;">' +
         '<i class="ph ph-key" style="font-size:1.4rem;color:#8250df;"></i>' +
         '<div><strong style="color:#8250df;">No PAT token configured</strong>' +
-        '<p class="text-sm text-muted" style="margin:2px 0 0;">Register a token to enable auto-push.</p></div></div>';
+        '<p class="text-sm text-muted" style="margin:2px 0 0;">Branch publication requires repository write access.</p></div></div>';
     }
 
     if (proposals.length === 0) {
@@ -247,11 +267,13 @@ async function openChangesModal(reportId, userId, compareUrl, branchName, fixSta
       '</div>';
     }).join('');
   } catch(e) {
+    if (_changesReportId !== reportId) return;
     body.innerHTML = '<div class="empty-state"><i class="ph ph-warning"></i><p>Failed to load proposals.</p></div>';
   }
 }
 
 function closeChangesModal() {
+  _changesReportId = '';
   document.getElementById('showChangesModal').style.display = 'none';
 }
 </script>

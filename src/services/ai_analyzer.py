@@ -15,7 +15,7 @@ import json
 import os
 import re
 from typing import Optional, List, Dict, Any, Tuple
-from datetime import datetime
+from datetime import datetime, timezone
 import aiohttp
 
 from config import get_config
@@ -165,8 +165,7 @@ class AIAnalyzer:
         }
         category = category_map.get(err_type, "logic_error" if "Error" in err_type else "other")
         root_cause = (
-            f"{err_type}: {msg}. "
-            f"AST analysis localized error to {error.source_file or 'unknown'}:{error.line_number or 0}."
+            f"Mock analysis of {err_type} at {error.source_file or 'unknown'}:{error.line_number or 0}. {msg}"
         )
 
         mock_data = {
@@ -180,97 +179,12 @@ class AIAnalyzer:
         }
         return json.dumps(mock_data)
 
-    def _generate_mock_fix_json(
-        self,
-        error: DetectedError,
-        analysis: RootCauseAnalysis,
-        source_code: str = "",
-    ) -> str:
-        target_file = str(error.source_file or "unknown")
-        line_number = int(error.line_number or 1)
-        original_code = ""
-        suggested_code = ""
-
-        if source_code:
-            lines = source_code.splitlines()
-            for l in lines:
-                if l.strip().startswith(">>>"):
-                    clean = re.sub(r'^\s*>>>\s*\d+\s*\|\s*', '', l)
-                    if clean:
-                        original_code = clean
-                        break
-            if not original_code and 0 < line_number <= len(lines):
-                original_code = lines[line_number - 1].strip()
-
-        if not original_code:
-            original_code = "# Execution failure"
-
-        err_type = error.error_type or ""
-        msg = error.message or ""
-
-        if "ZeroDivision" in err_type or "division by zero" in msg:
-            div_match = re.search(r'/\s*([a-zA-Z_]\w*)', original_code)
-            div_var = div_match.group(1) if div_match else "count"
-            suggested_code = (
-                f"return total / {div_var} if {div_var} != 0 else 0"
-                if "return" in original_code else
-                f"if {div_var} != 0:\n    {original_code}"
-            )
-            explanation = "Guard against ZeroDivisionError by checking that divisor is non-zero."
-        elif "IndexError" in err_type or "out of range" in msg:
-            suggested_code = (
-                "return items[index] if 0 <= index < len(items) else None"
-                if "return" in original_code else
-                f"if 0 <= index < len(items):\n    {original_code}"
-            )
-            explanation = "Check sequence bounds before indexing to avoid IndexError."
-        elif "KeyError" in err_type:
-            suggested_code = (
-                "return data.get(key, None)"
-                if "return" in original_code else
-                f"if key in data:\n    {original_code}"
-            )
-            explanation = "Check key existence or use .get() with fallback."
-        elif "TypeError" in err_type:
-            suggested_code = f"if val is not None:\n    {original_code}"
-            explanation = "Validate types and nullability before evaluation."
-        else:
-            suggested_code = (
-                f"try:\n    {original_code}\nexcept Exception as e:\n    return None"
-            )
-            explanation = "Defensive exception handling around vulnerable statement."
-
-        mock_fix = {
-            "proposals": [
-                {
-                    "target_file": target_file,
-                    "line_number": line_number,
-                    "original_code": original_code,
-                    "suggested_code": suggested_code,
-                    "explanation": explanation,
-                    "risk_level": "low",
-                    "confidence": 0.95,
-                    "side_effects": [],
-                }
-            ]
-        }
-        return json.dumps(mock_fix)
-
-    def _generate_mock_review_json(self, pr_info: PRInfo) -> str:
+    def _generate_mock_review_json(self) -> str:
         mock_review = {
-            "overall_assessment": "approve",
-            "overall_score": 90,
-            "summary": "Mock PR review completed successfully: code conforms to standards and passes syntax validation.",
-            "comments": [
-                {
-                    "file_path": "main.py",
-                    "line_number": 1,
-                    "severity": "info",
-                    "comment_type": "best_practice",
-                    "message": "Module follows recommended structure.",
-                    "suggested_fix": None,
-                }
-            ],
+            "overall_assessment": "comment",
+            "overall_score": 0,
+            "summary": "Mock review. No AI assessment or test results are available.",
+            "comments": [],
         }
         return json.dumps(mock_review)
 
@@ -350,9 +264,21 @@ class AIAnalyzer:
 
         if self.is_mock:
             logger.info("Using mock AI provider for fix proposal generation")
-            response_text = self._generate_mock_fix_json(error, analysis, source_code)
-            conv.append({"role": "assistant", "content": response_text})
-            return self._parse_fix_response(response_text, error)
+            from healing.ast_patcher import ASTPatcher
+            if not repo_path or not error.source_file or not error.line_number:
+                return []
+            patch = ASTPatcher(repo_path).generate_patch(
+                error.source_file, error.line_number, error.error_type, error.message or '')
+            if not patch or '\n' in patch.original_line:
+                return []
+            proposal = FixProposal(
+                target_file=patch.file_path.replace('\\', '/'), line_number=patch.line_number,
+                original_code=patch.original_line, suggested_code=patch.patched_line,
+                explanation=patch.explanation, confidence=patch.confidence, risk_level='medium',
+                side_effects=['Review fallback behavior and run the project tests before applying.'],
+            )
+            conv.append({'role': 'assistant', 'content': json.dumps({'proposals': [proposal.model_dump(mode='json')]})})
+            return [proposal]
 
         response_text = await self._call_ai_with_tools(conv, repo_path=repo_path)
         return self._parse_fix_response(response_text, error)
@@ -375,7 +301,7 @@ class AIAnalyzer:
         )
         if self.is_mock:
             logger.info("Using mock AI provider for PR review")
-            response = self._generate_mock_review_json(pr_info)
+            response = self._generate_mock_review_json()
             return self._parse_review_response(response, pr_info, ast_review=ast_review)
 
         prompt = self._build_review_prompt(pr_diff, pr_info, ast_review)
@@ -667,12 +593,7 @@ class AIAnalyzer:
             if "FIX" in last_msg.upper():
                 content = json.dumps({"proposals": []})
             elif "REVIEW" in last_msg.upper():
-                content = json.dumps({
-                    "overall_assessment": "approve",
-                    "overall_score": 90,
-                    "summary": "Mock review passed",
-                    "comments": [],
-                })
+                content = self._generate_mock_review_json()
             else:
                 content = json.dumps({
                     "root_cause": "Mock root cause analysis",
@@ -897,7 +818,7 @@ class AIAnalyzer:
                 ast_diffs=(ast_review or {}).get("ast_diffs", []),
                 reference_traces=(ast_review or {}).get("reference_traces", []),
                 manual_flags=(ast_review or {}).get("manual_flags", []),
-                reviewed_at=datetime.utcnow(),
+                reviewed_at=datetime.now(timezone.utc),
             )
         
         # Fallback to manual dict parsing
@@ -928,7 +849,7 @@ class AIAnalyzer:
             ast_diffs=(ast_review or {}).get("ast_diffs", []),
             reference_traces=(ast_review or {}).get("reference_traces", []),
             manual_flags=(ast_review or {}).get("manual_flags", []),
-            reviewed_at=datetime.utcnow(),
+            reviewed_at=datetime.now(timezone.utc),
         )
 
 

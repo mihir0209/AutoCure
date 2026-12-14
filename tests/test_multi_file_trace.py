@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 from services.ast_trace_service import ASTTraceService
 from services.ai_analyzer import AIAnalyzer
 from utils.models import DetectedError, ASTNode
-from main import _build_call_chain, _normalize_line_number
+from main import _build_call_chain
 
 
 @pytest.fixture

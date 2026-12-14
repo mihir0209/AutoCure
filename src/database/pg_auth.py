@@ -6,7 +6,8 @@ import hashlib
 import os
 import secrets
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
+from contextlib import closing
 from typing import Dict, Optional
 
 import psycopg2
@@ -42,7 +43,7 @@ class PgAuthManager:
     def _conn(self):
         c = psycopg2.connect(self._dsn)
         c.autocommit = True
-        return c
+        return closing(c)
 
     def _ensure_schema(self):
         with self._conn() as conn:
@@ -82,7 +83,7 @@ class PgAuthManager:
                     cur.execute(
                         "INSERT INTO auth_users (username, password_hash, salt, role, created_at) "
                         "VALUES (%s, %s, %s, %s, %s)",
-                        (username, h, salt, role, datetime.utcnow().isoformat()),
+                        (username, h, salt, role, datetime.now(timezone.utc).isoformat()),
                     )
                 except psycopg2.errors.UniqueViolation:
                     raise ValueError(f"Username '{username}' already exists")

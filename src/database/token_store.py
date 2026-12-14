@@ -8,6 +8,7 @@ secret manager or encryption-at-rest).
 """
 
 import sqlite3
+from contextlib import closing
 import base64
 from datetime import datetime
 from pathlib import Path
@@ -56,7 +57,7 @@ class TokenStore:
         return conn
 
     def _init_db(self):
-        with self._conn() as conn:
+        with closing(self._conn()) as conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS registrations (
                     user_id      TEXT PRIMARY KEY,
@@ -85,13 +86,14 @@ class TokenStore:
         base_branch: str = "main",
         notification_email: Optional[str] = None,
         owner: str = "",
+        created_at: Optional[str] = None,
     ):
         """Insert or update a user registration with encoded token."""
         encoded_token = _encode_token(repo_token)
-        with self._conn() as conn:
+        with closing(self._conn()) as conn:
             conn.execute("""
-                INSERT INTO registrations (user_id, email, repo_url, repo_token, base_branch, notification_email, owner)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO registrations (user_id, email, repo_url, repo_token, base_branch, notification_email, owner, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))
                 ON CONFLICT(user_id) DO UPDATE SET
                     email = excluded.email,
                     repo_url = excluded.repo_url,
@@ -99,12 +101,12 @@ class TokenStore:
                     base_branch = excluded.base_branch,
                     notification_email = excluded.notification_email,
                     owner = excluded.owner
-            """, (user_id, email, repo_url, encoded_token, base_branch, notification_email, owner))
+            """, (user_id, email, repo_url, encoded_token, base_branch, notification_email, owner, created_at))
             conn.commit()
 
     def get_registration(self, user_id: str) -> Optional[Dict[str, Any]]:
         """Get a single user registration with decoded token."""
-        with self._conn() as conn:
+        with closing(self._conn()) as conn:
             row = conn.execute(
                 "SELECT * FROM registrations WHERE user_id = ?", (user_id,)
             ).fetchone()
@@ -115,7 +117,7 @@ class TokenStore:
     def get_all_registrations(self) -> Dict[str, Dict[str, Any]]:
         """Load all registrations with decoded tokens."""
         result = {}
-        with self._conn() as conn:
+        with closing(self._conn()) as conn:
             rows = conn.execute("SELECT * FROM registrations").fetchall()
             for row in rows:
                 d = self._row_to_dict(row)
@@ -125,7 +127,7 @@ class TokenStore:
     def get_registrations_by_owner(self, owner: str) -> Dict[str, Dict[str, Any]]:
         """Load registrations belonging to a specific owner."""
         result = {}
-        with self._conn() as conn:
+        with closing(self._conn()) as conn:
             rows = conn.execute(
                 "SELECT * FROM registrations WHERE owner = ?", (owner,)
             ).fetchall()
@@ -136,12 +138,13 @@ class TokenStore:
 
     def delete_registration(self, user_id: str):
         """Delete a user registration."""
-        with self._conn() as conn:
-            conn.execute("DELETE FROM registrations WHERE user_id = ?", (user_id,))
+        with closing(self._conn()) as conn:
+            result = conn.execute("DELETE FROM registrations WHERE user_id = ?", (user_id,))
             conn.commit()
+            return result.rowcount == 1
 
     def count(self) -> int:
-        with self._conn() as conn:
+        with closing(self._conn()) as conn:
             return conn.execute("SELECT COUNT(*) FROM registrations").fetchone()[0]
 
     def _row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:

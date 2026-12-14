@@ -10,7 +10,7 @@ import os
 import secrets
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -84,7 +84,7 @@ class AuthManager:
             conn.execute(
                 "INSERT INTO users (username, password_hash, salt, role, created_at) "
                 "VALUES (?, ?, ?, ?, ?)",
-                (username, h, salt, role, datetime.utcnow().isoformat()),
+                (username, h, salt, role, datetime.now(timezone.utc).isoformat()),
             )
             conn.commit()
         except sqlite3.IntegrityError:

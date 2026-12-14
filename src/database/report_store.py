@@ -6,9 +6,10 @@ Stores the mapping between report IDs, files on disk, and analysis metadata.
 Reports themselves are full HTML files on the filesystem; this DB just indexes them.
 """
 
+import os
 import sqlite3
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass, field, asdict
@@ -26,6 +27,21 @@ DB_PATH = DB_DIR / "reports.db"
 
 REPORTS_DIR = Path(_cfg.logs_path).parent / "reports"
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def save_html_report(path: Path, html: str, **metadata) -> str:
+    """Only index a flushed file. Remove our new file if indexing fails."""
+    store = get_report_store()
+    report = path.open('x', encoding='utf-8')
+    try:
+        with report:
+            report.write(html)
+            report.flush()
+            os.fsync(report.fileno())
+        return store.insert(file_path=str(path), file_name=path.name, **metadata)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
 
 
 # ════════════════════════════════════════════════════════════════
@@ -148,7 +164,7 @@ class ReportStore:
     ) -> str:
         """Insert a new report record. Returns the generated report_id."""
         report_id = uuid.uuid4().hex[:12]
-        now = datetime.utcnow().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
 
         conn = self._get_conn()
         try:
@@ -161,7 +177,7 @@ class ReportStore:
                      proposals_json, created_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (report_id, user_id, error_type, severity, confidence,
+                (report_id, user_id, error_type, severity, self._norm_conf(confidence),
                  root_cause[:500], source_file, int(line_number or 0),
                  file_path, file_name, report_type, proposals_count,
                  proposals_json, now),
@@ -193,7 +209,7 @@ class ReportStore:
         compare_url: str = "",
         fix_status: str = "pending",
     ) -> bool:
-        """Update branch/fix info after auto-apply push."""
+        """Update branch information after an explicit apply request."""
         conn = self._get_conn()
         try:
             cur = conn.execute(
@@ -252,6 +268,7 @@ class ReportStore:
         self,
         user_id: Optional[str] = None,
         report_type: Optional[str] = None,
+        error_type: Optional[str] = None,
     ) -> int:
         """Count reports with optional filters."""
         clauses: List[str] = []
@@ -262,6 +279,9 @@ class ReportStore:
         if report_type:
             clauses.append("report_type = ?")
             params.append(report_type)
+        if error_type:
+            clauses.append('error_type LIKE ?')
+            params.append(f'%{error_type}%')
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         conn = self._get_conn()
         try:
@@ -294,7 +314,7 @@ class ReportStore:
 
     @staticmethod
     def _norm_conf(confidence: float) -> float:
-        """Normalize confidence to 0.0–1.0 scale. Values >1.0 are capped."""
+        """Accept fractions, legacy ten-point scores and percentages."""
         if confidence <= 1.0:
             return max(0.0, confidence)
         if confidence <= 10.0:
@@ -304,10 +324,11 @@ class ReportStore:
         return 1.0
 
     def normalize_existing_confidence(self) -> int:
-        """One-time migration: cap all confidence values >1.0 to 1.0. Returns rows updated."""
+        """Migrate legacy scores using the same rule as new inserts."""
         conn = self._get_conn()
         try:
-            cur = conn.execute("UPDATE reports SET confidence = 1.0 WHERE confidence > 1.0")
+            conn.create_function('norm_conf', 1, self._norm_conf)
+            cur = conn.execute('UPDATE reports SET confidence = norm_conf(confidence) WHERE confidence NOT BETWEEN 0 AND 1')
             conn.commit()
             logger.info(f"Normalized {cur.rowcount} report confidence values")
             return cur.rowcount

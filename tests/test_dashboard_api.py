@@ -9,56 +9,46 @@ Tests FastAPI endpoints:
   - POST /api/v1/fix/apply/{user_id} and /api/v1/repo/{user_id}/apply-fix
 """
 
-import sys
-from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-# Ensure src is on sys.path
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
-
-from main import app, user_registrations, user_repos
-from database.report_store import get_report_store
-from database.token_store import get_token_store
-from utils.models import UserRegistration, RepositoryInfo
+from conftest import make_log
 
 
-@pytest.fixture(scope="module", autouse=True)
-def setup_test_service():
-    """Ensure test-service registration and repo info exist for fix proposal tests."""
-    user_registrations["test-service"] = UserRegistration(
-        user_id="test-service",
-        repo_url="https://github.com/test/repo",
-        access_token="ghp_mock_token_for_dashboard_tests_1234567890",
-    )
-    user_repos["test-service"] = RepositoryInfo(
-        user_id="test-service",
-        repo_url="https://github.com/test/repo",
-        local_path="/tmp",
-    )
+REGISTRATION = dict(user_id='test-service', repo_url='https://github.com/test/repo',
+                    repo_token='offline-placeholder', email='test@example.org')
 
 
-@pytest.fixture(scope="module")
-def client():
-    """Spin up the FastAPI TestClient with lifespan events enabled."""
-    with TestClient(app) as test_client:
-        yield test_client
+@pytest.fixture(scope='module')
+def client(offline_server):
+    main, _, _ = offline_server
+    with TestClient(main.app) as http:
+        response = http.post('/api/v1/register', json=REGISTRATION)
+        assert response.status_code == 200, response.text
+        assert http.get('/api/v1/repo/test-service/status').json()['status'] == 'ready'
+        yield http
 
 
-@pytest.fixture(scope="module")
-def registered_report_id():
-    """Retrieve or ensure an existing report exists in the report store."""
-    store = get_report_store()
-    rep = store.get_latest_for_user("test-service")
-    if rep:
-        return rep.report_id
-
-    # Fallback to any latest report in store
-    reports = store.list_reports(limit=1)
-    if reports:
-        return reports[0].report_id
-
-    pytest.skip("No reports available in data/reports.db to test")
+@pytest.fixture(scope='module')
+def registered_report_id(client, offline_server):
+    _, github, repo = offline_server
+    before = (repo / 'processor.py').read_bytes()
+    github.reset_mock()
+    with client.websocket_connect('/ws/logs/test-service') as ws:
+        ws.send_json(make_log('ERROR', 'IndexError: list index out of range', 'processor.py', 2,
+                              'Traceback (most recent call last):\n  File "processor.py", line 2, in pick\n'
+                              '    return items[index]\nIndexError: list index out of range'))
+        assert ws.receive_json()['type'] == 'error_received'
+        result = ws.receive_json()
+    assert result['type'] == 'analysis_complete', result
+    info = result['payload']
+    assert info['error_type'] == 'IndexError' and info['confidence_met']
+    assert info['fix_proposals_count'] == 1 and not info['email_sent']
+    assert (repo / 'processor.py').read_bytes() == before
+    github.pull_repository.assert_not_called()
+    github.publish_fixes.assert_not_called()
+    assert info['report_id']
+    return info['report_id']
 
 
 # ============================================================================
@@ -79,7 +69,8 @@ def test_get_report_metadata(client, registered_report_id):
     assert "proposals" in data
     assert "view_url" in data
     assert isinstance(data["proposals"], list)
-    assert data["proposals_count"] >= 0
+    assert data['proposals_count'] == 1
+    assert data['error_type'] == 'IndexError'
 
 
 def test_get_report_proposals(client, registered_report_id):
@@ -91,11 +82,10 @@ def test_get_report_proposals(client, registered_report_id):
     assert data["report_id"] == registered_report_id
     assert "proposals" in data
     assert isinstance(data["proposals"], list)
-    if data["proposals"]:
-        p = data["proposals"][0]
-        assert "target_file" in p
-        assert "original_code" in p
-        assert "suggested_code" in p
+    p, = data['proposals']
+    assert p['target_file'] == 'processor.py' and p['line_number'] == 2
+    assert p['original_code'] == 'return items[index]'
+    assert p['suggested_code'] != p['original_code']
 
 
 def test_get_report_metadata_not_found(client):
@@ -145,6 +135,7 @@ def test_report_view_html_ast_nodes_and_fix_diff(client, registered_report_id):
 
 def test_visualizer_redirects_unauthenticated(client):
     """Verify accessing /visualizer without auth redirects to /login."""
+    client.cookies.clear()
     resp = client.get("/visualizer", follow_redirects=False)
     assert resp.status_code in (302, 307)
     assert "/login" in resp.headers.get("location", "")
@@ -159,10 +150,9 @@ def test_visualizer_authenticated(client):
         follow_redirects=False,
     )
     assert login_resp.status_code == 302
-    cookies = login_resp.cookies
-
     # Access visualizer with authenticated session
-    viz_resp = client.get("/visualizer", cookies=cookies)
+    viz_resp = client.get("/visualizer")
+    client.cookies.clear()
     assert viz_resp.status_code == 200
     assert "text/html" in viz_resp.headers.get("content-type", "")
     assert len(viz_resp.text) > 0
@@ -172,7 +162,7 @@ def test_visualizer_authenticated(client):
 # 4. Apply Fix Proposal Endpoints (/api/v1/fix/apply/{user_id})
 # ============================================================================
 
-def test_post_apply_fix_proposal_success(client):
+def test_post_apply_fix_proposal_success(client, offline_server):
     """Verify POST /api/v1/fix/apply/{user_id} queues fix application."""
     fix_payload = {
         "fixes": [
@@ -187,7 +177,8 @@ def test_post_apply_fix_proposal_success(client):
         "commit_message": "test: automated apply fix verification",
     }
 
-    # Test /api/v1/fix/apply/{user_id}
+    _, github, _ = offline_server
+    github.reset_mock()
     resp = client.post("/api/v1/fix/apply/test-service", json=fix_payload)
     assert resp.status_code == 200, f"Expected 200, got {resp.status_code}: {resp.text}"
     data = resp.json()
@@ -199,6 +190,35 @@ def test_post_apply_fix_proposal_success(client):
     resp_alias = client.post("/api/v1/repo/test-service/apply-fix", json=fix_payload)
     assert resp_alias.status_code == 200
     assert resp_alias.json()["status"] == "queued"
+    assert github.publish_fixes.await_count == 2
+    github.publish_fixes.assert_awaited_with('test-service', 'main', fix_payload['branch_name'],
+                                             fix_payload['fixes'], fix_payload['commit_message'],
+                                             REGISTRATION['repo_token'])
+
+
+def test_publish_from_saved_report_tracks_failures_retry_and_success(client, registered_report_id, offline_server):
+    _, github, _ = offline_server
+    github.reset_mock()
+    endpoint = '/api/v1/fix/apply/test-service'
+    url = f'/api/v1/reports/{registered_report_id}'
+    saved = client.get(url).json()
+    assert saved['fix_status'] == 'pending'
+    payload = {'report_id': registered_report_id}
+    assert client.post(endpoint, json=dict(payload, fixes=saved['proposals'])).status_code == 400
+    assert client.post(endpoint, json={'report_id': 'missing'}).status_code == 404
+    github.publish_fixes.assert_not_awaited()
+    github.publish_fixes.return_value = None
+    try:
+        assert client.post(endpoint, json=payload).json()['status'] == 'queued'
+        assert client.get(url).json()['fix_status'] == 'failed'
+    finally:
+        github.publish_fixes.return_value = 'abc123'
+    assert client.post(endpoint, json=payload).json()['status'] == 'queued'
+    updated = client.get(url).json()
+    assert updated['fix_status'] == 'pushed' and updated['compare_url'].endswith(updated['branch_name'])
+    assert github.publish_fixes.await_args.args[3] == saved['proposals']
+    assert client.post(endpoint, json=payload).status_code == 409
+    assert github.publish_fixes.await_count == 2
 
 
 def test_post_apply_fix_user_not_found(client):

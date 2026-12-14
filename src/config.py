@@ -147,14 +147,13 @@ class SystemConfig(BaseModel):
     logs_path: Path = Field(default_factory=lambda: Path("logs"))
     temp_path: Path = Field(default_factory=lambda: Path("temp"))
     
-    class Config:
-        arbitrary_types_allowed = True
+    model_config = {'arbitrary_types_allowed': True}
 
 
 def load_config() -> SystemConfig:
     """Load configuration from environment variables"""
     
-    base_path = Path(__file__).parent.parent
+    base_path = Path(os.getenv('AUTOCURE_DATA_ROOT') or Path(__file__).parent.parent).resolve()
     
     ai_config = AIConfig(
         provider=os.getenv("AI_PROVIDER", "groq"),

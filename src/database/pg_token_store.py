@@ -4,6 +4,7 @@ PostgreSQL-backed TokenStore — same interface as token_store.TokenStore.
 
 import base64
 from datetime import datetime
+from contextlib import closing
 from typing import Optional, Dict, Any
 
 import psycopg2
@@ -44,7 +45,7 @@ class PgTokenStore:
     def _conn(self):
         c = psycopg2.connect(self._dsn)
         c.autocommit = True
-        return c
+        return closing(c)
 
     def _ensure_schema(self):
         with self._conn() as conn:
@@ -72,14 +73,15 @@ class PgTokenStore:
         base_branch: str = "main",
         notification_email: Optional[str] = None,
         owner: str = "",
+        created_at: Optional[str] = None,
     ):
         encoded_token = _encode_token(repo_token)
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("""
                     INSERT INTO token_registrations
-                        (user_id, email, repo_url, repo_token, base_branch, notification_email, owner)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)
+                        (user_id, email, repo_url, repo_token, base_branch, notification_email, owner, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s, now()::text))
                     ON CONFLICT (user_id) DO UPDATE SET
                         email = EXCLUDED.email,
                         repo_url = EXCLUDED.repo_url,
@@ -87,7 +89,7 @@ class PgTokenStore:
                         base_branch = EXCLUDED.base_branch,
                         notification_email = EXCLUDED.notification_email,
                         owner = EXCLUDED.owner
-                """, (user_id, email, repo_url, encoded_token, base_branch, notification_email, owner))
+                """, (user_id, email, repo_url, encoded_token, base_branch, notification_email, owner, created_at))
 
     def get_registration(self, user_id: str) -> Optional[Dict[str, Any]]:
         with self._conn() as conn:
@@ -122,6 +124,7 @@ class PgTokenStore:
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM token_registrations WHERE user_id = %s", (user_id,))
+                return cur.rowcount == 1
 
     def count(self) -> int:
         with self._conn() as conn:

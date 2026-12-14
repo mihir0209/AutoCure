@@ -329,15 +329,15 @@ def test_ast_trace_build_ai_context(ast_trace_service):
 # ============================================================================
 
 @pytest.mark.asyncio
-async def test_mock_ai_analyzer_pipeline(ast_trace_service):
+async def test_mock_ai_analyzer_pipeline(ast_trace_service, tmp_path):
     """Test deterministic offline AI analysis and fix proposal generation."""
     analyzer = AIAnalyzer()
     assert analyzer.is_mock is True, "AI Analyzer should operate in mock mode when configured"
 
-    code = '''def get_user_avatar(users, index):
-    target = users[index]
-    return target['avatar']
+    code = '''def get_user(users, index):
+    return users[index]
 '''
+    (tmp_path / 'user_service.py').write_text(code)
     error = DetectedError(
         error_type="IndexError",
         message="list index out of range",
@@ -368,17 +368,23 @@ async def test_mock_ai_analyzer_pipeline(ast_trace_service):
     assert "IndexError" in analysis.root_cause
 
     # 2. Fix Proposal Generation
+    assert await analyzer.generate_fix_proposals(error, analysis, source_code='') == []
     proposals = await analyzer.generate_fix_proposals(
         error=error,
         analysis=analysis,
         source_code=trace.error_context_code,
         ast_context=ast_ctx,
         conversation=conversation,
+        repo_path=str(tmp_path),
     )
 
     assert len(proposals) >= 1
     prop = proposals[0]
     assert prop.target_file == "user_service.py"
     assert prop.line_number == 2
-    assert prop.suggested_code != ""
+    assert prop.original_code == 'return users[index]'
+    namespace = {}
+    exec(code.replace(prop.original_code, prop.suggested_code), namespace)
+    assert namespace['get_user']([], 0) is None
+    assert namespace['get_user'](['first', 'last'], -1) == 'last'
     assert prop.confidence >= 0.85

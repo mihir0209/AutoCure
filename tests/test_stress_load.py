@@ -8,13 +8,11 @@ import json
 import statistics
 import time
 import uuid
-from datetime import datetime
 
 import pytest
-import pytest_asyncio
 import websockets
 
-from conftest import make_log, WS_BASE, API_BASE
+from conftest import make_log
 
 # ── Thresholds ─────────────────────────────────────────────────────
 MAX_AVG_RESPONSE_MS = 500  # TC03: avg response time < 500ms
@@ -28,7 +26,7 @@ ERROR_LOG_RATIO = 0.2  # TC05: 20% error logs
 # TC01 — High Volume Log Ingestion
 # ═══════════════════════════════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_tc01_high_volume_log_ingestion():
+async def test_tc01_high_volume_log_ingestion(client):
     """
     Send a large JSON log stream through WebSocket.
     Verify the system processes all logs without delay or crash.
@@ -41,7 +39,10 @@ async def test_tc01_high_volume_log_ingestion():
         start = time.monotonic()
         for msg in messages:
             await ws.send(json.dumps(msg))
-        elapsed = time.monotonic() - start
+    elapsed = time.monotonic() - start
+    data = (await client.get(f'/api/v1/logs/{user_id}')).json()
+    assert data['total_logs'] == HIGH_VOLUME_COUNT
+    assert data['logs'][-1]['message'] == messages[-1]['message']
 
     avg_ms = (elapsed / HIGH_VOLUME_COUNT) * 1000
     print(
@@ -59,7 +60,7 @@ async def test_tc01_high_volume_log_ingestion():
 # TC02 — Multiple User Simulation
 # ═══════════════════════════════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_tc02_multiple_users_concurrent():
+async def test_tc02_multiple_users_concurrent(client):
     """
     Simulate CONCURRENT_USERS each streaming logs simultaneously.
     Verify no crash and all connections stay alive.
@@ -80,6 +81,7 @@ async def test_tc02_multiple_users_concurrent():
                 sent += 1
                 if i % 5 == 0:
                     errors += 1
+            await _check_error_responses(ws, errors)
         elapsed = time.monotonic() - start
         return {"user": uid, "sent": sent, "errors": errors, "elapsed": elapsed}
 
@@ -99,6 +101,16 @@ async def test_tc02_multiple_users_concurrent():
 
     assert total_sent == CONCURRENT_USERS * logs_per_user
     assert all(r["sent"] == logs_per_user for r in results)
+    for uid in user_ids:
+        logs = (await client.get(f'/api/v1/logs/{uid}')).json()['logs']
+        assert [log['message'] for log in logs] == [f'[{uid}] entry {i}' for i in range(logs_per_user)]
+
+
+async def _check_error_responses(ws, expected):
+    received = []
+    for _ in range(2 * expected):
+        received.append(json.loads(await asyncio.wait_for(ws.recv(), 15))['type'])
+    assert received.count('error_received') == received.count('analysis_complete') == expected
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -115,11 +127,17 @@ async def test_tc03_response_time():
     latencies = []
 
     uri = f"{WS_BASE}/{user_id}"
-    async with websockets.connect(uri) as ws:
+    dashboard_url = WS_BASE.removesuffix('/logs') + '/dashboard'
+    async with websockets.connect(dashboard_url) as dashboard, websockets.connect(uri) as ws:
         for i in range(count):
             msg = make_log(message=f"Latency test {i}")
             t0 = time.monotonic()
             await ws.send(json.dumps(msg))
+            # A dashboard broadcast confirms the server has processed the log.
+            event = json.loads(await asyncio.wait_for(dashboard.recv(), 5))
+            while event['type'] != 'log' or event['user_id'] != user_id:
+                event = json.loads(await asyncio.wait_for(dashboard.recv(), 5))
+            assert event['message'] == msg['message']
             t1 = time.monotonic()
             latencies.append((t1 - t0) * 1000)
 
@@ -143,7 +161,7 @@ async def test_tc03_response_time():
 # TC04 — Throughput Testing
 # ═══════════════════════════════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_tc04_throughput():
+async def test_tc04_throughput(client):
     """
     Send logs at high data rate and measure sustained throughput.
     Verify messages/sec stays above MIN_THROUGHPUT_MSG_SEC.
@@ -158,7 +176,8 @@ async def test_tc04_throughput():
         start = time.monotonic()
         for msg in messages:
             await ws.send(msg)
-        elapsed = time.monotonic() - start
+    assert (await client.get(f'/api/v1/logs/{user_id}')).json()['total_logs'] == count
+    elapsed = time.monotonic() - start
 
     throughput = count / elapsed
     print(
@@ -175,7 +194,7 @@ async def test_tc04_throughput():
 # TC05 — Error Handling Under Load
 # ═══════════════════════════════════════════════════════════════════
 @pytest.mark.asyncio
-async def test_tc05_error_handling_under_load():
+async def test_tc05_error_handling_under_load(client):
     """
     Send a mix of INFO, WARNING, and ERROR logs under load.
     Verify errors are classified correctly and system stays stable.
@@ -218,6 +237,7 @@ async def test_tc05_error_handling_under_load():
                 await ws.send(json.dumps(msg))
             except Exception:
                 send_errors += 1
+        await _check_error_responses(ws, error_count)
         elapsed = time.monotonic() - start
 
     print(f"\n  TC05 Error Handling ({count} msgs in {elapsed:.2f}s):")
@@ -228,6 +248,9 @@ async def test_tc05_error_handling_under_load():
     print(f"        Send errors: {send_errors}")
 
     assert send_errors == 0, f"{send_errors} messages failed to send"
+    data = (await client.get(f'/api/v1/logs/{user_id}', params={'limit': count})).json()
+    assert data['has_errors'] and data['total_logs'] == count
+    assert [r['level'] for r in data['logs']] == [r['level'] for r in messages]
     assert error_count > 0, "At least some ERROR logs must be sent"
     assert info_count > 0, "At least some INFO logs must be sent"
 

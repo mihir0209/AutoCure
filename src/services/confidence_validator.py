@@ -126,21 +126,18 @@ class ConfidenceValidator:
         )
         
         # Skip validation if no API endpoint available
-        if not error.api_endpoint:
-            logger.warning("No API endpoint for replication - using initial analysis only")
+        replicator = get_error_replicator()
+        if error.is_autocure_try or not error.api_endpoint or not (base_url or replicator.base_url):
+            logger.info("Replication skipped, using initial analysis only")
             result.confidence_score = initial_analysis.confidence * 100
             result.confidence_met = result.confidence_score >= self.confidence_threshold
             result.consistent_root_cause = initial_analysis.root_cause
             return result
         
         # Run error replication with variations
-        replicator = get_error_replicator()
-        
         try:
-            async with replicator:
-                result.replication_summary = await replicator.replicate_error(
-                    error, base_url
-                )
+            # replicate_error manages its own per-call session for concurrent requests.
+            result.replication_summary = await replicator.replicate_error(error, base_url)
         except Exception as e:
             logger.error(f"Replication failed: {e}")
             # Fall back to initial analysis
@@ -267,7 +264,7 @@ class ConfidenceValidator:
         iteration_weight = 0.6
         
         # Initial analysis contribution
-        initial_confidence = result.initial_analysis.confidence or 0.5
+        initial_confidence = result.initial_analysis.confidence
         
         # Iteration contribution
         if len(result.iterations) > 0:

@@ -10,11 +10,10 @@ and extracts relevant information for analysis including:
 """
 
 import re
-from typing import Optional, List, Dict, Any, Tuple
-from datetime import datetime
-from pydantic import BaseModel
+from typing import Optional, List, Tuple
+from time import time
 
-from utils.models import LogEntry, DetectedError, ASTContext
+from utils.models import LogEntry, DetectedError
 from utils.logger import setup_colored_logger
 
 
@@ -32,28 +31,6 @@ class LogAnalyzer:
     - Error categorization (runtime, syntax, network, etc.)
     - Autocure-try flag detection
     """
-    
-    # Common error patterns
-    ERROR_PATTERNS = {
-        "javascript": [
-            r"TypeError:\s+(.+)",
-            r"ReferenceError:\s+(.+)",
-            r"SyntaxError:\s+(.+)",
-            r"RangeError:\s+(.+)",
-            r"Error:\s+(.+)",
-            r"Uncaught\s+(\w+Error):\s+(.+)",
-        ],
-        "python": [
-            r"(\w+Error):\s+(.+)",
-            r"(\w+Exception):\s+(.+)",
-            r"Traceback \(most recent call last\)",
-        ],
-        "java": [
-            r"(\w+Exception):\s+(.+)",
-            r"(\w+Error):\s+(.+)",
-            r"at\s+[\w.$]+\([\w.]+:\d+\)",
-        ],
-    }
     
     # Stack trace patterns
     STACK_PATTERNS = {
@@ -106,7 +83,7 @@ class LogAnalyzer:
         error_type, error_category = self._categorize_error(log.message, language, log.stack_trace)
         
         # Check for autocure-try flag
-        is_autocure_try = self._check_autocure_flag(log)
+        is_autocure_try = self.is_replication(log)
         
         # Create detected error
         detected_error = DetectedError(
@@ -120,6 +97,8 @@ class LogAnalyzer:
             function_name=function_name,
             api_endpoint=api_endpoint,
             http_method=http_method,
+            user_id=log.user_id or '',
+            original_payload=log.payload,
             payload=log.payload,
             is_autocure_try=is_autocure_try,
             language=language,
@@ -127,6 +106,7 @@ class LogAnalyzer:
         )
         
         self.detected_errors.append(detected_error)
+        del self.detected_errors[:-500]
         
         logger.info(f"✓ Detected error: {error_type} at {source_file}:{line_number}")
         
@@ -219,21 +199,10 @@ class LogAnalyzer:
         """Categorize the error type and category."""
         
         message_lower = message.lower()
-        
-        # Extract error type from message first, then fall back to stack_trace
-        error_type = "UnknownError"
-        for text in [message, stack_trace or ""]:
-            if error_type != "UnknownError":
-                break
-            for lang_patterns in self.ERROR_PATTERNS.values():
-                if error_type != "UnknownError":
-                    break
-                for pattern in lang_patterns:
-                    match = re.search(pattern, text)
-                    if match:
-                        error_type = match.group(1) if match.lastindex else "Error"
-                        break
-
+        # Prefer the final traceback exception. The text after the colon is the message.
+        pattern = r'\b(\w*Error|\w*Exception):'
+        names = re.findall(pattern, stack_trace or '') or re.findall(pattern, message)
+        error_type = names[-1] if names else 'UnknownError'
         # Also check stack_trace for category keywords
         if stack_trace:
             message_lower = (message + " " + stack_trace).lower()
@@ -260,39 +229,21 @@ class LogAnalyzer:
         
         return error_type, category
     
-    def _check_autocure_flag(self, log: LogEntry) -> bool:
-        """Check if the log contains the autocure-try flag."""
-        
-        # Check in payload
-        if log.payload:
-            if isinstance(log.payload, dict):
-                return log.payload.get("autocure-try", False) is True
-            elif isinstance(log.payload, str):
-                return '"autocure-try": true' in log.payload or "'autocure-try': True" in log.payload
-        
-        # Check in message
-        if "autocure-try" in log.message.lower():
-            return True
-        
-        # Check in metadata
-        if log.metadata:
-            if isinstance(log.metadata, dict):
-                return log.metadata.get("autocure-try", False) is True
-        
-        return False
+    @staticmethod
+    def is_replication(log: LogEntry) -> bool:
+        return (log.is_autocure_try or (log.payload or {}).get('autocure-try') is True
+                or (log.metadata or {}).get('autocure-try') is True or 'autocure-try' in log.message.lower())
     
     def get_context_logs(
         self, error: DetectedError, before: int = 20, after: int = 5
     ) -> List[LogEntry]:
         """Get surrounding log entries for context."""
         
-        try:
-            error_index = self.recent_logs.index(error.raw_log)
-            start = max(0, error_index - before)
-            end = min(len(self.recent_logs), error_index + after + 1)
-            return self.recent_logs[start:end]
-        except (ValueError, AttributeError):
-            return []
+        logs = [log for log in self.recent_logs if (log.user_id or '') == error.user_id]
+        for index, log in enumerate(logs):
+            if log is error.raw_log:
+                return logs[max(0, index - before): index + after + 1]
+        return []
     
     def get_related_errors(
         self, error: DetectedError, window_seconds: int = 60
@@ -301,13 +252,13 @@ class LogAnalyzer:
         
         related = []
         for e in self.detected_errors:
-            if e == error:
+            if e.user_id != error.user_id or e.error_id == error.error_id:
                 continue
-            time_diff = abs((error.timestamp - e.timestamp).total_seconds())
+            time_diff = abs(error.timestamp.timestamp() - e.timestamp.timestamp())
             if time_diff <= window_seconds:
                 # Check if they might be related
-                if (e.source_file == error.source_file or 
-                    e.api_endpoint == error.api_endpoint or
+                if ((e.source_file and e.source_file == error.source_file) or
+                    (e.api_endpoint and e.api_endpoint == error.api_endpoint) or
                     e.error_type == error.error_type):
                     related.append(e)
         
@@ -316,7 +267,7 @@ class LogAnalyzer:
     def clear_old_data(self, max_age_hours: int = 24):
         """Clear old logs and errors to prevent memory issues."""
         
-        cutoff = datetime.utcnow().timestamp() - (max_age_hours * 3600)
+        cutoff = time() - (max_age_hours * 3600)
         
         self.recent_logs = [
             log for log in self.recent_logs 

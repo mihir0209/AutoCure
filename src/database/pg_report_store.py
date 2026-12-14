@@ -3,7 +3,8 @@ PostgreSQL-backed ReportStore — same interface as report_store.ReportStore.
 """
 
 import uuid
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from dataclasses import dataclass
@@ -56,7 +57,7 @@ class PgReportStore:
     def _conn(self):
         c = psycopg2.connect(self._dsn)
         c.autocommit = True
-        return c
+        return closing(c)
 
     def _ensure_schema(self):
         with self._conn() as conn:
@@ -104,7 +105,10 @@ class PgReportStore:
     def normalize_existing_confidence(self) -> int:
         with self._conn() as conn:
             with conn.cursor() as cur:
-                cur.execute(f"UPDATE {_TABLE} SET confidence = 1.0 WHERE confidence > 1.0")
+                cur.execute(f"""UPDATE {_TABLE} SET confidence = CASE
+                    WHEN confidence < 0 THEN 0 WHEN confidence <= 10 THEN confidence / 10.0
+                    WHEN confidence <= 100 THEN confidence / 100.0 ELSE 1 END
+                    WHERE confidence NOT BETWEEN 0 AND 1""")
                 n = cur.rowcount
         if n:
             logger.info(f"Normalized {n} report confidence values (PG)")
@@ -128,7 +132,7 @@ class PgReportStore:
         proposals_json: str = "",
     ) -> str:
         report_id = uuid.uuid4().hex[:12]
-        now = datetime.utcnow().isoformat()
+        now = datetime.now(timezone.utc).isoformat()
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -138,7 +142,7 @@ class PgReportStore:
                          file_path, file_name, report_type, proposals_count,
                          proposals_json, created_at)
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                    (report_id, user_id, error_type, severity, confidence,
+                    (report_id, user_id, error_type, severity, self._norm_conf(confidence),
                      root_cause[:500], source_file, int(line_number or 0),
                      file_path, file_name, report_type, proposals_count,
                      proposals_json, now),
@@ -195,12 +199,16 @@ class PgReportStore:
                 )
                 return [self._row_to_record(r) for r in cur.fetchall()]
 
-    def count(self, user_id: Optional[str] = None, report_type: Optional[str] = None) -> int:
+    def count(self, user_id: Optional[str] = None, report_type: Optional[str] = None,
+              error_type: Optional[str] = None) -> int:
         clauses, params = [], []
         if user_id:
             clauses.append("user_id = %s"); params.append(user_id)
         if report_type:
             clauses.append("report_type = %s"); params.append(report_type)
+        if error_type:
+            clauses.append('error_type LIKE %s')
+            params.append(f'%{error_type}%')
         where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._conn() as conn:
             with conn.cursor() as cur:

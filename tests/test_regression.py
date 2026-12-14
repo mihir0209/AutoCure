@@ -15,14 +15,11 @@ Run with: python -m pytest tests/ -v --tb=short --junitxml=regression-test-repor
 import asyncio
 import json
 import uuid
-from datetime import datetime, timezone
 
 import pytest
-import pytest_asyncio
 import websockets
-from httpx import AsyncClient
 
-from conftest import make_log, WS_BASE, API_BASE
+from conftest import make_log
 
 
 # ═══════════════════════════════════════════════════════════════════
@@ -150,71 +147,39 @@ async def test_tc02_error_detection(client):
 # ═══════════════════════════════════════════════════════════════════
 @pytest.mark.asyncio
 async def test_tc03_ai_analysis(client):
-    """
-    Verify the AI analysis pipeline is reachable and returns valid output.
-    Uses a registered service user if available, otherwise validates
-    the endpoint responds correctly for unregistered users.
-    """
-    # Check for registered service users (these are in user_registrations,
-    # not the auth users table)
-    repos_resp = await client.get("/api/v1/repos/registered")
-    repos = repos_resp.json().get("repos", [])
-
-    if repos:
-        # Use a registered service user
-        user_id = repos[0]["user_id"]
-    else:
-        # No registered services — verify the endpoint handles it gracefully
-        user_id = "nonexistent-regression-user"
-        resp = await client.post(f"/api/v1/analyze/{user_id}")
-        assert resp.status_code == 404, (
-            f"Expected 404 for unregistered user, got {resp.status_code}"
-        )
-
-        # Verify reports API still works (regression check)
-        reports_resp = await client.get("/api/v1/reports", params={"limit": 5})
-        assert reports_resp.status_code == 200
-        reports_data = reports_resp.json()
-        assert "reports" in reports_data
-
-        print(f"\n  TC03: No registered services — endpoint correctly returns 404, "
-              f"reports API OK ({len(reports_data['reports'])} reports)")
-        return
-
-    # Clear existing logs for clean test
-    await client.delete(f"/api/v1/logs/{user_id}")
+    """Exercise both automatic ingestion and manual analysis on a registered checkout."""
+    user_id = 'regression-analysis'
+    assert (await client.post(f'/api/v1/analyze/{user_id}')).status_code == 404
+    response = await client.post('/api/v1/register', json={
+        'user_id': user_id, 'repo_url': 'https://github.com/test/repo',
+    })
+    assert response.status_code == 200
 
     # Send error logs with stack trace
-    uri = f"{WS_BASE}/{user_id}"
+    uri = response.json()['websocket_url']
+    assert uri == f'{WS_BASE}/{user_id}'
     async with websockets.connect(uri) as ws:
         await ws.send(json.dumps(make_log(
             level="ERROR",
             message="IndexError: list index out of range",
             source_file="processor.py",
-            line_number=25,
+            line_number=2,
             stack_trace=(
                 "Traceback (most recent call last):\n"
-                "  File 'processor.py', line 25, in get_item\n"
+                "  File 'processor.py', line 2, in pick\n"
                 "    return items[index]\n"
                 "IndexError: list index out of range"
             ),
         )))
 
-    await asyncio.sleep(0.5)
-
-    # Trigger analysis
-    analyze_resp = await client.post(f"/api/v1/analyze/{user_id}")
-    assert analyze_resp.status_code == 200, (
-        f"Analysis failed: {analyze_resp.status_code} {analyze_resp.text}"
-    )
-
-    result = analyze_resp.json()
-    assert result["status"] in ("queued", "no_errors", "no_config"), (
-        f"Unexpected analysis status: {result['status']}"
-    )
-
-    # Allow background task to complete AST analysis and report generation
-    await asyncio.sleep(1.0)
+        assert json.loads(await asyncio.wait_for(ws.recv(), 10))['type'] == 'error_received'
+        first = json.loads(await asyncio.wait_for(ws.recv(), 10))
+        assert first['type'] == 'analysis_complete'
+        analyze_resp = await client.post(f'/api/v1/analyze/{user_id}')
+        assert analyze_resp.json()['status'] == 'queued'
+        second = json.loads(await asyncio.wait_for(ws.recv(), 10))
+        assert second['type'] == 'analysis_complete'
+        assert second['payload']['report_id'] != first['payload']['report_id']
 
     # Verify reports API
     reports_resp = await client.get("/api/v1/reports", params={"limit": 10})
@@ -237,7 +202,7 @@ async def test_tc03_ai_analysis(client):
     assert len(prop_data.get("proposals", [])) > 0
     first_prop = prop_data["proposals"][0]
     assert first_prop["target_file"] == "processor.py"
-    assert first_prop["line_number"] == 25
+    assert first_prop["line_number"] == 2
     assert "items[index]" in first_prop["original_code"]
 
     await client.delete(f"/api/v1/logs/{user_id}")
@@ -340,7 +305,7 @@ async def test_tc05_system_stability(client):
     results["logs_get"] = resp.status_code
     assert resp.status_code == 200
     total = resp.json()["total_logs"]
-    assert total >= log_count - 3, (
+    assert total == log_count, (
         f"Expected ~{log_count} logs, got {total}"
     )
 
