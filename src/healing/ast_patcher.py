@@ -9,9 +9,6 @@ Analyzes tracebacks and generates pinpoint AST edits for common defect patterns:
 
 Every generated node is strictly validated with ast.parse() before applying to disk.
 """
-
-from __future__ import annotations
-
 import ast
 import difflib
 import logging
@@ -20,6 +17,9 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from .transaction import PatchTransaction, SourceSnapshot, TransactionError
+
 
 logger = logging.getLogger("ast_patcher")
 
@@ -49,6 +49,7 @@ class ASTPatch:
     patched_line: str = ""
     confidence: float = 0.95
     metadata: Dict[str, Any] = field(default_factory=dict)
+    snapshot: Optional[SourceSnapshot] = field(default=None, repr=False)
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert patch metadata to dictionary."""
@@ -120,8 +121,8 @@ class ASTPatcher:
             return None
 
         try:
-            with open(full_path, "r", encoding="utf-8") as f:
-                source_code = f.read()
+            snapshot = SourceSnapshot.capture(full_path)
+            source_code = snapshot.text
         except Exception as e:
             logger.error(f"Failed to read target file {full_path}: {e}")
             return None
@@ -170,6 +171,19 @@ class ASTPatcher:
             return None
 
         patched_code, orig_line, patched_line, explanation, node_type = patch_info
+        # Existing handlers synthesize LF. Restore changed lines' own terminators;
+        # unchanged spans were never decoded through universal-newline translation.
+        changed_lines = patched_code.splitlines(keepends=True)
+        matcher = difflib.SequenceMatcher(a=lines, b=changed_lines, autojunk=False)
+        for tag, old_start, old_end, new_start, new_end in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            for offset, index in enumerate(range(new_start, new_end)):
+                old_index = old_end - 1 if index == new_end - 1 and old_end > old_start else old_start + offset
+                reference = lines[min(old_index, len(lines) - 1)]
+                ending = "\r\n" if reference.endswith("\r\n") else "\n" if reference.endswith("\n") else "\r" if reference.endswith("\r") else ""
+                changed_lines[index] = changed_lines[index].rstrip("\r\n") + ending
+        patched_code = "".join(changed_lines)
 
         # 1. Validate full patched code with ast.parse()
         try:
@@ -203,76 +217,34 @@ class ASTPatcher:
             original_line=orig_line.strip(),
             patched_line=patched_line.strip(),
             confidence=0.95,
+            snapshot=snapshot,
             metadata={
                 "error_message": error_message,
                 "norm_defect": norm_defect,
             },
         )
 
-    def apply_patch(
-        self, patch: ASTPatch, repo_path: str = "", backup: bool = True
-    ) -> bool:
-        """
-        Apply patch to disk. Creates backup file '.autocure_bak' if backup=True.
-        Validates target file with ast.parse() after writing.
-        """
-        root_path = repo_path or self.repo_path
-        full_path = self._resolve_file_path(patch.file_path, root_path)
-        if not full_path:
-            return False
+    def transaction(self, patch: ASTPatch, repo_path: str = "") -> PatchTransaction:
+        """Create the sole scoped apply/restore/finalize owner for this patch."""
+        root = repo_path or self.repo_path
+        path = self._resolve_file_path(patch.file_path, root)
+        if path is None or patch.snapshot is None:
+            raise TransactionError("Patch requires an exact source snapshot")
+        if patch.original_code != patch.snapshot.text:
+            raise TransactionError("Patch source differs from its generation snapshot")
+        return PatchTransaction(root, path, patch.snapshot, patch.snapshot.encode(patch.patched_code))
 
-        try:
-            if backup:
-                bak_path = f"{full_path}.autocure_bak"
-                with open(full_path, "r", encoding="utf-8") as f:
-                    orig_content = f.read()
-                with open(bak_path, "w", encoding="utf-8") as f:
-                    f.write(orig_content)
+    def apply_patch(self, patch: ASTPatch, *, transaction: PatchTransaction) -> bool:
+        """Apply only inside an explicitly scoped transaction."""
+        if transaction.original is not patch.snapshot or transaction.candidate != patch.snapshot.encode(patch.patched_code):
+            raise TransactionError("Patch does not belong to this transaction")
+        return transaction.apply()
 
-            with open(full_path, "w", encoding="utf-8") as f:
-                f.write(patch.patched_code)
-
-            # Re-verify on disk
-            ast.parse(patch.patched_code, filename=full_path)
-            logger.info(f"✓ Applied AST patch cleanly to {full_path}:{patch.line_number}")
-            return True
-        except Exception as e:
-            logger.error(f"Failed to apply patch to {full_path}: {e}")
-            self.rollback_patch(patch, repo_path=root_path)
-            return False
-
-    def rollback_patch(self, patch: ASTPatch, repo_path: str = "") -> bool:
-        """Roll back file changes to original code and remove backup."""
-        root_path = repo_path or self.repo_path
-        full_path = self._resolve_file_path(patch.file_path, root_path)
-        if not full_path:
-            return False
-
-        bak_path = f"{full_path}.autocure_bak"
-        restored = False
-
-        if os.path.isfile(bak_path):
-            try:
-                with open(bak_path, "r", encoding="utf-8") as f:
-                    content = f.read()
-                with open(full_path, "w", encoding="utf-8") as f:
-                    f.write(content)
-                os.remove(bak_path)
-                restored = True
-            except Exception as e:
-                logger.error(f"Failed restoring from backup {bak_path}: {e}")
-
-        if not restored and patch.original_code:
-            try:
-                with open(full_path, "w", encoding="utf-8") as f:
-                    f.write(patch.original_code)
-                restored = True
-            except Exception as e:
-                logger.error(f"Failed restoring original code to {full_path}: {e}")
-
-        if restored:
-            logger.info(f"✓ Rolled back patch for {full_path}:{patch.line_number}")
-        return restored
+    def rollback_patch(self, patch: ASTPatch, *, transaction: PatchTransaction) -> bool:
+        """Restore only this transaction's verified private snapshot."""
+        if transaction.original is not patch.snapshot:
+            raise TransactionError("Patch does not belong to this transaction")
+        return transaction.restore()
 
     # =========================================================================
     # Pattern Handlers (Strictly Validated with ast.parse)
@@ -712,24 +684,15 @@ class ASTPatcher:
     def _replace_node_span(
         self, lines: List[str], node: ast.AST, replacement: str
     ) -> Tuple[str, str, str]:
-        """Surgically replace the exact text span of an AST node in lines."""
-        line_idx = node.lineno - 1
-        orig_line = lines[line_idx]
-
-        col_start = getattr(node, "col_offset", None)
-        col_end = getattr(node, "end_col_offset", None)
-
-        if col_start is not None and col_end is not None and col_start < col_end:
-            # Single-line surgical replacement
-            patched_line = orig_line[:col_start] + replacement + orig_line[col_end:]
-        else:
-            # Fallback line substitution
-            patched_line = replacement + "\n"
-
-        patched_lines = list(lines)
-        patched_lines[line_idx] = patched_line
-        patched_code = "".join(patched_lines)
-        return patched_code, orig_line, patched_line
+        """Replace an AST byte-offset span without altering surrounding UTF-8 bytes."""
+        first = node.lineno - 1
+        last = node.end_lineno - 1
+        start, end = node.col_offset, node.end_col_offset
+        original = "".join(lines[first:last + 1])
+        prefix = lines[first].encode("utf-8")[:start].decode("utf-8")
+        suffix = lines[last].encode("utf-8")[end:].decode("utf-8")
+        patched = prefix + replacement + suffix
+        return "".join(lines[:first]) + patched + "".join(lines[last + 1:]), original, patched
 
     def _resolve_file_path(self, file_path: str, repo_path: str) -> Optional[str]:
         """Resolve a relative or absolute file path within repo_path."""

@@ -28,6 +28,7 @@ import pytest
 # Ensure src is on sys.path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
+from healing.transaction import SourceSnapshot
 from healing.ast_patcher import ASTPatcher, ASTPatch, DefectPattern
 from healing.verifier import RegressionVerifier, VerificationResult
 from healing.cli import main as cli_main
@@ -228,7 +229,7 @@ def test_ast_patcher_apply_and_rollback(tmp_path):
     return items[i]
 '''
     src_file = tmp_path / "service.py"
-    src_file.write_text(code)
+    src_file.write_bytes(code.encode())
 
     patcher = ASTPatcher(repo_path=str(tmp_path))
     patch = patcher.generate_patch(
@@ -237,17 +238,14 @@ def test_ast_patcher_apply_and_rollback(tmp_path):
         defect_type=DefectPattern.INDEX_ERROR,
     )
 
-    # Apply patch
-    assert patcher.apply_patch(patch, backup=True) is True
-    assert src_file.read_text() == patch.patched_code
-    # Backup file must exist
-    assert (tmp_path / "service.py.autocure_bak").exists()
-
-    # Rollback patch
-    assert patcher.rollback_patch(patch) is True
-    assert src_file.read_text() == code
-    # Backup file cleaned up
-    assert not (tmp_path / "service.py.autocure_bak").exists()
+    with patcher.transaction(patch) as transaction:
+        assert patcher.apply_patch(patch, transaction=transaction) is True
+        assert src_file.read_bytes() == transaction.candidate
+        recovery = Path(transaction.recovery_path)
+        assert recovery.read_bytes() == code.encode()
+        assert patcher.rollback_patch(patch, transaction=transaction) is True
+        assert src_file.read_bytes() == code.encode()
+        assert not recovery.exists()
 
 
 # ============================================================================
@@ -297,7 +295,7 @@ def test_get_item_out_of_bounds():
     result = verifier.verify_and_heal(
         patch=patch,
         repo_path=str(repo),
-        auto_rollback=False,  # Retain verified patch
+        retain_on_success=True,
     )
 
     assert result.success is True
@@ -318,7 +316,7 @@ def test_regression_verifier_auto_rollback_on_failure(tmp_path):
     original_code = '''def greet(name):
     return "Hello " + name
 '''
-    (repo / "greeting.py").write_text(original_code)
+    (repo / "greeting.py").write_bytes(original_code.encode())
 
     # Test suite that expects exact string match
     (repo / "test_greeting.py").write_text('''from greeting import greet
@@ -347,13 +345,14 @@ def test_greet():
         diff="- return Hello\n+ return Goodbye",
         node_type="ast.Return",
         explanation="Regression test injection",
+        snapshot=SourceSnapshot.capture(str(repo / 'greeting.py')),
     )
 
     # Verify with auto-rollback enabled
     result = verifier.verify_and_heal(
         patch=patch,
         repo_path=str(repo),
-        auto_rollback=True,
+        retain_on_success=False,
     )
 
     assert result.success is False
@@ -389,7 +388,7 @@ def test_get_val_missing_key():
     assert get_val({"a": 1}, "missing") is None
 ''')
 
-    output_json = repo / "healing_report.json"
+    output_json = tmp_path / "healing_report.json"
 
     # Run CLI command: autocure heal --check --repo <repo> -o <output_json>
     ret_code = cli_main([

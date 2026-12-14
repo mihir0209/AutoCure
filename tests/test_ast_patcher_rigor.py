@@ -212,9 +212,9 @@ def test_syntax_break_missing_colon_on_def(mock_syntax_repo):
     code_obj = compile(patch.patched_code, "<test_patch>", "exec")
     assert code_obj is not None
 
-    # Apply patch to disk and execute function to prove defect is cured
-    applied = patcher.apply_patch(patch, repo_path=str(mock_syntax_repo))
-    assert applied is True
+    with patcher.transaction(patch) as transaction:
+        assert patcher.apply_patch(patch, transaction=transaction) is True
+        transaction.retain()
 
     namespace = {}
     exec(code_obj, namespace)
@@ -244,7 +244,9 @@ def test_syntax_break_missing_colon_on_if(mock_syntax_repo):
     code_obj = compile(patch.patched_code, "<test_patch>", "exec")
 
     # Apply and test behavior
-    patcher.apply_patch(patch, repo_path=str(mock_syntax_repo))
+    with patcher.transaction(patch) as transaction:
+        patcher.apply_patch(patch, transaction=transaction)
+        transaction.retain()
     ns = {}
     exec(code_obj, ns)
     check_limit = ns["check_limit"]
@@ -357,7 +359,9 @@ def test_index_error_subscript_load_guard(mock_index_error_repo):
     assert ast.parse(patch.patched_code)
 
     # Apply and verify defect is cured
-    patcher.apply_patch(patch, repo_path=str(mock_index_error_repo))
+    with patcher.transaction(patch) as transaction:
+        patcher.apply_patch(patch, transaction=transaction)
+        transaction.retain()
     ns = {}
     exec(compile(patch.patched_code, "<test>", "exec"), ns)
     get_element = ns["get_element"]
@@ -444,7 +448,9 @@ def test_key_error_converted_to_safe_get(mock_key_error_repo):
     assert "session.get('user_id', None)" in patch.patched_code or 'session.get("user_id", None)' in patch.patched_code
     assert ast.parse(patch.patched_code)
 
-    patcher.apply_patch(patch, repo_path=str(mock_key_error_repo))
+    with patcher.transaction(patch) as transaction:
+        patcher.apply_patch(patch, transaction=transaction)
+        transaction.retain()
     ns = {}
     exec(compile(patch.patched_code, "<test>", "exec"), ns)
     extract_user_id = ns["extract_user_id"]
@@ -626,7 +632,7 @@ def test_fuzzing_random_mutations_and_ast_invariants(tmp_path):
             err_msg = "division by zero"
             target_line = 3
 
-        file_path.write_text(mutated_code, encoding="utf-8")
+        file_path.write_bytes(mutated_code.encode('utf-8'))
 
         patcher = ASTPatcher(repo_path=str(repo_dir))
         patch = patcher.generate_patch(
@@ -653,13 +659,11 @@ def test_fuzzing_random_mutations_and_ast_invariants(tmp_path):
             assert len(patch.diff) > 0
 
             # INVARIANT 4: File application and rollback cycle must be idempotent
-            applied = patcher.apply_patch(patch, repo_path=str(repo_dir))
-            assert applied is True
-            assert Path(file_path).read_text(encoding="utf-8") == patch.patched_code
-
-            rolled_back = patcher.rollback_patch(patch, repo_path=str(repo_dir))
-            assert rolled_back is True
-            assert Path(file_path).read_text(encoding="utf-8") == mutated_code
+            with patcher.transaction(patch) as transaction:
+                assert patcher.apply_patch(patch, transaction=transaction) is True
+                assert Path(file_path).read_bytes() == transaction.candidate
+                assert patcher.rollback_patch(patch, transaction=transaction) is True
+                assert Path(file_path).read_bytes() == mutated_code.encode('utf-8')
 
     assert patches_generated >= 15, f"Expected at least 15 patches generated, got {patches_generated}"
 

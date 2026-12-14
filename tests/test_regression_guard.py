@@ -34,6 +34,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from healing.ast_patcher import ASTPatcher, ASTPatch, DefectPattern
+from healing.transaction import SourceSnapshot
 from healing.verifier import RegressionVerifier, VerificationResult
 from healing.cli import main as cli_main
 
@@ -51,7 +52,7 @@ def sha256_file(path: Path | str) -> str:
     return h.hexdigest()
 
 
-AUTOCURE_BIN = shutil.which("autocure") or "/usr/local/bin/autocure"
+AUTOCURE_CMD = [sys.executable, str(Path(__file__).resolve().parent.parent / "autocure.py")]
 
 
 @pytest.fixture
@@ -149,12 +150,12 @@ def test_regression_rejection_bad_patch_rolled_back(regression_test_repo):
          - Regression is detected (tests fail with exit code != 0).
          - AutoCure automatically rolls back all file changes on disk.
          - File content hash after rollback matches original hash EXACTLY.
-         - Backup '.autocure_bak' is removed.
+         - Owned recovery storage is disposed after verified restoration.
          - VerificationResult reports regression_detected=True, rolled_back=True, success=False.
     """
     repo_path = str(regression_test_repo)
     target_file = regression_test_repo / "src" / "analytics_engine.py"
-    original_content = target_file.read_text(encoding="utf-8")
+    original_content = target_file.read_bytes().decode("utf-8")
     original_sha256 = sha256_file(target_file)
 
     patcher = ASTPatcher(repo_path=repo_path)
@@ -188,13 +189,14 @@ def test_regression_rejection_bad_patch_rolled_back(regression_test_repo):
         original_line="return revenue * 0.30",
         patched_line="return 0.0",
         confidence=0.10,
+        snapshot=SourceSnapshot.capture(str(target_file)),
     )
 
-    # 3. Execute verify_and_heal with auto_rollback=True
+    # 3. Exercise a regression against an initially passing suite in check mode.
     result: VerificationResult = verifier.verify_and_heal(
         patch=bad_patch,
         repo_path=repo_path,
-        auto_rollback=True,
+        retain_on_success=False,
     )
 
     # 4. Assertions on verification failure & regression detection
@@ -206,14 +208,13 @@ def test_regression_rejection_bad_patch_rolled_back(regression_test_repo):
     assert "Regression warning" in (result.warning or "")
 
     # 5. Assert disk rollback integrity
-    restored_content = target_file.read_text(encoding="utf-8")
+    restored_content = target_file.read_bytes().decode("utf-8")
     restored_sha256 = sha256_file(target_file)
 
     assert restored_sha256 == original_sha256, "Target file SHA256 after rollback must match original pre-patch state"
     assert restored_content == original_content, "Target file content must be restored byte-for-byte"
 
-    bak_file = target_file.with_suffix(".py.autocure_bak")
-    assert not bak_file.exists(), f"Backup file {bak_file} must be cleaned up after rollback"
+    assert result.metadata['recovery_state'] == 'disposed'
 
     # 6. Verify repository regression tests pass again after rollback
     code_after, out_after, _ = verifier.execute_tests(repo_path=repo_path)
@@ -223,7 +224,7 @@ def test_regression_rejection_bad_patch_rolled_back(regression_test_repo):
 def test_regression_good_patch_accepted_and_persisted(regression_test_repo):
     """
     Verify a valid AST patch fixing a defect (ZeroDivisionError) is accepted,
-    passes regression verification, and is persisted when auto_rollback=False.
+    passes regression verification, and is persisted when retain_on_success=True.
     """
     repo_path = str(regression_test_repo)
     target_file = regression_test_repo / "src" / "analytics_engine.py"
@@ -244,10 +245,10 @@ def test_regression_good_patch_accepted_and_persisted(regression_test_repo):
     exit_code, _, _ = verifier.execute_tests(repo_path=repo_path)
     assert exit_code != 0
 
-    # Generate patch for line 18 (return total / len(samples))
+    # The division itself is on line 19, after the assignment to total.
     patch = patcher.generate_patch(
         file_path="src/analytics_engine.py",
-        line_number=18,
+        line_number=19,
         defect_type="ZeroDivisionError",
         error_message="division by zero",
         repo_path=repo_path,
@@ -256,11 +257,11 @@ def test_regression_good_patch_accepted_and_persisted(regression_test_repo):
     assert patch is not None
     assert patch.defect_type == DefectPattern.ZERO_DIVISION
 
-    # Verify and heal with auto_rollback=False (apply permanently)
+    # Retain only a successfully verified candidate.
     result = verifier.verify_and_heal(
         patch=patch,
         repo_path=repo_path,
-        auto_rollback=False,
+        retain_on_success=True,
     )
 
     assert result.success is True
@@ -308,11 +309,11 @@ def test_out_of_bounds_safe():
     assert get_user_role(["admin"], 5) is None
 ''', encoding="utf-8")
 
-    report_json = repo / "healing_report.json"
+    report_json = tmp_path / "healing_report.json"
 
     # Invoke 'autocure heal' via subprocess
     cmd = [
-        AUTOCURE_BIN,
+        *AUTOCURE_CMD,
         "heal",
         "--repo", str(repo),
         "--file", "app.py",
@@ -326,7 +327,7 @@ def test_out_of_bounds_safe():
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
 
     assert proc.returncode == 0, f"CLI exited with {proc.returncode}. stderr: {proc.stderr}\nstdout: {proc.stdout}"
-    assert "[AutoCure] ✓ Patch verified successfully" in proc.stdout
+    assert "[AutoCure] Patch verified successfully" in proc.stdout
 
     # Verify JSON status output
     assert report_json.is_file(), "Report JSON file must be created"
@@ -348,7 +349,7 @@ def test_cli_heal_subprocess_regression_rejection(regression_test_repo):
     automatically rolls back, exits with code 1 (failure code), and writes JSON failure report.
     """
     repo = regression_test_repo
-    report_json = repo / "regression_rejection_report.json"
+    report_json = repo.parent / "regression_rejection_report.json"
     target_file = repo / "src" / "analytics_engine.py"
     original_sha256 = sha256_file(target_file)
 
@@ -356,7 +357,7 @@ def test_cli_heal_subprocess_regression_rejection(regression_test_repo):
     # Run autocure heal in check mode targeting a non-existent defect or forcing failure
     # Here we invoke autocure heal targeting line 8 with an incompatible error that fails regression
     cmd = [
-        AUTOCURE_BIN,
+        *AUTOCURE_CMD,
         "heal",
         "--repo", str(repo),
         "--file", "src/analytics_engine.py",
@@ -408,10 +409,10 @@ def test_lookup_missing():
     assert lookup({}, "env") is None
 ''', encoding="utf-8")
 
-    report_json = repo / "check_report.json"
+    report_json = tmp_path / "check_report.json"
 
     cmd = [
-        AUTOCURE_BIN,
+        *AUTOCURE_CMD,
         "heal",
         "--check",
         "--repo", str(repo),
@@ -424,7 +425,7 @@ def test_lookup_missing():
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
 
     assert proc.returncode == 0
-    assert "Check mode: file restored to clean state" in proc.stdout
+    assert "Original source restored" in proc.stdout
 
     # File on disk must match original content exactly (non-destructive)
     assert app_file.read_text(encoding="utf-8") == original_content
@@ -469,10 +470,9 @@ def test_divide_zero_safe():
 ZeroDivisionError: division by zero
 ''', encoding="utf-8")
 
-    report_json = repo / "report.json"
-
+    report_json = tmp_path / "report.json"
     cmd = [
-        AUTOCURE_BIN,
+        *AUTOCURE_CMD,
         "heal",
         "--repo", str(repo),
         "--traceback", str(tb_file),
@@ -518,10 +518,10 @@ def test_pop_empty():
     assert pop_front([]) is None
 ''', encoding="utf-8")
 
-    report_json = repo / "discovery_report.json"
+    report_json = tmp_path / "discovery_report.json"
 
     cmd = [
-        AUTOCURE_BIN,
+        *AUTOCURE_CMD,
         "heal",
         "--repo", str(repo),
         "--output", str(report_json),
@@ -542,12 +542,12 @@ def test_cli_heal_adversarial_error_exit_codes(tmp_path):
     CLI Test: Verify exit code 1 when non-existent repo or unpatchable error is given.
     """
     # 1. Nonexistent repository
-    cmd_nonexistent = [AUTOCURE_BIN, "heal", "--repo", "/path/that/does/not/exist/9999"]
+    cmd_nonexistent = [*AUTOCURE_CMD, "heal", "--repo", "/path/that/does/not/exist/9999"]
     proc_nonexistent = subprocess.run(cmd_nonexistent, capture_output=True, text=True)
     assert proc_nonexistent.returncode != 0
-    assert "Error: Repository path does not exist" in proc_nonexistent.stderr
+    assert "Error: Repository directory does not exist" in proc_nonexistent.stderr
 
     # 2. Version command exits 0
-    proc_version = subprocess.run([AUTOCURE_BIN, "--version"], capture_output=True, text=True)
+    proc_version = subprocess.run([*AUTOCURE_CMD, "--version"], capture_output=True, text=True)
     assert proc_version.returncode == 0
     assert "AutoCure 2.0.0" in proc_version.stdout

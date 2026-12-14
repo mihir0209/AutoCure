@@ -13,14 +13,12 @@ import json
 import logging
 import os
 import sys
+import tempfile
 from pathlib import Path
 from typing import List, Optional
 
-# Ensure src is on sys.path
-sys.path.insert(0, str(Path(__file__).parent.parent))
-
-from healing.ast_patcher import ASTPatcher, ASTPatch
-from healing.verifier import RegressionVerifier, VerificationResult
+from .ast_patcher import ASTPatcher, ASTPatch
+from .verifier import RegressionVerifier, VerificationResult
 
 logger = logging.getLogger("autocure_cli")
 
@@ -39,7 +37,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     # 'heal' subcommand
     heal_parser = subparsers.add_parser(
-        "heal", help="Analyze defect and apply verified AST patches"
+        "heal", help="Analyze defect and apply verified AST patches",
+        epilog=("Default and --check restore after verification. --apply alone retains only "
+                "a successfully verified candidate; --check overrides --apply. "
+                "Failed verification always attempts restoration."),
     )
     heal_parser.add_argument(
         "--repo",
@@ -52,7 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--check",
         "-c",
         action="store_true",
-        help="Check mode: dry-run / verify patches against tests without permanent changes",
+        help="Verify a candidate and restore original source, even when --apply is present",
     )
     heal_parser.add_argument(
         "--traceback",
@@ -105,32 +106,110 @@ def build_parser() -> argparse.ArgumentParser:
         "--apply",
         "-a",
         action="store_true",
-        help="Persist patch to disk if regression verification passes",
+        help="Retain only a successfully verified candidate (--check overrides this option)",
     )
     heal_parser.add_argument(
         "--output",
         "-o",
         type=str,
         default=None,
-        help="File path to write JSON verification report (for CI artifacts)",
+        help=("New JSON report path outside --repo; existing files and aliases are never overwritten"),
     )
 
     return parser
 
 
+def _report_destination(output: str, repo_path: str) -> Path:
+    """Resolve a separate, new report destination before running repository code."""
+    destination = Path(os.path.abspath(output))
+    if os.path.lexists(destination):
+        raise ValueError(f"Report destination already exists (no overwrite): {destination}")
+    destination = destination.resolve()
+    repository = Path(repo_path).resolve()
+    if destination == repository or repository in destination.parents:
+        raise ValueError("Report destination must be outside the repository (--repo)")
+    if not destination.parent.is_dir():
+        raise ValueError(f"Report parent directory does not exist: {destination.parent}")
+    return destination
+
+
+def _write_report(destination: Path, repo_path: str, result: VerificationResult) -> None:
+    """Publish a complete, fsynced report without replacing any existing path."""
+    # Repeat separation checks at publication, including paths created by tests.
+    destination = _report_destination(str(destination), repo_path)
+    descriptor, temporary = tempfile.mkstemp(prefix=".autocure-report-", dir=destination.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as report:
+            json.dump(result.to_dict(), report, indent=2)
+            report.write("\n")
+            report.flush()
+            os.fsync(report.fileno())
+        # Unlike replace/rename, link fails if a file, hardlink or symlink exists.
+        os.link(temporary, destination)
+    finally:
+        os.unlink(temporary)
+
+
+def _finish(result: VerificationResult, output: Optional[Path], repo_path: str) -> int:
+    """One reporting path for healthy, unrecognized and patched results."""
+    report_written = True
+    if output is not None:
+        try:
+            _write_report(output, repo_path, result)
+        except Exception as error:
+            report_written = False
+            print(f"[AutoCure] Error: Could not write output JSON: {error}", file=sys.stderr)
+        else:
+            print(f"[AutoCure] Verification report written to: {output}")
+
+    if result.patch is not None:
+        if result.success:
+            print(f"[AutoCure] Patch verified successfully in {result.duration_seconds:.2f}s!")
+        final_state = result.metadata.get("final_state", "unknown")
+        if final_state == "original-restored":
+            print("[AutoCure] Original source restored and verified.")
+        elif final_state == "candidate-retained":
+            print(f"[AutoCure] Verified candidate retained in {result.patch.file_path}")
+        elif final_state == "original-unchanged":
+            print("[AutoCure] Original source unchanged; no patch retained.")
+        else:
+            print(f"[AutoCure] Source final state: {final_state}.", file=sys.stderr)
+        if result.metadata.get('recovery_path'):
+            print(f"[AutoCure] Recovery snapshot: {result.metadata['recovery_path']}", file=sys.stderr)
+    if not result.success and result.warning:
+        print(f"[AutoCure] Warning: {result.warning}", file=sys.stderr)
+    return 0 if result.success and report_written else 1
+
+
+
+
 def handle_heal(args: argparse.Namespace) -> int:
-    """Execute the 'heal' command."""
+    """Execute the 'heal' command under the transaction's final-state contract."""
     repo_path = os.path.abspath(args.repo)
-    if not os.path.exists(repo_path):
-        print(f"Error: Repository path does not exist: {repo_path}", file=sys.stderr)
+    if not os.path.isdir(repo_path):
+        print(f"Error: Repository directory does not exist: {repo_path}", file=sys.stderr)
+        return 1
+
+    try:
+        output = _report_destination(args.output, repo_path) if args.output else None
+    except (OSError, ValueError, RuntimeError) as error:
+        print(f"[AutoCure] Error: Invalid report destination: {error}", file=sys.stderr)
         return 1
 
     patcher = ASTPatcher(repo_path=repo_path)
     verifier = RegressionVerifier(patcher=patcher)
-
     patch: Optional[ASTPatch] = None
+    baseline_code = 1
+    baseline_output = ""
+    baseline_duration = 0.0
+    baseline_outcome = "not-run"
 
-    # Case 1: Specific file, line, and error given directly
+    if any(value is not None for value in (args.file, args.line, args.error)) and not (args.file and args.line and args.error):
+        print('[AutoCure] A source target requires --file, --line and --error.', file=sys.stderr)
+        return 1
+    if args.log and not os.path.isfile(args.log):
+        print('[AutoCure] Log file does not exist.', file=sys.stderr)
+        return 1
     if args.file and args.line and args.error:
         print(f"[AutoCure] Generating AST patch for {args.error} at {args.file}:{args.line}...")
         patch = patcher.generate_patch(
@@ -140,72 +219,61 @@ def handle_heal(args: argparse.Namespace) -> int:
             error_message=args.message,
             repo_path=repo_path,
         )
-
-    # Case 2: Traceback provided via file or string
     elif args.traceback:
         tb_text = args.traceback
         if os.path.isfile(args.traceback):
-            with open(args.traceback, "r", encoding="utf-8") as f:
-                tb_text = f.read()
+            with open(args.traceback, "r", encoding="utf-8") as trace:
+                tb_text = trace.read()
         print(f"[AutoCure] Analyzing provided traceback for {repo_path}...")
         patch = patcher.generate_patch_from_traceback(tb_text, repo_path=repo_path)
-
-    # Case 3: Log file provided
     elif args.log and os.path.isfile(args.log):
-        with open(args.log, "r", encoding="utf-8") as f:
-            log_text = f.read()
+        with open(args.log, "r", encoding="utf-8") as log:
+            log_text = log.read()
         print(f"[AutoCure] Parsing log file {args.log} for defect tracebacks...")
         patch = patcher.generate_patch_from_traceback(log_text, repo_path=repo_path)
-
-    # Case 4: Automated CI Discovery (run tests to capture failing defect)
     else:
         print(f"[AutoCure] Running baseline verification on {repo_path}...")
-        exit_code, test_output, duration = verifier.execute_tests(
+        baseline_code, baseline_output, baseline_duration = verifier.execute_tests(
             repo_path=repo_path, test_target=args.test_target
         )
-
-        if exit_code == 0:
-            print(f"[AutoCure] ✓ All tests passed in {duration:.2f}s. Repository is healthy.")
-            if args.output:
-                try:
-                    with open(args.output, "w", encoding="utf-8") as f:
-                        json.dump({
-                            "success": True,
-                            "tests_passed": True,
-                            "regression_detected": False,
-                            "rolled_back": False,
-                            "exit_code": 0,
-                            "warning": None,
-                            "duration_seconds": round(duration, 2),
-                            "patch": None,
-                        }, f, indent=2)
-                except Exception:
-                    pass
-            return 0
-
-        print(f"[AutoCure] Baseline tests failed (exit code {exit_code}). Extracting traceback...")
-        patch = patcher.generate_patch_from_traceback(test_output, repo_path=repo_path)
+        baseline = verifier.last_test_run
+        baseline_outcome = baseline.outcome
+        if baseline.error or not baseline.tree_stopped or baseline_outcome not in ("completed-pass", "completed-fail"):
+            return _finish(VerificationResult(
+                success=False, patch=None, tests_passed=baseline_outcome == "completed-pass",
+                regression_detected=False, rolled_back=False, exit_code=baseline.exit_code,
+                test_output=baseline_output, warning=baseline.error or f"Baseline {baseline_outcome}",
+                duration_seconds=baseline_duration,
+                metadata={"final_state": "original-unchanged" if baseline.tree_stopped and baseline_outcome != 'workspace-error' else "unknown",
+                          "recovery_state": "unavailable", "stage": "baseline",
+                          "test_outcome": baseline_outcome, "tree_stopped": baseline.tree_stopped,
+                          "errors": [baseline.error] if baseline.error else []},
+            ), output, repo_path)
+        if baseline_code == 0:
+            print(f"[AutoCure] Selected tests passed in {baseline_duration:.2f}s.")
+            return _finish(VerificationResult(
+                success=True, patch=None, tests_passed=True, regression_detected=False,
+                rolled_back=False, exit_code=baseline_code, test_output=baseline_output,
+                duration_seconds=baseline_duration,
+                metadata={"final_state": "original-unchanged", "recovery_state": "unavailable",
+                          "stage": "baseline", "test_outcome": baseline_outcome, "errors": []},
+            ), output, repo_path)
+        print(f"[AutoCure] Baseline tests failed (exit code {baseline_code}). Extracting traceback...")
+        locations = {(p, line, kind, message) for _, p, line, kind, message in baseline.failures}
+        if len(locations) == 1:
+            path, line, kind, message = locations.pop()
+            if path not in baseline.tests:
+                patch = patcher.generate_patch(path, line, kind, message)
 
     if not patch:
-        print(
-            "[AutoCure] ❌ Could not generate AST patch. No recognized defect pattern located.",
-            file=sys.stderr,
-        )
-        if args.output:
-            try:
-                with open(args.output, "w", encoding="utf-8") as f:
-                    json.dump({
-                        "success": False,
-                        "tests_passed": False,
-                        "regression_detected": False,
-                        "rolled_back": False,
-                        "exit_code": 1,
-                        "warning": "Could not generate AST patch.",
-                        "patch": None,
-                    }, f, indent=2)
-            except Exception:
-                pass
-        return 1
+        return _finish(VerificationResult(
+            success=False, patch=None, tests_passed=False, regression_detected=False,
+            rolled_back=False, exit_code=baseline_code, test_output=baseline_output,
+            warning="Could not generate AST patch. No recognized defect pattern located.",
+            duration_seconds=baseline_duration,
+            metadata={"final_state": "original-unchanged", "recovery_state": "unavailable",
+                      "stage": "patch-generation", "test_outcome": baseline_outcome, "errors": []},
+        ), output, repo_path)
 
     print("\n[AutoCure] ==================== Generated AST Patch ====================")
     print(f"Target:      {patch.file_path}:{patch.line_number}")
@@ -213,40 +281,24 @@ def handle_heal(args: argparse.Namespace) -> int:
     print(f"Explanation: {patch.explanation}")
     print(f"Diff:\n{patch.diff}")
     print("========================================================================\n")
-
     print("[AutoCure] Running regression verification suite...")
-    # In check mode, always auto_rollback to keep check non-destructive unless --apply is passed
-    should_auto_rollback = args.check or (not args.apply)
-
     result = verifier.verify_and_heal(
         patch=patch,
         repo_path=repo_path,
         test_target=args.test_target,
-        auto_rollback=should_auto_rollback,
+        retain_on_success=args.apply and not args.check,
     )
+    return _finish(result, output, repo_path)
 
-    if args.output:
-        try:
-            with open(args.output, "w", encoding="utf-8") as f:
-                json.dump(result.to_dict(), f, indent=2)
-            print(f"[AutoCure] Verification report written to: {args.output}")
-        except Exception as e:
-            print(f"[AutoCure] Warning: Could not write output JSON: {e}", file=sys.stderr)
 
-    if result.success:
-        print(f"[AutoCure] ✓ Patch verified successfully in {result.duration_seconds:.2f}s!")
-        if should_auto_rollback:
-            print("[AutoCure] (Check mode: file restored to clean state, fix verified without regression)")
-        else:
-            print(f"[AutoCure] Patch applied and retained in {patch.file_path}")
-        return 0
-    else:
-        print(f"[AutoCure] ⚠️ {result.warning}", file=sys.stderr)
-        return 1
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     """CLI entry point."""
+    if argv is None:
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, 'reconfigure'):
+                stream.reconfigure(errors='backslashreplace')
     parser = build_parser()
     args = parser.parse_args(argv)
 
@@ -255,7 +307,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0
 
     if args.subcommand == "heal":
-        return handle_heal(args)
+        try:
+            return handle_heal(args)
+        except (OSError, UnicodeError) as error:
+            print(f'[AutoCure] {error}', file=sys.stderr)
+            return 1
+        except KeyboardInterrupt as error:
+            metadata = getattr(error, 'transaction_metadata', {})
+            print(f"[AutoCure] Interrupted. Source final state: {metadata.get('final_state', 'unknown')}", file=sys.stderr)
+            if metadata.get('recovery_path'):
+                print(f"[AutoCure] Recovery snapshot: {metadata['recovery_path']}", file=sys.stderr)
+            return 130
 
     return 0
 
