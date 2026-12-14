@@ -1,363 +1,198 @@
-/**
- * WebSocket Client Snippet for Node.js Services
- * Self-Healing Software System v2.0
- *
- * Add this to your Node.js service to stream logs to the Self-Healing system.
- *
- * Usage:
- *   1. Copy this file to your project
- *   2. Install: npm install ws
- *   3. Import and initialize the client
- *
- * Example:
- *   const SelfHealerClient = require('./self-healer-client');
- *
- *   const client = new SelfHealerClient({
- *     serverUrl: 'ws://localhost:9292/ws/logs/your-user-id',
- *     serviceName: 'my-node-service'
- *   });
- *
- *   client.connect();
- *
- *   // Later in your code:
- *   client.info('Request processed', { requestId: '123' });
- *   client.error('Failed to save user', { userId: 456 }, { endpoint: '/api/users', method: 'POST' });
- */
+'use strict';
 
+const { EventEmitter } = require('node:events');
+const path = require('node:path');
+const { fileURLToPath } = require('node:url');
 const WebSocket = require('ws');
 
-class SelfHealerClient {
-    /**
-     * Create a new Self-Healer client.
-     * @param {Object} options - Configuration options
-     * @param {string} options.serverUrl - WebSocket URL (e.g., ws://localhost:9292/ws/logs/user123)
-     * @param {string} [options.serviceName='unknown'] - Name of your service
-     * @param {boolean} [options.autoReconnect=true] - Auto-reconnect on disconnect
-     * @param {number} [options.reconnectDelay=5000] - Milliseconds before reconnecting
-     */
-    constructor(options) {
-        this.serverUrl = options.serverUrl;
-        this.serviceName = options.serviceName || 'unknown';
-        this.autoReconnect = options.autoReconnect !== false;
-        this.reconnectDelay = options.reconnectDelay || 5000;
+function sourceName(file, root) {
+    if (!file) return null;
+    if (file.startsWith('file:')) file = fileURLToPath(file);
+    if (path.isAbsolute(file)) {
+        const relative = path.relative(root, file);
+        if (!relative.startsWith('..' + path.sep) && !path.isAbsolute(relative)) file = relative;
+    }
+    return file.replaceAll('\\', '/');
+}
 
-        this.ws = null;
-        this.connected = false;
+function location(stack, root) {
+    const fields = { stack_trace: null };
+    if (!stack) return fields;
+    fields.stack_trace = stack.split('\n').map(line => {
+        const frame = line.match(/^(\s*at (?:.*? \()?)(.+):(\d+):(\d+)(\)?)$/);
+        if (!frame || frame[2].startsWith('node:')) return line;
+        const file = sourceName(frame[2], root);
+        if (!fields.source_file && !file.split('/').includes('node_modules')) {
+            fields.source_file = file;
+            fields.line_number = Number(frame[3]);
+        }
+        return `${frame[1]}${file}:${frame[3]}:${frame[4]}${frame[5]}`;
+    }).join('\n');
+    return fields;
+}
+
+function requestFields(req) {
+    return {
+        endpoint: req.path || req.url, method: req.method,
+        payload: req.body && typeof req.body === 'object' && !Array.isArray(req.body) ? req.body : null,
+        isAutocureTry: req.headers?.['autocure-try'] === 'true' || req.body?.['autocure-try'] === true
+            || req.query?.['autocure-try'] === 'true',
+    };
+}
+
+class SelfHealerClient extends EventEmitter {
+    constructor({ serverUrl, serviceName = 'unknown', autoReconnect = true, reconnectDelay = 5000,
+                  capacity = 256, sourceRoot = process.cwd() }) {
+        super();
+        if (!Number.isInteger(capacity) || capacity < 1 || !Number.isFinite(reconnectDelay) || reconnectDelay <= 0) {
+            throw new RangeError('Expected positive capacity and reconnectDelay');
+        }
+        this.serverUrl = serverUrl;
+        this.serviceName = serviceName;
+        this.sourceRoot = path.resolve(sourceRoot);
+        this.autoReconnect = autoReconnect;
+        this.reconnectDelay = reconnectDelay;
+        this.capacity = capacity;
         this.messageQueue = [];
+        this.dropped = 0;
+        this.ws = null;
         this.reconnectTimeout = null;
+        this.lastResult = null;
+        this.lastError = null;
+        this._sending = false;
     }
 
-    /**
-     * Connect to the Self-Healer server.
-     */
+    get connected() { return this.ws?.readyState === WebSocket.OPEN; }
+
     connect() {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            return;
+        if (this.ws) return;
+        clearTimeout(this.reconnectTimeout);
+        this.reconnectTimeout = null;
+        const socket = new WebSocket(this.serverUrl, { handshakeTimeout: 3000 });
+        this.ws = socket;
+        socket.on('open', () => {
+            if (socket !== this.ws) return;
+            this.lastError = null;
+            this._flushQueue();
+            this.emit('connected');
+        });
+        socket.on('message', raw => {
+            if (socket !== this.ws) return;
+            let event;
+            try { event = JSON.parse(raw.toString()); } catch { return; }
+            if (typeof event?.type !== 'string') return;
+            if (event.type !== 'error_received') this.lastResult = event;
+            this.emit('message', event);
+        });
+        socket.on('error', error => {
+            if (socket === this.ws) this.lastError = error;
+        });
+        socket.once('close', () => {
+            if (socket !== this.ws) return;
+            this.ws = null;
+            this._sending = false;
+            if (this.autoReconnect) {
+                this.reconnectTimeout = setTimeout(() => this.connect(), this.reconnectDelay);
+                this.reconnectTimeout.unref();
+            }
+            this.emit('disconnected');
+        });
+    }
+
+    disconnect() {
+        clearTimeout(this.reconnectTimeout);
+        this.reconnectTimeout = null;
+        const socket = this.ws;
+        this.ws = null;
+        this._sending = false;
+        this.messageQueue.length = 0;
+        if (socket) {
+            socket.close();
+            const deadline = setTimeout(() => socket.terminate(), 1000);
+            deadline.unref();
+            socket.once('close', () => clearTimeout(deadline));
         }
+    }
 
+    _flushQueue() {
+        if (this._sending || !this.connected || !this.messageQueue.length) return;
+        const socket = this.ws;
+        const entry = this.messageQueue[0];
+        this._sending = true;
+        socket.send(entry.data, error => {
+            if (socket !== this.ws) return;
+            this._sending = false;
+            if (error) {
+                this.lastError = error;
+                socket.terminate();
+                return;
+            }
+            if (this.messageQueue[0] === entry) this.messageQueue.shift();
+            this._flushQueue();
+        });
+    }
+
+    _log(level, message, metadata, options = {}) {
+        let data;
         try {
-            this.ws = new WebSocket(this.serverUrl);
-
-            this.ws.on('open', () => {
-                console.log(`[Self-Healer] Connected to ${this.serverUrl}`);
-                this.connected = true;
-                this._flushQueue();
-            });
-
-            this.ws.on('message', (data) => {
-                try {
-                    const message = JSON.parse(data.toString());
-                    this._handleMessage(message);
-                } catch (e) {
-                    console.error('[Self-Healer] Failed to parse message:', e);
-                }
-            });
-
-            this.ws.on('close', () => {
-                console.log('[Self-Healer] Disconnected');
-                this.connected = false;
-                this._scheduleReconnect();
-            });
-
-            this.ws.on('error', (error) => {
-                console.error('[Self-Healer] Connection error:', error.message);
-                this.connected = false;
+            const trace = location(options.error?.stack || options.stackTrace, this.sourceRoot);
+            data = JSON.stringify({
+                timestamp: new Date().toISOString(), level, message: String(message), source: this.serviceName,
+                metadata, payload: options.payload, api_endpoint: options.endpoint || options.apiEndpoint,
+                http_method: options.method || options.httpMethod, response_status: options.responseStatus,
+                is_autocure_try: options.isAutocureTry === true, stack_trace: trace.stack_trace,
+                source_file: trace.source_file || sourceName(options.sourceFile, this.sourceRoot),
+                line_number: trace.line_number ?? options.lineNumber,
             });
         } catch (error) {
-            console.error('[Self-Healer] Failed to connect:', error.message);
-            this._scheduleReconnect();
+            this.lastError = error;
+            this.dropped++;
+            return;
         }
-    }
-
-    /**
-     * Disconnect from the server.
-     */
-    disconnect() {
-        this.autoReconnect = false;
-        if (this.reconnectTimeout) {
-            clearTimeout(this.reconnectTimeout);
+        if (this.messageQueue.length >= this.capacity) {
+            this.messageQueue.shift();
+            this.dropped++;
         }
-        if (this.ws) {
-            this.ws.close();
-            this.ws = null;
-        }
+        this.messageQueue.push({ data });
+        this._flushQueue();
     }
 
-    /**
-     * Handle incoming messages from the server.
-     * @private
-     */
-    _handleMessage(message) {
-        switch (message.type) {
-            case 'error_received':
-                console.log('[Self-Healer] Error acknowledged');
-                break;
-            case 'error':
-                console.warn('[Self-Healer] Server error:', message.payload?.message);
-                break;
-            default:
-                console.log('[Self-Healer] Message:', message);
-        }
-    }
+    debug(message, metadata, options) { this._log('DEBUG', message, metadata, options); }
+    info(message, metadata, options) { this._log('INFO', message, metadata, options); }
+    warning(message, metadata, options) { this._log('WARNING', message, metadata, options); }
+    error(message, metadata, options) { this._log('ERROR', message, metadata, options); }
+    critical(message, metadata, options) { this._log('CRITICAL', message, metadata, options); }
 
-    /**
-     * Schedule a reconnection attempt.
-     * @private
-     */
-    _scheduleReconnect() {
-        if (!this.autoReconnect) return;
-
-        this.reconnectTimeout = setTimeout(() => {
-            console.log('[Self-Healer] Attempting to reconnect...');
-            this.connect();
-        }, this.reconnectDelay);
-    }
-
-    /**
-     * Flush queued messages after connecting.
-     * @private
-     */
-    _flushQueue() {
-        while (this.messageQueue.length > 0) {
-            const message = this.messageQueue.shift();
-            this._send(message);
-        }
-    }
-
-    /**
-     * Send a message to the server.
-     * @private
-     */
-    _send(message) {
-        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.ws.send(JSON.stringify(message));
-        } else {
-            // Queue for later if not connected
-            this.messageQueue.push(message);
-        }
-    }
-
-    /**
-     * Queue a log entry.
-     * @private
-     */
-    _log(level, message, metadata = null, options = {}) {
-        const logEntry = {
-            timestamp: new Date().toISOString(),
-            level: level,
-            message: message,
-            source: this.serviceName,
-            metadata: metadata,
-            payload: options.payload || null,
-            api_endpoint: options.endpoint || options.apiEndpoint || null,
-            http_method: options.method || options.httpMethod || null,
-            stack_trace: options.stackTrace || null,
-            is_autocure_try: options.isAutocureTry || false,
-        };
-
-        this._send(logEntry);
-    }
-
-    /**
-     * Log a debug message.
-     * @param {string} message - Log message
-     * @param {Object} [metadata] - Additional context
-     * @param {Object} [options] - Additional options
-     */
-    debug(message, metadata = null, options = {}) {
-        this._log('DEBUG', message, metadata, options);
-    }
-
-    /**
-     * Log an info message.
-     * @param {string} message - Log message
-     * @param {Object} [metadata] - Additional context
-     * @param {Object} [options] - Additional options
-     */
-    info(message, metadata = null, options = {}) {
-        this._log('INFO', message, metadata, options);
-    }
-
-    /**
-     * Log a warning message.
-     * @param {string} message - Log message
-     * @param {Object} [metadata] - Additional context
-     * @param {Object} [options] - Additional options
-     */
-    warning(message, metadata = null, options = {}) {
-        this._log('WARNING', message, metadata, options);
-    }
-
-    /**
-     * Log an error message.
-     * @param {string} message - Error message
-     * @param {Object} [metadata] - Additional context
-     * @param {Object} [options] - Additional options
-     * @param {Object} [options.payload] - Request payload that caused the error
-     * @param {string} [options.endpoint] - API endpoint
-     * @param {string} [options.method] - HTTP method
-     * @param {Error} [options.error] - Error object (will extract stack trace)
-     */
-    error(message, metadata = null, options = {}) {
-        if (options.error instanceof Error) {
-            options.stackTrace = options.error.stack;
-        }
-        this._log('ERROR', message, metadata, options);
-    }
-
-    /**
-     * Log a critical message.
-     * @param {string} message - Log message
-     * @param {Object} [metadata] - Additional context
-     * @param {Object} [options] - Additional options
-     */
-    critical(message, metadata = null, options = {}) {
-        this._log('CRITICAL', message, metadata, options);
-    }
-
-    /**
-     * Create a middleware for Express.js to automatically log requests.
-     * @returns {Function} Express middleware
-     */
     expressMiddleware() {
         return (req, res, next) => {
             const start = Date.now();
-
-            // Capture original end
-            const originalEnd = res.end;
-            res.end = (...args) => {
-                const duration = Date.now() - start;
-                const level = res.statusCode >= 500 ? 'ERROR' : 
-                              res.statusCode >= 400 ? 'WARNING' : 'INFO';
-
+            res.once('finish', () => {
+                const level = res.statusCode >= 500 ? 'ERROR' : res.statusCode >= 400 ? 'WARNING' : 'INFO';
                 this._log(level, `${req.method} ${req.path} - ${res.statusCode}`, {
-                    duration: `${duration}ms`,
-                    userAgent: req.get('user-agent'),
-                    ip: req.ip,
-                }, {
-                    endpoint: req.path,
-                    method: req.method,
-                    payload: req.body,
-                    isAutocureTry: req.body?.['autocure-try'] === true,
-                });
-
-                originalEnd.apply(res, args);
-            };
-
+                    duration: `${Date.now() - start}ms`, userAgent: req.get('user-agent'), ip: req.ip,
+                }, { ...requestFields(req), responseStatus: res.statusCode });
+            });
             next();
         };
     }
 
-    /**
-     * Create an error handler middleware for Express.js.
-     * @returns {Function} Express error handler middleware
-     */
     expressErrorHandler() {
         return (err, req, res, next) => {
-            this.error(err.message, {
-                path: req.path,
-                method: req.method,
-            }, {
-                endpoint: req.path,
-                method: req.method,
-                payload: req.body,
-                error: err,
-                isAutocureTry: req.body?.['autocure-try'] === true,
-            });
-
-            // Pass to next error handler
+            this.error(err.message, { path: req.path, method: req.method }, { ...requestFields(req), error: err });
             next(err);
         };
     }
 }
 
-/**
- * Create and connect a Self-Healer client.
- * @param {string} userId - Your user ID in the Self-Healing system
- * @param {Object} [options] - Additional options
- * @returns {SelfHealerClient} Connected client instance
- */
 function createClient(userId, options = {}) {
-    const serverHost = options.serverHost || 'localhost';
-    const serverPort = options.serverPort || 9292;
-    const serverUrl = `ws://${serverHost}:${serverPort}/ws/logs/${userId}`;
-
-    const client = new SelfHealerClient({
-        serverUrl,
-        serviceName: options.serviceName || 'node-service',
-        autoReconnect: options.autoReconnect,
-        reconnectDelay: options.reconnectDelay,
-    });
-
+    const host = options.serverHost || '127.0.0.1';
+    const port = options.serverPort || 9292;
+    const client = new SelfHealerClient({ serviceName: 'node-service', ...options,
+        serverUrl: options.serverUrl || `ws://${host}:${port}/ws/logs/${encodeURIComponent(userId)}` });
     client.connect();
     return client;
 }
 
 module.exports = SelfHealerClient;
 module.exports.createClient = createClient;
-
-
-// Example usage (run this file directly to test)
-if (require.main === module) {
-    console.log('Testing Self-Healer client...');
-
-    const client = createClient('demo-user', {
-        serviceName: 'demo-node-service'
-    });
-
-    setTimeout(() => {
-        client.info('Service started', { version: '1.0.0' });
-    }, 1000);
-
-    setTimeout(() => {
-        client.info('Processing request', {
-            requestId: 'req-123'
-        }, {
-            endpoint: '/api/users',
-            method: 'POST',
-            payload: { name: 'John', email: 'john@example.com' }
-        });
-    }, 2000);
-
-    setTimeout(() => {
-        // Simulate an error
-        try {
-            throw new Error('Something went wrong!');
-        } catch (e) {
-            client.error('Failed to process request', {
-                function: 'processUser'
-            }, {
-                endpoint: '/api/users',
-                method: 'POST',
-                payload: { name: 'John', email: 'john@example.com' },
-                error: e
-            });
-        }
-    }, 3000);
-
-    setTimeout(() => {
-        console.log('Done! Check the Self-Healer server for received logs.');
-        client.disconnect();
-        process.exit(0);
-    }, 5000);
-}
+module.exports.requestFields = requestFields;

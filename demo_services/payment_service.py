@@ -2,8 +2,7 @@
 Payment Service - Demo Microservice (EQUIPPED with AutoCure)
 Port: 9002  |  User ID: payment-svc
 
-A small payment-processing API that intentionally produces errors at
-random intervals to demonstrate the AutoCure self-healing platform.
+Set AUTOCURE_INJECT_ERRORS=1 to simulate failures in background checks.
 
 Errors injected:
   - ValueError     when card number validation fails
@@ -12,31 +11,19 @@ Errors injected:
   - RuntimeError   when payment gateway "times out"
 """
 
-import asyncio
-import logging
+from decimal import Decimal, ROUND_HALF_UP
 import random
-import sys
-import os
 from datetime import datetime, timezone
-from pathlib import Path
-from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 import uvicorn
 
-# ─── AutoCure integration ──────────────────────────────────────────
-sys.path.insert(0, str(Path(__file__).parent))
-from autocure_client import AutoCureHandler
+if __package__:
+    from .autocure_client import demo_lifespan, service_health, service_logger
+else:
+    from autocure_client import demo_lifespan, service_health, service_logger
 
-AUTOCURE_WS = os.getenv("AUTOCURE_WS", "ws://localhost:9292/ws/logs/payment-svc")
-
-autocure = AutoCureHandler(ws_url=AUTOCURE_WS, level=logging.DEBUG)
-autocure.setFormatter(logging.Formatter("%(name)s - %(message)s"))
-
-logger = logging.getLogger("payment")
-logger.setLevel(logging.DEBUG)
-logger.addHandler(logging.StreamHandler(sys.stdout))
-logger.addHandler(autocure)
+logger = service_logger('payment')
 
 # ─── In-memory data ───────────────────────────────────────────────
 
@@ -87,45 +74,13 @@ def _maybe_runtime_error():
 ERROR_FUNCS = [_maybe_value_error, _maybe_key_error, _maybe_type_error, _maybe_runtime_error]
 
 
-async def _error_injector():
-    """Background task that triggers random errors at intervals."""
-    await asyncio.sleep(8)
-    logger.info("Error injector started (interval 40-80s)")
-    while True:
-        delay = random.randint(40, 80)
-        await asyncio.sleep(delay)
-        fn = random.choice(ERROR_FUNCS)
-        try:
-            logger.info(f"Processing scheduled payment batch: {fn.__name__}")
-            fn()
-            logger.info("Payment batch processed successfully")
-        except Exception:
-            logger.error(
-                f"Payment processing failed in {fn.__name__}",
-                exc_info=True,
-                extra={"api_endpoint": "/api/payments", "http_method": "POST"},
-            )
-
-
-# ─── FastAPI Application ──────────────────────────────────────────
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    autocure.start_background()
-    logger.info("Payment Service starting on port 9002")
-    logger.info(f"AutoCure WebSocket: {AUTOCURE_WS}")
-    task = asyncio.create_task(_error_injector())
-    yield
-    task.cancel()
-    logger.info("Payment Service shutting down")
-
-
-app = FastAPI(title="Payment Service", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title='Payment Service', version='1.0.0',
+              lifespan=demo_lifespan(logger, ERROR_FUNCS, (40, 80), equipped=True))
 
 
 @app.get("/health")
 async def health():
-    return {"service": "payment", "status": "healthy", "autocure": autocure.is_connected}
+    return service_health(app, 'payment')
 
 
 @app.post("/api/payments")
@@ -138,30 +93,25 @@ async def create_payment(body: dict):
     logger.info(f"Payment request: amount={amount} {currency}")
 
     # Validate card
-    if not card or not str(card).isdigit() or len(str(card)) < 13:
-        logger.error(
-            f"Invalid card number supplied: '{card}'",
-            exc_info=False,
-            extra={"api_endpoint": "/api/payments", "http_method": "POST"},
-        )
+    if not str(card).isascii() or not str(card).isdigit() or not 13 <= len(str(card)) <= 19:
         raise HTTPException(status_code=400, detail="Invalid card number")
 
-    # Convert currency
-    if currency not in exchange_rates:
-        logger.error(
-            f"Unsupported currency code: '{currency}' - KeyError in exchange_rates lookup",
-            exc_info=True,
-            extra={"api_endpoint": "/api/payments", "http_method": "POST"},
-        )
+    if type(amount) not in (int, float) or not 0 < amount <= 1_000_000_000:
+        raise HTTPException(status_code=400, detail='Expected a positive amount up to 1,000,000,000')
+    if not isinstance(currency, str) or currency.upper() not in exchange_rates:
         raise HTTPException(status_code=400, detail=f"Unsupported currency: {currency}")
 
-    usd_amount = amount / exchange_rates[currency]
+    currency = currency.upper()
+    usd_amount = (Decimal(str(amount)) / Decimal(str(exchange_rates[currency]))).quantize(
+        Decimal('0.01'), rounding=ROUND_HALF_UP)
+    if not usd_amount:
+        raise HTTPException(status_code=400, detail='Payment rounds to zero USD')
     tx_counter += 1
     tx = {
         "tx_id": tx_counter,
         "amount": amount,
         "currency": currency,
-        "usd_equivalent": round(usd_amount, 2),
+        "usd_equivalent": float(usd_amount),
         "status": "completed",
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -171,7 +121,7 @@ async def create_payment(body: dict):
 
 
 @app.get("/api/payments")
-async def list_payments(limit: int = 20):
+async def list_payments(limit: int = Query(20, ge=1)):
     logger.info("Listing recent payments")
     return {"transactions": transactions[-limit:]}
 
@@ -187,7 +137,7 @@ async def refund_payment(tx_id: int):
             tx["status"] = "refunded"
             logger.info(f"Refund completed for tx#{tx_id}")
             return tx
-    logger.error(
+    logger.warning(
         f"Transaction #{tx_id} not found for refund",
         extra={"api_endpoint": f"/api/refund/{tx_id}", "http_method": "POST"},
     )
@@ -196,13 +146,11 @@ async def refund_payment(tx_id: int):
 
 @app.get("/api/exchange/{currency}")
 async def get_exchange_rate(currency: str):
-    """Endpoint that can trigger KeyError."""
     logger.info(f"Exchange rate lookup: {currency}")
     currency = currency.upper()
     if currency not in exchange_rates:
-        logger.error(
-            f"KeyError: exchange rate for '{currency}' not found in rates table",
-            exc_info=True,
+        logger.warning(
+            f"Exchange rate for '{currency}' not found in rates table",
             extra={"api_endpoint": f"/api/exchange/{currency}", "http_method": "GET"},
         )
         raise HTTPException(status_code=404, detail=f"No rate for {currency}")
@@ -211,21 +159,14 @@ async def get_exchange_rate(currency: str):
 
 @app.get("/api/revenue")
 async def revenue_summary():
-    """Revenue summary - can trigger TypeError if bad data slips in."""
     logger.info("Computing revenue summary")
-    try:
-        total = sum(tx["usd_equivalent"] for tx in transactions if tx["status"] == "completed")
-        return {"total_usd": round(total, 2), "transaction_count": len(transactions)}
-    except TypeError:
-        logger.error(
-            "TypeError computing revenue: non-numeric usd_equivalent in transaction record",
-            exc_info=True,
-            extra={"api_endpoint": "/api/revenue", "http_method": "GET"},
-        )
-        raise HTTPException(status_code=500, detail="Revenue calculation error")
+    completed = [tx for tx in transactions if tx['status'] == 'completed']
+    total = sum(Decimal(str(tx['usd_equivalent'])) for tx in completed)
+    return {'total_usd': float(total), 'transaction_count': len(completed),
+            'refunded_count': len(transactions) - len(completed)}
 
 
 # ─── Entry point ──────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    uvicorn.run("payment_service:app", host="0.0.0.0", port=9002, reload=False)
+    uvicorn.run(app, host="0.0.0.0", port=9002)

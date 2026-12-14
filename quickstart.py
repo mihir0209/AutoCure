@@ -1,131 +1,78 @@
-"""
-Quick Start Script for Self-Healing System
-Run this script to quickly test the system.
-"""
+"""Start the AutoCure dashboard locally, honoring environment and .env overrides."""
 
-import asyncio
-import sys
+import argparse
+from importlib.util import find_spec
 import os
 from pathlib import Path
+import shutil
+import sys
 
-# Add src to path
-sys.path.insert(0, str(Path(__file__).parent / "src"))
+
+ROOT = Path(__file__).resolve().parent
 
 
-async def check_prerequisites():
-    """Check if all prerequisites are met"""
-    print("=" * 60)
-    print("  Self-Healing System - Prerequisites Check")
-    print("=" * 60)
-    
-    issues = []
-    
-    # Check Python version
+def check_prerequisites():
     if sys.version_info < (3, 10):
-        issues.append(f"Python 3.10+ required, found {sys.version_info.major}.{sys.version_info.minor}")
-    else:
-        print(f"✓ Python version: {sys.version_info.major}.{sys.version_info.minor}")
-    
-    # Check for Node.js
-    try:
-        import subprocess
-        result = subprocess.run(["node", "--version"], capture_output=True, text=True)
-        if result.returncode == 0:
-            print(f"✓ Node.js version: {result.stdout.strip()}")
-        else:
-            issues.append("Node.js not found")
-    except FileNotFoundError:
-        issues.append("Node.js not found - please install Node.js 18+")
-    
-    # Check for Git
-    try:
-        result = subprocess.run(["git", "--version"], capture_output=True, text=True)
-        if result.returncode == 0:
-            print(f"✓ Git version: {result.stdout.strip()}")
-        else:
-            issues.append("Git not found")
-    except FileNotFoundError:
-        issues.append("Git not found - please install Git")
-    
-    # Check for .env file
-    env_file = Path(__file__).parent / ".env"
-    if env_file.exists():
-        print("✓ .env file found")
-    else:
-        issues.append(".env file not found - copy .env.example to .env and configure")
-    
-    # Check for required packages
-    required_packages = ["httpx", "aiofiles", "python-dotenv", "pydantic"]
-    for package in required_packages:
-        try:
-            __import__(package.replace("-", "_"))
-            print(f"✓ Package {package} installed")
-        except ImportError:
-            issues.append(f"Package {package} not installed - run: pip install -r requirements.txt")
-    
-    print()
-    
-    if issues:
-        print("[!] Issues found:")
-        for issue in issues:
-            print(f"   • {issue}")
-        print()
+        print('Python 3.10 or newer is required. Python 3.12 is recommended.', file=sys.stderr)
         return False
-    else:
-        print("✓ All prerequisites met!")
-        return True
 
+    if find_spec('dotenv'):
+        from dotenv import load_dotenv
+        load_dotenv(ROOT / '.env')
+    for key, value in {'DB_TYPE': 'sqlite', 'AI_PROVIDER': 'mock', 'SERVER_HOST': '127.0.0.1',
+                       'ENABLE_EMAIL_NOTIFICATIONS': 'false', 'GIT_PULL_INTERVAL': '0'}.items():
+        os.environ.setdefault(key, value)
 
-async def run_demo():
-    """Run the self-healing system"""
-    print()
-    print("=" * 60)
-    print("  Starting Self-Healing System...")
-    print("=" * 60)
-    print()
-    
+    issues = []
+    modules = ['fastapi', 'uvicorn', 'websockets', 'multipart', 'jinja2', 'pydantic',
+               'dotenv', 'aiohttp', 'tree_sitter', 'tree_sitter_languages']
+    backend = os.environ['DB_TYPE'].lower()
+    if backend == 'postgres':
+        modules.append('psycopg2')
+    elif backend != 'sqlite':
+        issues.append('DB_TYPE must be sqlite or postgres')
+    if os.environ['AI_PROVIDER'] not in ('mock', 'groq', 'cerebras', 'azure'):
+        issues.append('AI_PROVIDER must be mock, groq, cerebras or azure')
     try:
-        from main import main
-        await main()
-    except KeyboardInterrupt:
-        print("\nShutdown requested...")
-    except Exception as e:
-        print(f"\nError: {e}")
-        raise
+        if not 1 <= int(os.getenv('SERVER_PORT', '9292')) <= 65535:
+            raise ValueError
+    except ValueError:
+        issues.append('SERVER_PORT must be an integer between 1 and 65535')
+    if not shutil.which('git'):
+        issues.append('Install Git for repository operations')
+    missing = [module for module in modules if find_spec(module) is None]
+    if missing:
+        issues.append('Missing modules: ' + ', '.join(missing) + '. Run python -m pip install -r requirements.txt')
+    for issue in issues:
+        print(issue, file=sys.stderr)
+    return not issues
 
 
-async def main():
-    """Main entry point"""
-    print(r"""
-    ╔═══════════════════════════════════════════════════════════════╗
-    ║                                                               ║
-    ║           ░█▀█░█░█░▀█▀░█▀█░░░░░█▀▀░█░█░█▀▄░█▀▀                ║    
-    ║           ░█▀█░█░█░░█░░█░█░▄▄▄░█░░░█░█░█▀▄░█▀▀                ║
-    ║           ░▀░▀░▀▀▀░░▀░░▀▀▀░░░░░▀▀▀░▀▀▀░▀░▀░▀▀▀                ║
-    ║                                                               ║
-    ║           AI-Driven AUTO-CURE Software System                 ║
-    ║                                                               ║
-    ╚═══════════════════════════════════════════════════════════════╝
-    """)
-    
-    # Check prerequisites
-    if not await check_prerequisites():
-        print("\nPlease fix the issues above before running the system.")
-        print("\nQuick setup commands:")
-        print("  1. pip install -r requirements.txt")
-        print("  2. cp .env.example .env")
-        print("  3. Edit .env with your API keys")
-        print("  4. python quickstart.py")
-        return
-    
-    # Ask user to confirm
-    print()
-    response = input("Start the AUTO-CURE system? [Y/n]: ").strip().lower()
-    if response in ("", "y", "yes"):
-        await run_demo()
-    else:
-        print("Cancelled.")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--check', action='store_true', help='Check dependencies and configuration, then exit')
+    group.add_argument('-y', '--yes', action='store_true', help='Start without the confirmation prompt')
+    args = parser.parse_args(argv)
+    if not check_prerequisites():
+        return 1
+    sys.path.insert(0, str(ROOT / 'src'))
+    try:
+        from config import get_config
+        config = get_config()
+    except (ValueError, ImportError) as exc:
+        print(f'Cannot load configuration: {exc}', file=sys.stderr)
+        return 1
+    print(f'AutoCure on http://{config.server.host}:{config.server.port} '
+          f'({config.database.type}, {config.ai.provider})', flush=True)
+    if args.check:
+        return 0
+    if not args.yes and input('Start AutoCure? [Y/n] ').strip().lower() not in ('', 'y', 'yes'):
+        return 0
+    from main import main as serve
+    serve()
+    return 0
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+if __name__ == '__main__':
+    raise SystemExit(main())

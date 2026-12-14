@@ -1,56 +1,21 @@
 """
-Notification Service - Demo Microservice (NOT equipped with AutoCure)
-Port: 9003  |  Suggested User ID: notification-svc
-
-A small notification / email-dispatch API that intentionally produces
-errors at random intervals.  This service does NOT include the AutoCure
-integration yet.  See the "Integration" section below for how to add it.
-
-Errors injected:
-  - ConnectionRefusedError  simulating SMTP failure
-  - KeyError                missing template name
-  - ValueError              invalid email address
-  - TimeoutError            webhook delivery timeout
-
-=======================================================================
-  INTEGRATION INSTRUCTIONS  (to connect this service to AutoCure)
-=======================================================================
-1.  Copy  autocure_client.py  into this directory  (already present in
-    the demo_services/ folder).
-2.  Uncomment the block marked  "### AUTOCURE INTEGRATION ###"  below.
-3.  That's it!  The handler attaches to Python's logging module and
-    streams every WARNING+ log to AutoCure over WebSocket.
-=======================================================================
+Notification demo on port 9003. Set AUTOCURE_ENABLED=1 to stream as notification-svc.
+Set AUTOCURE_INJECT_ERRORS=1 to simulate background failures and delivery timeouts.
 """
 
-import asyncio
-import logging
 import random
-import sys
 from datetime import datetime, timezone
-from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 import uvicorn
 
-logger = logging.getLogger("notification")
-logger.setLevel(logging.DEBUG)
-logger.addHandler(logging.StreamHandler(sys.stdout))
+if __package__:
+    from .autocure_client import demo_lifespan, service_health, service_logger
+else:
+    from autocure_client import demo_lifespan, service_health, service_logger
 
-# ---------- AUTOCURE INTEGRATION (uncomment to enable) ---------- ###
-
-import os
-from pathlib import Path
-sys.path.insert(0, str(Path(__file__).parent))
-from autocure_client import AutoCureHandler
-
-AUTOCURE_WS = os.getenv("AUTOCURE_WS",
-                         "ws://localhost:9292/ws/logs/notification-svc")
-_autocure = AutoCureHandler(ws_url=AUTOCURE_WS, level=logging.DEBUG)
-_autocure.setFormatter(logging.Formatter("%(name)s - %(message)s"))
-logger.addHandler(_autocure)
-
-# ---------------------------------------------------------------- ###
+logger = service_logger('notification')
 
 # ─── In-memory data ───────────────────────────────────────────────
 
@@ -103,45 +68,13 @@ def _maybe_webhook_timeout():
 ERROR_FUNCS = [_maybe_smtp_failure, _maybe_template_missing, _maybe_bad_email, _maybe_webhook_timeout]
 
 
-async def _error_injector():
-    """Background task that triggers random errors at intervals."""
-    await asyncio.sleep(10)
-    logger.info("Error injector started (interval 15-20s)")
-    while True:
-        delay = random.randint(5, 10)
-        await asyncio.sleep(delay)
-        fn = random.choice(ERROR_FUNCS)
-        try:
-            logger.info(f"Dispatching scheduled notification: {fn.__name__}")
-            fn()
-            logger.info("Notification dispatched successfully")
-        except Exception:
-            logger.error(
-                f"Notification dispatch failed in {fn.__name__}",
-                exc_info=True,
-                extra={"api_endpoint": "/api/notifications", "http_method": "POST"},
-            )
-
-
-# ─── FastAPI Application ──────────────────────────────────────────
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("Notification Service starting on port 9003")
-    _autocure.start_background()
-    logger.info(f"AutoCure WebSocket: {AUTOCURE_WS}")
-    task = asyncio.create_task(_error_injector())
-    yield
-    task.cancel()
-    logger.info("Notification Service shutting down")
-
-
-app = FastAPI(title="Notification Service", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title='Notification Service', version='1.0.0',
+              lifespan=demo_lifespan(logger, ERROR_FUNCS, (15, 20)))
 
 
 @app.get("/health")
 async def health():
-    return {"service": "notification", "status": "healthy"}
+    return service_health(app, 'notification')
 
 
 @app.post("/api/notifications/email")
@@ -153,22 +86,26 @@ async def send_email(body: dict):
 
     logger.info(f"Sending email: to={to}, template={template}")
 
-    if "@" not in to:
-        logger.error(
+    if not isinstance(to, str) or to.count('@') != 1 or not all(to.split('@')) or any(c.isspace() for c in to):
+        logger.warning(
             f"Invalid email address: '{to}'",
             extra={"api_endpoint": "/api/notifications/email", "http_method": "POST"},
         )
         raise HTTPException(status_code=400, detail="Invalid email address")
 
+    if not isinstance(template, str) or not isinstance(params, dict):
+        raise HTTPException(status_code=400, detail='Expected a template name and a params object')
     if template not in templates:
-        logger.error(
-            f"Template '{template}' not found - KeyError in templates dict",
-            exc_info=True,
+        logger.warning(
+            f"Template '{template}' not found",
             extra={"api_endpoint": "/api/notifications/email", "http_method": "POST"},
         )
         raise HTTPException(status_code=404, detail=f"Template '{template}' not found")
 
-    body_text = templates[template].format(**params) if params else templates[template]
+    try:
+        body_text = templates[template].format(**params)
+    except KeyError as exc:
+        raise HTTPException(status_code=400, detail=f'Missing template parameter {exc.args[0]}') from exc
     notif_counter += 1
     record = {
         "id": notif_counter,
@@ -187,19 +124,24 @@ async def send_email(body: dict):
 async def send_webhook(body: dict):
     global notif_counter
     url = body.get("url", "")
-    payload = body.get("payload", {})
 
     logger.info(f"Sending webhook to {url}")
 
-    if not url.startswith("http"):
-        logger.error(
+    try:
+        parsed = urlsplit(url if isinstance(url, str) else '')
+        valid = (parsed.scheme in ('http', 'https') and parsed.hostname and parsed.port != 0
+                 and not any(c.isspace() for c in url))
+    except ValueError:
+        valid = False
+    if not valid:
+        logger.warning(
             f"Invalid webhook URL: '{url}'",
             extra={"api_endpoint": "/api/notifications/webhook", "http_method": "POST"},
         )
         raise HTTPException(status_code=400, detail="Invalid URL")
 
     # Simulate occasional timeout
-    if random.random() < 0.15:
+    if getattr(app.state, 'inject_errors', False) and random.random() < 0.15:
         logger.error(
             f"Webhook delivery to {url} timed out after 10s",
             exc_info=False,
@@ -221,7 +163,7 @@ async def send_webhook(body: dict):
 
 
 @app.get("/api/notifications")
-async def list_notifications(limit: int = 20):
+async def list_notifications(limit: int = Query(20, ge=1)):
     logger.info("Listing recent notifications")
     return {"notifications": notification_log[-limit:]}
 
@@ -234,4 +176,4 @@ async def list_templates():
 # ─── Entry point ──────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    uvicorn.run("notification_service:app", host="0.0.0.0", port=9003, reload=False)
+    uvicorn.run(app, host="0.0.0.0", port=9003)

@@ -2,9 +2,7 @@
 Inventory Service - Demo Microservice (EQUIPPED with AutoCure)
 Port: 9001  |  User ID: inventory-svc
 
-A small inventory / stock-management API that intentionally produces
-errors at random intervals to demonstrate the AutoCure self-healing
-platform.
+Set AUTOCURE_INJECT_ERRORS=1 to simulate failures in background checks.
 
 Errors injected:
   - ZeroDivisionError  in discount calculation
@@ -13,32 +11,18 @@ Errors injected:
   - IndexError         when accessing empty warehouse list
 """
 
-import asyncio
-import logging
-import math
 import random
-import sys
-import os
-from datetime import datetime, timezone
-from pathlib import Path
-from contextlib import asynccontextmanager
+from decimal import Decimal, ROUND_HALF_UP
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 import uvicorn
 
-# ─── AutoCure integration ──────────────────────────────────────────
-sys.path.insert(0, str(Path(__file__).parent))
-from autocure_client import AutoCureHandler
+if __package__:
+    from .autocure_client import demo_lifespan, service_health, service_logger
+else:
+    from autocure_client import demo_lifespan, service_health, service_logger
 
-AUTOCURE_WS = os.getenv("AUTOCURE_WS", "ws://localhost:9292/ws/logs/inventory-svc")
-
-autocure = AutoCureHandler(ws_url=AUTOCURE_WS, level=logging.DEBUG)
-autocure.setFormatter(logging.Formatter("%(name)s - %(message)s"))
-
-logger = logging.getLogger("inventory")
-logger.setLevel(logging.DEBUG)
-logger.addHandler(logging.StreamHandler(sys.stdout))
-logger.addHandler(autocure)
+logger = service_logger('inventory')
 
 # ─── In-memory data store ──────────────────────────────────────────
 
@@ -85,47 +69,13 @@ def _maybe_index_error():
 ERROR_FUNCS = [_maybe_div_zero, _maybe_key_error, _maybe_type_error, _maybe_index_error]
 
 
-async def _error_injector():
-    """Background task that triggers random errors at intervals."""
-    await asyncio.sleep(5)
-    logger.info("Error injector started (interval 10-15s)")
-    stop = False
-    while stop is False:
-        delay = random.randint(10, 15)
-        await asyncio.sleep(delay)
-        fn = random.choice(ERROR_FUNCS)
-        try:
-            logger.info(f"Running routine check: {fn.__name__}")
-            fn()
-            logger.info("Routine check passed")
-            stop = True
-        except Exception:
-            logger.error(
-                f"Inventory operation failed in {fn.__name__}",
-                exc_info=True,
-                extra={"api_endpoint": "/api/inventory", "http_method": "GET"},
-            )
-
-
-# ─── FastAPI Application ──────────────────────────────────────────
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    autocure.start_background()
-    logger.info("Inventory Service starting on port 9001")
-    logger.info(f"AutoCure WebSocket: {AUTOCURE_WS}")
-    task = asyncio.create_task(_error_injector())
-    yield
-    task.cancel()
-    logger.info("Inventory Service shutting down")
-
-
-app = FastAPI(title="Inventory Service", version="1.0.0", lifespan=lifespan)
+app = FastAPI(title='Inventory Service', version='1.0.0',
+              lifespan=demo_lifespan(logger, ERROR_FUNCS, (10, 15), equipped=True))
 
 
 @app.get("/health")
 async def health():
-    return {"service": "inventory", "status": "healthy", "autocure": autocure.is_connected}
+    return service_health(app, 'inventory')
 
 
 @app.get("/api/products")
@@ -143,19 +93,19 @@ async def get_product(sku: str):
     return products[sku]
 
 
+def stock_request(body, default=None):
+    sku, qty = body.get('sku'), body.get('quantity', default)
+    if not isinstance(sku, str) or not sku.strip() or type(qty) is not int or not 1 <= qty <= 1_000_000_000:
+        raise HTTPException(status_code=400, detail='Expected a SKU and an integer quantity from 1 to 1,000,000,000')
+    if sku not in products:
+        raise HTTPException(status_code=404, detail="Product not found")
+    return sku, qty
+
+
 @app.post("/api/orders")
 async def create_order(body: dict):
     global order_counter
-    sku = body.get("sku", "")
-    qty = body.get("quantity", 1)
-    logger.info(f"Creating order: sku={sku}, qty={qty}")
-
-    if sku not in products:
-        logger.error(
-            f"Order failed - product {sku} not found",
-            extra={"api_endpoint": "/api/orders", "http_method": "POST"},
-        )
-        raise HTTPException(status_code=404, detail="Product not found")
+    sku, qty = stock_request(body, default=1)
 
     product = products[sku]
     if product["stock"] < qty:
@@ -165,55 +115,36 @@ async def create_order(body: dict):
     product["stock"] -= qty
     order_counter += 1
     logger.info(f"Order #{order_counter} placed: {qty}x {product['name']}")
-    return {"order_id": order_counter, "total": product["price"] * qty}
+    return {"order_id": order_counter, "total": round(product["price"] * qty, 2)}
 
 
 @app.post("/api/restock")
 async def restock(body: dict):
-    sku = body.get("sku", "")
-    qty = body.get("quantity", 0)
+    sku, qty = stock_request(body)
     logger.info(f"Restocking {sku} with {qty} units")
-    if sku not in products:
-        raise HTTPException(status_code=404, detail="Product not found")
     products[sku]["stock"] += qty
     return {"sku": sku, "new_stock": products[sku]["stock"]}
 
 
 @app.get("/api/warehouse/primary")
 async def primary_warehouse():
-    """Endpoint that sometimes triggers IndexError."""
-    logger.info("Fetching primary warehouse info")
-    try:
-        return warehouses[0]
-    except IndexError:
-        logger.error(
-            "No warehouses configured - IndexError accessing empty list",
-            exc_info=True,
-            extra={"api_endpoint": "/api/warehouse/primary", "http_method": "GET"},
-        )
-        raise HTTPException(status_code=500, detail="Warehouse data unavailable")
+    if not warehouses:
+        raise HTTPException(status_code=404, detail='No warehouses configured')
+    return warehouses[0]
 
 
 @app.get("/api/discount/{sku}")
-async def calculate_discount(sku: str, pct: int = 10):
-    """Endpoint that sometimes triggers ZeroDivisionError."""
+async def calculate_discount(sku: str, pct: int = Query(10, ge=0, le=100)):
     logger.info(f"Calculating discount for {sku}: {pct}%")
     if sku not in products:
         raise HTTPException(status_code=404, detail="Product not found")
-    try:
-        base = products[sku]["price"]
-        discounted = base - (base / pct)
-        return {"sku": sku, "original": base, "discounted": round(discounted, 2)}
-    except ZeroDivisionError:
-        logger.error(
-            f"ZeroDivisionError in discount calc for {sku} with pct={pct}",
-            exc_info=True,
-            extra={"api_endpoint": f"/api/discount/{sku}", "http_method": "GET"},
-        )
-        raise HTTPException(status_code=500, detail="Discount calculation failed")
+    base = products[sku]['price']
+    discounted = Decimal(str(base)) * (100 - pct) / 100
+    return {'sku': sku, 'original': base,
+            'discounted': float(discounted.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))}
 
 
 # ─── Entry point ──────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    uvicorn.run("inventory_service:app", host="0.0.0.0", port=9001, reload=False)
+    uvicorn.run(app, host="0.0.0.0", port=9001)

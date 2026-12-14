@@ -34,7 +34,7 @@ class LogAnalyzer:
     
     # Stack trace patterns
     STACK_PATTERNS = {
-        "javascript": r"at\s+(?:(\w+)\s+)?\(?([^:]+):(\d+):(\d+)\)?",
+        "javascript": r"(?m)^\s*at[ \t]+(?:(.+?) \()?([^\r\n]+?):(\d+):(\d+)\)?\s*$",
         "python": r'File\s+["\']([^"\']+)["\'],\s+line\s+(\d+)',
         "java": r"at\s+([\w.$]+)\(([\w.]+):(\d+)\)",
     }
@@ -121,7 +121,7 @@ class LogAnalyzer:
             return "python"
         
         # JavaScript indicators
-        if any(x in text for x in ["TypeError:", "ReferenceError:", ".js:", "node_modules"]):
+        if any(x in text for x in ["TypeError:", "ReferenceError:", ".js:", ".cjs:", ".mjs:", ".ts:", "node_modules"]):
             return "javascript"
         
         # Java indicators
@@ -143,7 +143,7 @@ class LogAnalyzer:
                 # Get the first non-node_modules match if possible
                 for match in matches:
                     func_name, file_path, line, col = match
-                    if "node_modules" not in file_path:
+                    if "node_modules" not in file_path and not file_path.startswith('node:'):
                         return file_path, int(line), func_name or None
                 # Fallback to first match
                 if matches:

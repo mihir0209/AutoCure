@@ -1,129 +1,77 @@
-"""
-AutoCure WebSocket Client
-Shared integration module used by equipped demo services.
-
-Connects to the AutoCure platform via WebSocket, streams log entries in
-real-time, and receives analysis results back.
-"""
+"""Own the shared AutoCure logging handler and optional demo tasks in each lifespan."""
 
 import asyncio
-import json
+from contextlib import asynccontextmanager
 import logging
-import threading
-import traceback
-from datetime import datetime, timezone
-from typing import Optional
+import os
+from pathlib import Path
+import random
+import sys
 
-try:
-    import websockets
-except ImportError:
-    raise ImportError("Run: pip install websockets")
+ROOT = Path(__file__).resolve().parent.parent
+if not __package__:
+    # Running a single service script adds only demo_services to sys.path.
+    sys.path.insert(0, str(ROOT))
+
+from src.websocket_client.autocure_handler import AutoCureHandler
 
 
-class AutoCureHandler(logging.Handler):
-    """
-    Python logging handler that streams log records to the AutoCure
-    self-healing platform over a persistent WebSocket connection.
+def enabled(name, default=False):
+    return os.getenv(name, str(default)).lower() in ('1', 'true', 'yes', 'on')
 
-    Usage:
-        handler = AutoCureHandler(
-            ws_url="ws://localhost:9292/ws/logs/my-service",
-            level=logging.DEBUG,      # send everything
-        )
-        logging.getLogger().addHandler(handler)
-        handler.start_background()     # fire-and-forget thread
-    """
 
-    def __init__(
-        self,
-        ws_url: str,
-        level: int = logging.DEBUG,
-    ):
-        super().__init__(level)
-        self.ws_url = ws_url
-        self._queue: asyncio.Queue = asyncio.Queue()
-        self._ws = None
-        self._loop: Optional[asyncio.AbstractEventLoop] = None
-        self._thread: Optional[threading.Thread] = None
-        self._connected = False
+def service_logger(name):
+    logger = logging.getLogger(name)
+    logger.setLevel(logging.DEBUG)
+    if not logger.handlers:
+        logger.addHandler(logging.StreamHandler(sys.stdout))
+    return logger
 
-    # ---- background thread ------------------------------------------------
 
-    def start_background(self):
-        """Spin up a daemon thread that manages the WebSocket connection."""
-        self._thread = threading.Thread(target=self._run, daemon=True, name="autocure-ws")
-        self._thread.start()
+async def inject_errors(logger, functions, interval):
+    while True:
+        await asyncio.sleep(random.randint(*interval))
+        fn = random.choice(functions)
+        try:
+            fn()
+        except Exception:
+            logger.exception('Simulated failure in %s', fn.__name__)
 
-    def _run(self):
-        self._loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(self._loop)
-        self._loop.run_until_complete(self._connect_loop())
 
-    async def _connect_loop(self):
-        backoff = 2
-        while True:
-            try:
-                async with websockets.connect(self.ws_url) as ws:
-                    self._ws = ws
-                    self._connected = True
-                    backoff = 2
-                    print(f"[AutoCure] Connected to {self.ws_url}")
+def demo_lifespan(logger, functions, interval, equipped=False):
+    @asynccontextmanager
+    async def lifespan(app):
+        user_id = f'{logger.name}-svc'
+        base = (os.getenv('AUTOCURE_WS_BASE') or 'ws://127.0.0.1:9292/ws/logs').rstrip('/')
+        url = (os.getenv('AUTOCURE_WS') or f'{base}/{user_id}').replace('{user_id}', user_id)
+        handler = None
+        task = None
+        app.state.autocure = None
+        app.state.inject_errors = enabled('AUTOCURE_INJECT_ERRORS')
+        try:
+            if enabled('AUTOCURE_ENABLED', equipped):
+                handler = AutoCureHandler(url, source_root=ROOT)
+                handler.start_background()
+                logger.addHandler(handler)
+                app.state.autocure = handler
+            if app.state.inject_errors:
+                task = asyncio.create_task(inject_errors(logger, functions, interval), name=f'{user_id}-injector')
+            logger.info('%s started', user_id)
+            yield
+        finally:
+            if task:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            app.state.inject_errors = False
+            if handler:
+                logger.removeHandler(handler)
+                await handler.stop()
+                handler.close()
+                app.state.autocure = None
+    return lifespan
 
-                    # Drain queue
-                    while not self._queue.empty():
-                        msg = self._queue.get_nowait()
-                        await ws.send(msg)
 
-                    # Keep reading (server may send analysis results)
-                    while True:
-                        try:
-                            raw = await asyncio.wait_for(ws.recv(), timeout=30)
-                            data = json.loads(raw)
-                            msg_type = data.get("type", "")
-                            if msg_type == "analysis_complete":
-                                payload = data.get("payload", {})
-                                print(f"[AutoCure] Analysis result: "
-                                      f"confidence={payload.get('confidence', '?')}%, "
-                                      f"root_cause={payload.get('root_cause', '?')[:80]}")
-                            elif msg_type == "error_received":
-                                print("[AutoCure] Error acknowledged by platform")
-                        except asyncio.TimeoutError:
-                            await ws.ping()
-            except Exception as exc:
-                self._ws = None
-                self._connected = False
-                print(f"[AutoCure] Connection lost ({exc}), retrying in {backoff}s...")
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 30)
-
-    # ---- logging handler ---------------------------------------------------
-
-    def emit(self, record: logging.LogRecord):
-        entry = {
-            "message": record.getMessage(),
-            "level": record.levelname,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "source_file": getattr(record, "source_file", record.pathname),
-            "line_number": record.lineno,
-            "logger_name": record.name,
-        }
-        if record.exc_info and record.exc_info[0]:
-            entry["stack_trace"] = "".join(traceback.format_exception(*record.exc_info))
-        # extra fields (optional)
-        for attr in ("api_endpoint", "http_method", "response_status"):
-            val = getattr(record, attr, None)
-            if val is not None:
-                entry[attr] = val
-
-        payload = json.dumps(entry)
-        if self._ws and self._loop and self._connected:
-            asyncio.run_coroutine_threadsafe(self._ws.send(payload), self._loop)
-        else:
-            try:
-                self._queue.put_nowait(payload)
-            except Exception:
-                pass
-
-    @property
-    def is_connected(self) -> bool:
-        return self._connected
+def service_health(app, name):
+    handler = getattr(app.state, 'autocure', None)
+    return {'service': name, 'status': 'healthy', 'autocure': bool(handler and handler.is_connected),
+            'autocure_enabled': handler is not None, 'inject_errors': getattr(app.state, 'inject_errors', False)}

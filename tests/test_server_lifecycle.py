@@ -76,6 +76,13 @@ def test_exception_context_isolated_by_service_and_flag():
     assert analyzer.get_related_errors(error) == []
 
 
+def test_node_stack_maps_first_application_frame_with_qualified_function_name():
+    trace = ('TypeError: missing item\n    at process.run (node:internal/test:1:2)\n'
+             '    at Object.lookup (src/store.js:42:7)\n    at server.js:20:3')
+    error = LogAnalyzer().analyze_log(LogEntry(level='ERROR', stack_trace=trace))
+    assert (error.source_file, error.line_number, error.function_name) == ('src/store.js', 42, 'Object.lookup')
+
+
 def test_malformed_frames_replacement_replication_and_failed_analysis(offline_server):
     main, github, _ = offline_server
     github.reset_mock()
