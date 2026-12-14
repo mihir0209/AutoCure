@@ -1,26 +1,23 @@
-"""
-Multi-File Cascading AST Patching & Transactional Safe Rollback Engine
-=====================================================================
-Detects cross-module signature mismatches, synchronizes callers across
-the codebase AST, and applies multi-file patches with atomic transactional
-rollback in case regression verification fails.
-"""
+"""Read-only call-site discovery and signature previews for manual review."""
 
 from __future__ import annotations
 
 import ast
 import difflib
+import keyword
 import logging
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+
+from .ast_patcher import resolve_source
 
 logger = logging.getLogger("cascading_patcher")
 
 
 @dataclass
 class TransactionSnapshot:
-    """In-memory transactional snapshot of target files for instant rollback."""
+    """Legacy preview cache. Never writes to the working tree."""
     files: Dict[str, str] = field(default_factory=dict)
     committed: bool = False
 
@@ -31,14 +28,8 @@ class TransactionSnapshot:
             self.files[p_str] = p.read_text(encoding="utf-8")
 
     def rollback(self) -> None:
-        """Atomically restores all recorded files to their pre-heal snapshot."""
-        for p_str, original_content in self.files.items():
-            p = Path(p_str)
-            try:
-                p.write_text(original_content, encoding="utf-8")
-                logger.info(f"Rolled back file: {p_str}")
-            except Exception as e:
-                logger.error(f"Failed to rollback file {p_str}: {e}")
+        """Discard the preview. Files may have changed independently."""
+        self.files.clear()
 
     def commit(self) -> None:
         """Mark transaction as committed successfully."""
@@ -141,7 +132,7 @@ class CascadingHealResult:
 
 
 class CascadingASTPatcher:
-    """Coordinates multi-file AST healing, call-site discovery, and transactional safety."""
+    """Preview a definition change and count potential callers by name."""
 
     @staticmethod
     def find_all_python_files(repo_path: Path | str, exclude_dirs: Optional[Set[str]] = None) -> List[Path]:
@@ -150,7 +141,7 @@ class CascadingASTPatcher:
         py_files: List[Path] = []
         for p in root.rglob("*.py"):
             parts = set(p.parts)
-            if not parts.intersection(excludes):
+            if not parts.intersection(excludes) and p.resolve().is_relative_to(root) and p.is_file():
                 py_files.append(p)
         return py_files
 
@@ -186,21 +177,19 @@ class CascadingASTPatcher:
         default_literal: Any = None,
         snapshot: Optional[TransactionSnapshot] = None,
     ) -> CascadingHealResult:
-        """
-        Synchronizes a function signature across callee and all discovered caller modules.
-        If snapshot is provided, records all modified files for atomic rollback.
-        """
-        def_path = Path(definition_file).resolve()
-        if not def_path.exists():
+        """Return a diff for review. Success describes generation only."""
+        root = Path(repo_path).resolve()
+        def_path = resolve_source(str(definition_file), str(root))
+        if def_path is None:
             return CascadingHealResult(
                 success=False,
-                definition_file=str(def_path),
+                definition_file=str(definition_file),
                 func_name=func_name,
                 caller_files_scanned=0,
                 call_sites_found=0,
                 files_modified=[],
                 diffs={},
-                error=f"Definition file '{def_path}' does not exist",
+                error=f"Definition file '{definition_file}' is unavailable in the project",
             )
 
         # 1. Record snapshot of definition file
@@ -223,6 +212,14 @@ class CascadingASTPatcher:
                 error=f"SyntaxError in definition file: {e}",
             )
 
+        definitions = [node for node in ast.walk(tree)
+                       if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == func_name]
+        if len(definitions) != 1 or not new_param.isidentifier() or keyword.iskeyword(new_param):
+            return CascadingHealResult(False, str(def_path), func_name, 0, 0, [], {},
+                                       'Function not found, ambiguous definition or invalid parameter')
+        if definitions[0].args.defaults and default_literal is None:
+            return CascadingHealResult(False, str(def_path), func_name, 0, 0, [], {},
+                                       'A required parameter cannot follow a default')
         # Build ast literal default value
         default_node = ast.Constant(value=default_literal) if default_literal is not None else None
         transformer = FunctionSignatureTransformer(
@@ -256,20 +253,15 @@ class CascadingASTPatcher:
             )
         )
 
-        # Apply definition patch
-        def_path.write_text(patched_def_code, encoding="utf-8")
-        modified_files = [str(def_path)]
+        try:
+            compile(patched_def_code, str(def_path), 'exec', dont_inherit=True)
+        except SyntaxError as error:
+            return CascadingHealResult(False, str(def_path), func_name, 0, 0, [], {}, str(error))
         diffs = {str(def_path): def_diff}
 
         # 3. Discover all call sites across repo
         call_sites = cls.discover_call_sites(repo_path, target_func=func_name)
-        call_site_files = {Path(cs.file_path).resolve() for cs in call_sites}
         scanned_count = len(cls.find_all_python_files(repo_path))
-
-        # Caller files are already compatible because a default parameter was appended
-        for cfile in call_site_files:
-            if snapshot and str(cfile) not in snapshot.files:
-                snapshot.record_file(cfile)
 
         return CascadingHealResult(
             success=True,
@@ -277,6 +269,6 @@ class CascadingASTPatcher:
             func_name=func_name,
             caller_files_scanned=scanned_count,
             call_sites_found=len(call_sites),
-            files_modified=modified_files,
+            files_modified=[],
             diffs=diffs,
         )

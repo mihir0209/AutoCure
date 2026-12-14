@@ -84,23 +84,23 @@ def test_synchronize_function_signature_with_default(temp_project):
     assert result.success
     assert result.func_name == "process_payment"
     assert result.call_sites_found == 3
-    assert str(service_file) in result.files_modified
+    assert result.files_modified == []
     assert "+def process_payment(account_id: str, amount: float, currency='USD'):" in result.diffs[str(service_file)]
 
-    # Verify modified code is parseable by ast
+    # The working tree remains untouched even when generation succeeds.
     updated_code = service_file.read_text(encoding="utf-8")
     parsed = ast.parse(updated_code)
     func_node = next(n for n in ast.walk(parsed) if isinstance(n, ast.FunctionDef))
     args = [a.arg for a in func_node.args.args]
-    assert "currency" in args
-    assert len(func_node.args.defaults) == 1
+    assert 'currency' not in args
+    assert len(func_node.args.defaults) == 0
 
 
-def test_transactional_snapshot_rollback_on_failure(temp_project):
+def test_discard_preview_preserves_external_edits(temp_project):
     root, service_file, caller_a, caller_b = temp_project
 
-    orig_service_content = service_file.read_text(encoding="utf-8")
-    orig_caller_a_content = caller_a.read_text(encoding="utf-8")
+    service_file.write_bytes(service_file.read_text(encoding='utf-8').replace('\n', '\r\n').encode())
+    originals = {p: p.read_bytes() for p in (service_file, caller_a, caller_b)}
 
     snapshot = TransactionSnapshot()
     result = CascadingASTPatcher.synchronize_function_signature(
@@ -113,15 +113,14 @@ def test_transactional_snapshot_rollback_on_failure(temp_project):
     )
 
     assert result.success
-    # Ensure file on disk was modified
-    assert service_file.read_text(encoding="utf-8") != orig_service_content
+    assert {p: p.read_bytes() for p in originals} == originals
+    service_file.write_bytes(b'# independent edit\n')
 
-    # Trigger transactional rollback
     snapshot.rollback()
 
-    # Verify file is restored byte-for-byte to original
-    assert service_file.read_text(encoding="utf-8") == orig_service_content
-    assert caller_a.read_text(encoding="utf-8") == orig_caller_a_content
+    assert service_file.read_bytes() == b'# independent edit\n'
+    assert caller_a.read_bytes() == originals[caller_a]
+    assert caller_b.read_bytes() == originals[caller_b]
 
 
 def test_handles_nonexistent_function_gracefully(temp_project):

@@ -58,14 +58,18 @@ def test_ast_patcher_index_error_bounds_check(tmp_path):
     assert patch is not None
     assert patch.defect_type == "IndexError"
     assert patch.line_number == 2
-    assert "0 <= idx < len(items)" in patch.patched_line
-    assert "items[idx]" in patch.patched_line
+    namespace = {}
+    exec(patch.patched_code, namespace)
+    get = namespace['get_nth_element']
+    assert get([10, 20], -2) == 10
+    assert get([10, 20], -1) == 20
+    assert get([10, 20], -3) is None
 
     # Verify every generated node parses with ast.parse()
     parsed_tree = ast.parse(patch.patched_code)
     assert parsed_tree is not None
     assert "-    element = items[idx]" in patch.diff
-    assert "+    element = (items[idx] if 0 <= idx < len(items) else None)" in patch.diff
+    assert '+    ' + patch.patched_line in patch.diff
 
 
 def test_ast_patcher_index_error_traceback(tmp_path):
@@ -86,7 +90,10 @@ IndexError: list index out of range"""
 
     assert patch is not None
     assert patch.line_number == 2
-    assert "0 <= 0 < len(sequence)" in patch.patched_code
+    namespace = {}
+    exec(patch.patched_code, namespace)
+    assert namespace['pick_first']([0]) == 0
+    assert namespace['pick_first']([]) is None
     # Validate with ast.parse()
     ast.parse(patch.patched_code)
 
@@ -138,7 +145,10 @@ def test_ast_patcher_key_error_membership_guard(tmp_path):
     )
 
     assert patch is not None
-    assert "section in conf" in patch.patched_line
+    namespace = {}
+    exec(patch.patched_code, namespace)
+    assert namespace['get_config']({}, 'database') is None
+    assert namespace['get_config']({'database': False}, 'database') is False
     # Validate with ast.parse()
     ast.parse(patch.patched_code)
 
@@ -165,8 +175,15 @@ def test_ast_patcher_attribute_error_none_type(tmp_path):
     )
 
     assert patch is not None
-    assert "user is not None" in patch.patched_line
-    assert "(user.profile if user is not None else None)" in patch.patched_line
+    from types import SimpleNamespace
+    namespace = {}
+    exec(patch.patched_code, namespace)
+    avatar = namespace['get_user_avatar']
+    assert avatar(None) is None
+    assert avatar(SimpleNamespace(profile=None)) is None
+    assert avatar(SimpleNamespace(profile=SimpleNamespace(avatar_url='photo'))) == 'photo'
+    with pytest.raises(AttributeError):
+        avatar(SimpleNamespace())
     # Validate with ast.parse()
     ast.parse(patch.patched_code)
 
@@ -189,7 +206,11 @@ def test_ast_patcher_none_type_subscriptable(tmp_path):
     )
 
     assert patch is not None
-    assert "db_response is not None" in patch.patched_line
+    namespace = {}
+    exec(patch.patched_code, namespace)
+    assert namespace['extract_first_record'](None) is None
+    with pytest.raises(IndexError):
+        namespace['extract_first_record']([])
     ast.parse(patch.patched_code)
 
 
@@ -215,7 +236,10 @@ def test_ast_patcher_zero_division_guard(tmp_path):
     )
 
     assert patch is not None
-    assert "count != 0" in patch.patched_line
+    namespace = {}
+    exec(patch.patched_code, namespace)
+    assert namespace['compute_ratio'](4, 2) == 2
+    assert namespace['compute_ratio'](4, 0) == 0
     ast.parse(patch.patched_code)
 
 

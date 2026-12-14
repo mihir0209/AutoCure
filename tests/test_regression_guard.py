@@ -273,7 +273,7 @@ def test_regression_good_patch_accepted_and_persisted(regression_test_repo):
     # Ensure fix persists and is valid
     current_content = target_file.read_text(encoding="utf-8")
     assert current_content != original_content
-    assert "len(samples) != 0" in current_content
+    assert current_content == patch.patched_code.replace('\r\n', '\n')
 
 
 # ============================================================================
