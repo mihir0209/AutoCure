@@ -301,6 +301,7 @@ class ASTReviewService:
             proc = subprocess.run(
                 ["git", *args],
                 cwd=str(repo_root),
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=30,

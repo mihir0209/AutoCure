@@ -1,5 +1,7 @@
 """Exercise review publication entirely within temporary local Git repositories."""
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -48,6 +50,28 @@ def snapshot(work):
             {p.name: p.read_bytes() for p in work.iterdir() if p.is_file()})
 
 
+def test_git_leaves_launcher_input_for_the_server(checkout):
+    _, work, _ = checkout
+    # Give the child a real launcher pipe. hash-object reads until EOF and
+    # will consume the server's command if either Git path inherits stdin.
+    probe = '''
+import sys
+from pathlib import Path
+from services.ast_review_service import ASTReviewService
+from services.github_service import _run_git
+
+args = ['hash-object', '--stdin']
+empty = _run_git(*args, data=b'', check=True).stdout.strip()
+assert _run_git(*args, check=True).stdout.strip() == empty
+assert ASTReviewService._run_git(Path.cwd(), args).strip() == empty.decode()
+assert _run_git(*args, data=b'source', check=True).stdout.strip() != empty
+assert sys.stdin.buffer.read() == b'stop'
+'''
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / 'src'))
+    subprocess.run([sys.executable, '-B', '-X', 'utf8', '-c', probe], cwd=work, env=env,
+                   input=b'stop', check=True, timeout=30)
+
+
 def test_batch_preserves_encoding_line_endings_and_original_offsets():
     source = SOURCE + b'def again(data):\r\n    return data[0]'
     with pytest.raises(ValueError):
@@ -92,6 +116,18 @@ async def test_new_branch_on_latest_base_preserves_checkout_and_index(checkout):
     assert snapshot(work) == before
 
 
+async def test_existing_identical_review_ref_is_not_a_new_publication(checkout, monkeypatch):
+    service, _, origin = checkout
+    # Identical tree, message and timestamp produce the very same commit ID.
+    for field in ('GIT_AUTHOR_DATE', 'GIT_COMMITTER_DATE'):
+        monkeypatch.setenv(field, '2026-01-01T00:00:00+00:00')
+    request = ('demo', 'main', 'review/repeat', [FIX], 'repeat', '')
+    first = await service.publish_fixes(*request)
+    assert first
+    assert await service.publish_fixes(*request) is None
+    assert git(origin, 'rev-parse', 'review/repeat').decode().strip() == first
+
+
 async def test_no_partial_publication_on_failure(checkout):
     service, work, origin = checkout
     before = snapshot(work)
@@ -116,3 +152,43 @@ async def test_clean_sync_fast_forwards_and_preserves_other_branches(checkout):
     git(work, 'checkout', '-b', 'user-work')
     assert not await service.pull_repository('demo')
     assert git(work, 'branch', '--show-current') == b'user-work\n'
+
+
+async def test_restart_only_attaches_the_registered_branch(checkout):
+    service, work, origin = checkout
+    registration = UserRegistration(user_id='demo', repo_url=origin.as_uri(), base_branch='main')
+    git(work, 'checkout', '-b', 'independent-work')
+    (work / 'other.py').write_bytes(b'x = 42\n')
+    before = snapshot(work)
+    restarted = GitHubService(service.repos_base_path)
+    assert await restarted.clone_repository(registration) is None
+    assert 'demo' not in restarted.repos
+    assert snapshot(work) == before
+
+    git(work, 'checkout', '--detach')
+    assert await restarted.clone_repository(registration) is None
+    assert await restarted.clone_repository(registration.model_copy(update={'base_branch': ''})) is None
+    git(work, 'checkout', 'main')
+    restored = await restarted.clone_repository(registration)
+    assert restored and restored.current_branch == 'main'
+    assert (work / 'other.py').read_bytes() == b'x = 42\n'
+
+
+@pytest.mark.parametrize('push_only', [False, True])
+@pytest.mark.parametrize('additional', [False, True])
+async def test_changed_remote_cannot_redirect_publication(checkout, push_only, additional):
+    service, work, origin = checkout
+    other = origin.with_name('other')
+    git(origin, 'clone', '--', origin.as_uri(), str(other))
+    option = ['--push'] if push_only else []
+    if additional:
+        if push_only:
+            git(work, 'remote', 'set-url', '--push', 'origin', origin.as_uri())
+        option.append('--add')
+    git(work, 'remote', 'set-url', *option, 'origin', other.as_uri())
+    if not push_only:
+        assert not await service.pull_repository('demo')
+    result = await service.publish_fixes('demo', 'main', 'review/one', [FIX], 'review', '')
+    for remote in (other, origin):
+        assert git(remote, 'branch', '--format=%(refname:short)') == b'main\n'
+    assert result is None

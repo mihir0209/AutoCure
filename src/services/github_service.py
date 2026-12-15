@@ -38,6 +38,22 @@ def _git_env(token: str = '') -> dict:
     return env
 
 
+def _run_git(*args: str, data: Optional[bytes] = None, env=None, **options) -> subprocess.CompletedProcess:
+    # A Windows launcher may already be reading the server's stdin pipe. Even
+    # read-only Git commands can block on that pipe if they inherit its handle.
+    return subprocess.run(['git', *args], env=env if env is not None else _git_env(),
+                          stdin=subprocess.DEVNULL if data is None else None, input=data,
+                          capture_output=True, **options)
+
+
+async def _origin_matches(path, registered_url: str, *, push: bool = False) -> bool:
+    """Require one registered destination, including any separate push URL."""
+    options = ['--push'] if push else []
+    result = await asyncio.to_thread(_run_git, 'remote', 'get-url', '--all', *options, 'origin',
+                                     cwd=path, text=True, timeout=15)
+    return result.returncode == 0 and result.stdout.splitlines() == [registered_url]
+
+
 def _edit_source(source: bytes, fixes: list[dict]) -> bytes:
     """Map every proposal onto the same original file before changing any line."""
     text = source.decode('utf-8-sig')
@@ -164,19 +180,16 @@ class GitHubService:
             parts = url.split("/")
             return parts[-3] if len(parts) > 2 else "", parts[-2] if len(parts) > 1 else "", parts[-1]
     
-    async def clone_repository(
-        self, user: UserRegistration
-    ) -> Optional[RepositoryInfo]:
-        """
-        Clone a repository for a user.
-        
-        Args:
-            user: User registration with repo URL and token
-            
-        Returns:
-            RepositoryInfo or None if clone fails
-        """
-        host, owner, repo_name = self._parse_repo_url(user.repo_url)
+    async def clone_repository(self, user: UserRegistration) -> Optional[RepositoryInfo]:
+        """Prepare and attach a checkout for a standalone service caller."""
+        info = await self.prepare_checkout(user)
+        if info:
+            self.repos[user.user_id] = info
+        return info
+
+    async def prepare_checkout(self, user: UserRegistration) -> Optional[RepositoryInfo]:
+        """Clone or inspect an existing checkout without changing the active mapping."""
+        _, owner, repo_name = self._parse_repo_url(user.repo_url)
         local_path = self._get_repo_path(user.user_id, f"{owner}_{repo_name}")
         
         # Check if already cloned
@@ -184,7 +197,7 @@ class GitHubService:
             if not (local_path / '.git').is_dir():
                 return None
             logger.info(f"Repository already exists: {local_path}")
-            return await self._attach(user, local_path)
+            return await self._inspect_checkout(user, local_path)
         
         # Create parent directory
         local_path.parent.mkdir(parents=True, exist_ok=True)
@@ -193,42 +206,39 @@ class GitHubService:
             # Clone the repository
             logger.info(f"Cloning repository: {user.repo_url} -> {local_path}")
             
-            import subprocess as _sp
             try:
-                # Use subprocess.run for cross-platform reliability (async subprocess
-                # can fail in background tasks on Windows)
-                proc = await asyncio.to_thread(_sp.run,
-                    ["git", "clone", "--depth", "1", "-b", user.base_branch,
-                     '--', user.repo_url, str(local_path)],
-                    env=_git_env(user.repo_token or self.default_token),
-                    capture_output=True, text=True, timeout=120,
+                proc = await asyncio.to_thread(
+                    _run_git, 'clone', '--depth', '1', '-b', user.base_branch, '--', user.repo_url, str(local_path),
+                    env=_git_env(user.repo_token or self.default_token), text=True, timeout=120,
                 )
                 if proc.returncode != 0:
                     logger.error(f"Git clone failed: {proc.stderr}")
                     return None
-            except _sp.TimeoutExpired:
+            except subprocess.TimeoutExpired:
                 logger.error("Git clone timed out after 120s")
                 return None
             
             logger.info(f"✓ Repository cloned successfully: {local_path}")
             
-            return await self._attach(user, local_path)
+            return await self._inspect_checkout(user, local_path)
             
         except Exception as e:
             logger.error(f"Error cloning repository: {e}")
             return None
     
-    async def _attach(self, user: UserRegistration, path: Path) -> Optional[RepositoryInfo]:
-        remote = await asyncio.to_thread(subprocess.run, ['git', 'remote', 'get-url', 'origin'],
-                                         cwd=path, env=_git_env(), capture_output=True, text=True, timeout=15)
-        if remote.returncode or remote.stdout.strip().rstrip('/').removesuffix('.git') != user.repo_url.rstrip('/').removesuffix('.git'):
+    async def _inspect_checkout(self, user: UserRegistration, path: Path) -> Optional[RepositoryInfo]:
+        if not await _origin_matches(path, user.repo_url):
             logger.warning('Existing repository does not match registration for %s', user.user_id)
             return None
         info = await self.get_repo_info(user.user_id, path)
-        if info:
-            info.repo_url = user.repo_url
-            info.base_branch = user.base_branch
-            self.repos[user.user_id] = info
+        if not info:
+            return None
+        if not info.current_branch or info.current_branch != user.base_branch:
+            logger.warning('Expected branch %s for %s, found %s. Leaving the checkout alone.',
+                           user.base_branch, user.user_id, info.current_branch or 'detached HEAD')
+            return None
+        info.repo_url = user.repo_url
+        info.base_branch = user.base_branch
         return info
 
     async def pull_repository(self, user_id: str, token: str = "") -> bool:
@@ -246,20 +256,21 @@ class GitHubService:
             return False
         
         try:
-            import subprocess as _sp
             cwd = str(repo_info.local_path)
             env = _git_env(token or self.default_token)
-            status = await asyncio.to_thread(_sp.run, ['git', 'status', '--porcelain'], cwd=cwd,
-                                             capture_output=True, timeout=15, env=env, check=True)
+            status = await asyncio.to_thread(_run_git, 'status', '--porcelain', cwd=cwd,
+                                             timeout=15, env=env, check=True)
             if status.stdout:
                 logger.warning('Skipping sync because the checkout contains local changes')
                 return False
-            branch = await asyncio.to_thread(_sp.run, ['git', 'branch', '--show-current'], cwd=cwd,
-                                             capture_output=True, timeout=15, env=env, check=True, text=True)
-            if branch.stdout.strip() != repo_info.base_branch:
+            branch = await asyncio.to_thread(_run_git, 'branch', '--show-current', cwd=cwd,
+                                             timeout=15, env=env, check=True, text=True)
+            if not repo_info.base_branch or branch.stdout.strip() != repo_info.base_branch:
                 return False
-            await asyncio.to_thread(_sp.run, ['git', 'pull', '--ff-only', 'origin', f'refs/heads/{repo_info.base_branch}'], cwd=cwd,
-                                    capture_output=True, timeout=60, env=env, check=True)
+            if not await _origin_matches(cwd, repo_info.repo_url) or self.repos.get(user_id) is not repo_info:
+                return False
+            await asyncio.to_thread(_run_git, 'pull', '--ff-only', '--', repo_info.repo_url, f'refs/heads/{repo_info.base_branch}',
+                                    cwd=cwd, timeout=60, env=env, check=True)
             # Update repo info
             from .repo_tools import invalidate_repo_index
             invalidate_repo_index(cwd)
@@ -280,19 +291,17 @@ class GitHubService:
             return None
         
         try:
-            import subprocess as _sp
             # Get current branch
-            branch_proc = await asyncio.to_thread(_sp.run,
-                ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-                cwd=str(local_path), env=_git_env(),
-                capture_output=True, text=True, timeout=15,
-            )
+            branch_proc = await asyncio.to_thread(_run_git, 'branch', '--show-current',
+                                                  cwd=local_path, text=True, timeout=15)
             if branch_proc.returncode:
                 return None
             current_branch = branch_proc.stdout.strip()
             
             # Get latest commit
             latest_commit = await asyncio.to_thread(self._get_latest_commit_sync, local_path)
+            if latest_commit == 'unknown':
+                return None
             
             return RepositoryInfo(
                 user_id=user_id,
@@ -309,12 +318,7 @@ class GitHubService:
     def _get_latest_commit_sync(self, local_path: Path) -> str:
         """Get the latest commit hash (sync for Windows compatibility)."""
         try:
-            import subprocess as _sp
-            proc = _sp.run(
-                ["git", "rev-parse", "HEAD"],
-                cwd=str(local_path), env=_git_env(),
-                capture_output=True, text=True, timeout=15,
-            )
+            proc = _run_git('rev-parse', 'HEAD', cwd=local_path, text=True, timeout=15)
             return proc.stdout.strip() if proc.returncode == 0 else "unknown"
         except Exception:
             return "unknown"
@@ -509,8 +513,7 @@ class GitHubService:
                        GIT_COMMITTER_NAME='AutoCure Bot', GIT_COMMITTER_EMAIL='autocure@selfhealer.ai')
 
             def git(*args, data=None):
-                return subprocess.run(['git', *args], cwd=cwd, input=data, env=env,
-                                      capture_output=True, timeout=30, check=True).stdout
+                return _run_git(*args, cwd=cwd, data=data, env=env, timeout=30, check=True).stdout
 
             git('read-tree', base)
             groups = {}
@@ -549,25 +552,36 @@ class GitHubService:
     async def publish_fixes(self, user_id: str, base_branch: str, branch: str, fixes: list[dict],
                             message: str, token: str) -> Optional[str]:
         """Publish only to a new review ref after every requested change validates."""
-        if user_id not in self.repos or not branch or branch == base_branch:
+        repo = self.repos.get(user_id)
+        if not repo or not branch or branch == base_branch or base_branch != repo.base_branch:
             return None
-        cwd = self.repos[user_id].local_path
+        cwd = repo.local_path
 
         async def git(*args):
-            result = await asyncio.to_thread(subprocess.run, ['git', *args], cwd=cwd,
-                                             env=_git_env(token), capture_output=True, timeout=120, check=True)
+            result = await asyncio.to_thread(_run_git, *args, cwd=cwd, env=_git_env(token), timeout=120, check=True)
             return result.stdout.decode().strip()
 
         try:
             ref = f'refs/heads/{branch}'
             await git('check-ref-format', ref)
             await git('check-ref-format', f'refs/heads/{base_branch}')
+            if not await _origin_matches(cwd, repo.repo_url):
+                return None
             remote_base = f'refs/remotes/origin/{base_branch}'
-            await git('fetch', '--no-tags', '--no-write-fetch-head', 'origin', f'refs/heads/{base_branch}:{remote_base}')
+            await git('fetch', '--no-tags', '--no-write-fetch-head', '--', repo.repo_url,
+                      f'refs/heads/{base_branch}:{remote_base}')
             base = await git('rev-parse', '--verify', f'{remote_base}^{{commit}}')
             sha = await asyncio.to_thread(self._review_commit, cwd, base, fixes, message)
-            await git('push', f'--force-with-lease={ref}:', 'origin', f'{sha}:{ref}')
-            return sha
+            if not await _origin_matches(cwd, repo.repo_url, push=True) or self.repos.get(user_id) is not repo:
+                return None
+            result = await git('push', '--porcelain', '--no-follow-tags', f'--force-with-lease={ref}:',
+                               '--', repo.repo_url, f'{sha}:{ref}')
+            # Git also exits zero for an existing, identical ref. Only '*' means created.
+            if any(line.startswith('*\t') and line.split('\t')[1].endswith(f':{ref}')
+                   for line in result.splitlines()):
+                return sha
+            logger.warning('Git did not create the requested review branch for %s', user_id)
+            return None
         except (OSError, subprocess.SubprocessError, SyntaxError, ValueError) as exc:
             logger.error('Could not publish review branch for %s: %s', user_id, exc)
             return None
@@ -580,12 +594,8 @@ class GitHubService:
 
         # Try to get owner/repo from remote URL
         try:
-            import subprocess as _sp
-            remote_proc = _sp.run(
-                ["git", "remote", "get-url", "origin"],
-                cwd=str(repo_info.local_path),
-                capture_output=True, text=True, timeout=15,
-            )
+            remote_proc = await asyncio.to_thread(_run_git, 'remote', 'get-url', 'origin',
+                                                  cwd=repo_info.local_path, text=True, timeout=15)
             remote_url = remote_proc.stdout.strip()
             host, owner, repo_name = self._parse_repo_url(remote_url)
         except Exception:
