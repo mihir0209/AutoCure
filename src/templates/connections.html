@@ -3,24 +3,26 @@
 {% block page_title %}<i class="ph ph-plugs-connected"></i> Service Connections{% endblock %}
 
 {% block content %}
-<div class="mb-6" style="display:flex;gap:16px;align-items:center;">
-  <div class="stat-card" style="flex:1;">
+<div class="stats-grid mb-6">
+  <div class="stat-card">
     <div class="stat-icon blue"><i class="ph ph-plugs-connected"></i></div>
     <div><div class="stat-value" id="totalCount">--</div><div class="stat-label">Registered Services</div></div>
   </div>
-  <div class="stat-card" style="flex:1;">
+  <div class="stat-card">
     <div class="stat-icon green"><i class="ph ph-plug"></i></div>
     <div><div class="stat-value" id="connCount">--</div><div class="stat-label">Connected</div></div>
   </div>
-  <div class="stat-card" style="flex:1;">
+  <div class="stat-card">
     <div class="stat-icon yellow"><i class="ph ph-plugs"></i></div>
     <div><div class="stat-value" id="idleCount">--</div><div class="stat-label">Idle</div></div>
   </div>
-  <button class="btn" onclick="loadConnections()"><i class="ph ph-arrows-clockwise"></i> Refresh</button>
 </div>
 
 <div class="card">
-  <div class="card-header"><h2><i class="ph ph-list"></i> Connection History</h2></div>
+  <div class="card-header">
+    <h2><i class="ph ph-list"></i> Connection History</h2>
+    <button class="btn btn-sm btn-ghost" onclick="loadConnections()"><i class="ph ph-arrows-clockwise"></i> Refresh</button>
+  </div>
   <div class="card-body" style="padding:0;">
     <div class="table-wrap">
       <table>

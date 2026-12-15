@@ -41,7 +41,7 @@
       <div class="sidebar-footer">
         <div class="sidebar-user">
           <i class="ph ph-user-circle"></i>
-          <span>{{ user.username }} <small style="opacity:.5;font-size:11px;">({{ user.role }})</small></span>
+          <span>{{ user.username }} <small class="text-xs">({{ user.role }})</small></span>
         </div>
         <a href="/logout" class="sidebar-link">
           <i class="ph ph-sign-out"></i><span>Logout</span>
@@ -66,7 +66,7 @@
     </main>
   </div>
 
-  <div class="toast-container" id="toastContainer"></div>
+  <div class="toast-container" id="toastContainer" aria-live="polite"></div>
   <script src="/static/js/app.js"></script>
   {% block scripts %}{% endblock %}
 </body>

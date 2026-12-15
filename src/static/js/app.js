@@ -109,27 +109,36 @@ function formatDate(iso) {
   } catch(e) { return iso; }
 }
 
-function copyToClipboard(text, btn) {
-  navigator.clipboard.writeText(text).then(function() {
-    if (btn) {
-      var orig = btn.innerHTML;
-      btn.innerHTML = '<i class="ph ph-check"></i> Copied';
-      setTimeout(function(){ btn.innerHTML = orig; }, 2000);
+async function copyToClipboard(text, btn) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      return showToast('Clipboard unavailable. Select the text and copy it manually.', 'warning');
     }
-    showToast('Copied to clipboard', 'success');
-  }).catch(function() {
-    showToast('Copy failed', 'error');
-  });
+  } catch (err) {
+    return showToast('Copy failed. Select the text and copy it manually.', 'warning');
+  }
+  if (btn && !btn.disabled) {
+    var orig = btn.innerHTML;
+    btn.disabled = true;
+    btn.innerHTML = '<i class="ph ph-check"></i> Copied';
+    setTimeout(function() { btn.innerHTML = orig; btn.disabled = false; }, 2000);
+  }
+  showToast('Copied to clipboard', 'success');
 }
 
-function api(url, opts) {
-  opts = opts || {};
-  var headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
-  return fetch(url, Object.assign({}, opts, { headers: headers }))
-    .then(function(r) {
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      return r.json();
-    });
+async function api(url, opts = {}) {
+  const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers);
+  const response = await fetch(url, { ...opts, headers });
+  if (!response.ok) {
+    const body = await response.json().catch(() => null);
+    const error = new Error('HTTP ' + response.status);
+    error.status = response.status;
+    error.detail = typeof body?.detail === 'string' ? body.detail : '';
+    throw error;
+  }
+  return response.json();
 }
 
 // ─── Global Instance ─────────────────────────────────

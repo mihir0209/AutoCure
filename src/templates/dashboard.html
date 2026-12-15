@@ -127,7 +127,7 @@ async function loadRepos() {
     tbody.innerHTML = repos.map(function(r) {
       var statusBadge = r.status === 'ready'
         ? '<span class="badge badge-success">Ready</span>'
-        : '<span class="badge badge-warning">Not Cloned</span>';
+        : '<span class="badge badge-warning">Not ready</span>';
       var vizBtn = r.status === 'ready'
         ? '<a href="/visualizer?repo=' + encodeURIComponent(r.user_id) + '" class="btn btn-sm btn-primary" target="_blank"><i class="ph ph-eye"></i> Visualize</a>'
         : '';

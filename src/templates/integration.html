@@ -2,35 +2,57 @@
 {% block title %}Integration{% endblock %}
 {% block page_title %}<i class="ph ph-code-block"></i> Integration{% endblock %}
 
+{% block head %}
+<style>
+  .card-header { flex-wrap: wrap; gap: 8px; }
+  .card-body { overflow-wrap: anywhere; }
+  #regResult .alert { display: block; color: var(--text-primary); }
+  #registeredList .badge { flex-shrink: 0; }
+  .integration-guide { font-size: 14px; color: var(--text-secondary); }
+  .integration-guide strong, .integration-guide code { color: var(--text-primary); }
+  .integration-guide ol { padding-left: 20px; }
+  .integration-guide li + li { margin-top: 10px; }
+  .integration-guide td { color: var(--text-primary); }
+  .integration-guide .table-wrap { overflow-wrap: normal; }
+  .integration-guide td code { display: inline-block; color: var(--text-secondary); }
+  @media (max-width: 520px) {
+    .integration-guide th, .integration-guide td { padding: 10px 4px; white-space: normal; }
+    .integration-guide td code { display: block; }
+    .server-info td { display: block; padding: 10px 0; }
+    .server-info td:first-child { border-bottom: 0; padding-bottom: 0; }
+  }
+</style>
+{% endblock %}
+
 {% block content %}
 <div class="grid-2 mb-6">
   <!-- Registration Form -->
   <div class="card">
     <div class="card-header"><h2><i class="ph ph-user-plus"></i> Register New Service</h2></div>
     <div class="card-body">
-      <div id="regResult"></div>
-      <form id="registerForm" onsubmit="registerService(event)">
+      <div id="regResult" aria-live="polite"></div>
+      <form id="registerForm" onsubmit="registerService(event)" autocapitalize="none" spellcheck="false">
         <div class="form-group">
-          <label class="form-label"><i class="ph ph-identification-card"></i> User ID</label>
-          <input type="text" name="user_id" class="form-input" placeholder="my-service-01" required>
+          <label class="form-label" for="serviceId"><i class="ph ph-identification-card"></i> Service ID</label>
+          <input type="text" id="serviceId" name="user_id" class="form-input" placeholder="inventory-svc" required>
         </div>
         <div class="form-group">
-          <label class="form-label"><i class="ph ph-github-logo"></i> Repository URL</label>
-          <input type="text" name="repo_url" class="form-input" placeholder="https://github.com/org/repo" required>
+          <label class="form-label" for="repoUrl"><i class="ph ph-github-logo"></i> Repository URL</label>
+          <input type="text" id="repoUrl" name="repo_url" inputmode="url" class="form-input" placeholder="https://github.com/org/repo" required pattern=".*\S.*" title="Enter a Git repository URL.">
         </div>
         <div class="form-group">
-          <label class="form-label"><i class="ph ph-key"></i> Access Token <small style="color:var(--text-muted)">(GitHub PAT)</small></label>
-          <input type="password" name="repo_token" class="form-input" placeholder="ghp_xxxxxxxxxxxx">
+          <label class="form-label" for="repoToken"><i class="ph ph-key"></i> GitHub access token (optional)</label>
+          <input type="password" id="repoToken" name="repo_token" class="form-input" placeholder="Leave blank for a local checkout">
         </div>
         <div class="form-group">
-          <label class="form-label"><i class="ph ph-envelope"></i> Notification Email</label>
-          <input type="email" name="notification_email" class="form-input" placeholder="dev@example.com">
+          <label class="form-label" for="notificationEmail"><i class="ph ph-envelope"></i> Notification email (optional)</label>
+          <input type="email" id="notificationEmail" name="notification_email" class="form-input" placeholder="dev@example.com">
         </div>
         <div class="form-group">
-          <label class="form-label"><i class="ph ph-git-branch"></i> Base Branch</label>
-          <input type="text" name="base_branch" class="form-input" placeholder="main" value="main">
+          <label class="form-label" for="baseBranch"><i class="ph ph-git-branch"></i> Base branch</label>
+          <input type="text" id="baseBranch" name="base_branch" class="form-input" placeholder="main" value="main" required pattern=".*\S.*" title="Enter the branch your service runs.">
         </div>
-        <button type="submit" class="btn btn-primary btn-block"><i class="ph ph-user-plus"></i> Register</button>
+        <button type="submit" class="btn btn-primary btn-block"><i class="ph ph-user-plus"></i> Register service</button>
       </form>
     </div>
   </div>
@@ -39,82 +61,48 @@
   <div class="card">
     <div class="card-header">
       <h2><i class="ph ph-list-checks"></i> Registered Services</h2>
-      <button class="btn btn-sm btn-ghost" onclick="loadRegistered()"><i class="ph ph-arrows-clockwise"></i></button>
+      <button class="btn btn-sm btn-ghost" onclick="loadRegistered()"><i class="ph ph-arrows-clockwise"></i> Refresh</button>
     </div>
-    <div class="card-body" id="registeredList">
-      <div class="empty-state"><i class="ph ph-users"></i><p>No services registered yet.</p></div>
-    </div>
+    <div class="card-body" id="registeredList" aria-live="polite">Loading services…</div>
   </div>
 </div>
 
-<!-- How it works -->
 <div class="card mb-6">
-  <div class="card-header"><h2><i class="ph ph-flow-arrow"></i> How It Works</h2></div>
-  <div class="card-body">
-    <ol style="color:var(--text-secondary);font-size:14px;padding-left:20px;display:flex;flex-direction:column;gap:10px;">
-      <li><strong style="color:var(--text-primary)">Register</strong> your service using the form above (or <code>POST /api/v1/register</code>).</li>
-      <li><strong style="color:var(--text-primary)">Add the code snippet</strong> below to your application. It opens a WebSocket connection to AutoCure and streams your logs.</li>
-      <li><strong style="color:var(--text-primary)">AutoCure monitors</strong> your logs in real-time. When an error is detected, it automatically:
-        <ul style="margin-top:4px;">
-          <li>Parses the AST of your source code for root-cause analysis</li>
-          <li>Runs AI-powered analysis to identify the root cause</li>
-          <li>Validates confidence across multiple iterations</li>
-          <li>Generates precise fix proposals with exact code diffs</li>
-          <li>Saves an HTML report and optionally emails it to you</li>
-        </ul>
-      </li>
-      <li><strong style="color:var(--text-primary)">View results</strong> on the Reports page or check your email.</li>
+  <div class="card-header"><h2><i class="ph ph-flow-arrow"></i> Connect a service</h2></div>
+  <div class="card-body integration-guide">
+    <ol>
+      <li><strong>Register the branch your service runs.</strong> AutoCure clones it in the background. Refresh Registered Services until the checkout is <strong>Ready</strong>. If it stays unavailable, check the URL, branch and server logs.</li>
+      <li><strong>Connect one sender per ID.</strong> Give the Python or Node logging adapter the WebSocket URL returned at registration. Send a traceback with repository-relative paths and check <a href="/logs">Logs</a> for the event.</li>
+      <li><strong>Review the diagnosis.</strong> Open <a href="/reports">Reports</a> to see the source location, confidence and any proposed changes. HTTP replay is optional. With the default settings, the score comes from the initial analysis.</li>
+      <li><strong>Inspect the diff in Show Changes.</strong> Analysis leaves the checkout untouched. To publish a new branch, an admin must choose <strong>Push review branch</strong> with a registered token that allows writes. Run the project tests before merging.</li>
     </ol>
   </div>
 </div>
-<!-- Demo Services Quick-Integration Guide -->
-<div class="card mb-6" style="border:1px solid var(--border-accent);">
-  <div class="card-header"><h2><i class="ph ph-lightning"></i> Integration Guide</h2></div>
-  <div class="card-body">
-    <p style="color:var(--text-secondary);font-size:14px;margin-bottom:16px;">
-      Two demo services (<strong>Notification Service</strong> on port 9003 and
-      <strong>Analytics Service</strong> on port 9004) are running but are
-      <em>not yet connected</em> to AutoCure.  Follow these steps to integrate them:
-    </p>
+
+<div class="card mb-6">
+  <div class="card-header"><h2><i class="ph ph-lightning"></i> Run the demo services</h2></div>
+  <div class="card-body integration-guide">
+    <p>Register each demo you want to analyze against the AutoCure repository. For a local checkout, run <code>python -c "from pathlib import Path; print(Path.cwd().as_uri())"</code> in the project root and use the resulting <code>file:///</code> URL.</p>
+    <div class="table-wrap mt-4 mb-4">
     <table>
-      <thead><tr><th>Step</th><th>Notification Service (port 9003)</th><th>Analytics Service (port 9004)</th></tr></thead>
+      <thead><tr><th>Demo and service ID</th><th>Port</th><th>Default streaming</th></tr></thead>
       <tbody>
-        <tr>
-          <td>1. Open the service file</td>
-          <td class="mono text-sm">demo_services/notification_service.py</td>
-          <td class="mono text-sm">demo_services/analytics_service.py</td>
-        </tr>
-        <tr>
-          <td>2. Uncomment the <code>AUTOCURE INTEGRATION</code> block (~line 44)</td>
-          <td colspan="2" style="color:var(--text-secondary)">Remove the leading <code>#</code> from each line in the block marked <code>### AUTOCURE INTEGRATION ###</code></td>
-        </tr>
-        <tr>
-          <td>3. Uncomment lifespan lines (~line 109)</td>
-          <td colspan="2" style="color:var(--text-secondary)">Uncomment <code>_autocure.start_background()</code> and the logger line inside <code>lifespan()</code></td>
-        </tr>
-        <tr>
-          <td>4. Restart the service</td>
-          <td class="mono text-sm">python notification_service.py</td>
-          <td class="mono text-sm">python analytics_service.py</td>
-        </tr>
-        <tr>
-          <td>5. Dashboard user</td>
-          <td class="mono text-sm">notification-svc / notification-svc</td>
-          <td class="mono text-sm">analytics-svc / analytics-svc</td>
-        </tr>
+        <tr><td>Inventory <code>inventory-svc</code></td><td>9001</td><td>On</td></tr>
+        <tr><td>Payment <code>payment-svc</code></td><td>9002</td><td>On</td></tr>
+        <tr><td>Notification <code>notification-svc</code></td><td>9003</td><td>Off</td></tr>
+        <tr><td>Analytics <code>analytics-svc</code></td><td>9004</td><td>Off</td></tr>
       </tbody>
     </table>
-    <p style="color:var(--text-muted);font-size:12px;margin-top:12px;">
-      The two equipped services (Inventory on 9001, Payment on 9002) are already
-      streaming logs to AutoCure automatically.
-    </p>
+    </div>
+    <p>Set <code>AUTOCURE_ENABLED=1</code> in the demo terminal to stream all four services. For simulated errors, also set <code>AUTOCURE_INJECT_ERRORS=1</code>. To point the demos at this server, set <code>AUTOCURE_WS_BASE={{ ws_url }}/ws/logs</code>.</p>
+    <p class="mt-4">Run <code>python demo_services/start_all.py</code> from the project root. Each demo’s <code>/health</code> endpoint shows whether it has connected. Press Ctrl+C to stop the group.</p>
   </div>
 </div>
 
 <!-- Server Info -->
 <div class="card mb-6">
   <div class="card-header"><h2><i class="ph ph-info"></i> Server Information</h2></div>
-  <div class="card-body">
+  <div class="card-body table-wrap server-info">
     <table>
       <tbody>
         <tr><td class="text-muted" style="width:180px">API Base URL</td><td class="mono text-sm">{{ server_url }}/api/v1</td></tr>
@@ -132,56 +120,54 @@ async function registerService(e) {
   e.preventDefault();
   var form = e.target;
   var body = {
-    user_id: form.user_id.value,
-    repo_url: form.repo_url.value,
+    user_id: form.user_id.value.trim(),
+    repo_url: form.repo_url.value.trim(),
     repo_token: form.repo_token.value || '',
     notification_email: form.notification_email.value || undefined,
-    base_branch: form.base_branch.value || 'main',
+    base_branch: form.base_branch.value.trim(),
   };
   var result = document.getElementById('regResult');
+  var submit = form.querySelector('button[type="submit"]');
+  submit.disabled = true;
+  result.textContent = 'Registering service…';
   try {
     var data = await api('/api/v1/register', {
       method: 'POST',
       body: JSON.stringify(body),
     });
     result.innerHTML =
-      '<div class="alert alert-success" style="padding:16px;">' +
-        '<h4 style="margin:0 0 8px;"><i class="ph ph-check-circle"></i> Registration Successful!</h4>' +
-        '<table style="width:100%;font-size:13px;">' +
-          '<tr><td style="color:var(--text-muted);width:120px;">User ID</td>' +
-            '<td class="mono">' + escapeHtml(data.user_id) + '</td></tr>' +
-          '<tr><td style="color:var(--text-muted);">WebSocket URL</td>' +
-            '<td><code style="background:var(--bg-secondary);padding:2px 8px;border-radius:4px;font-size:12px;user-select:all;">' +
-              escapeHtml(data.websocket_url) + '</code>' +
-              ' <button class="btn btn-sm" style="margin-left:6px;padding:2px 8px;" onclick="copyToClipboard(\'' +
-              escapeHtml(data.websocket_url).replace(/'/g, "\\'") + '\', this)"><i class="ph ph-copy"></i></button></td></tr>' +
-          '<tr><td style="color:var(--text-muted);">Repository</td>' +
-            '<td class="mono text-sm">' + escapeHtml(data.repo_url || '') + '</td></tr>' +
-          '<tr><td style="color:var(--text-muted);">Status</td>' +
-            '<td><span class="badge badge-success">Repo clone started</span></td></tr>' +
-        '</table>' +
-        '<p style="margin:10px 0 0;font-size:12px;color:var(--text-muted);">Add the WebSocket client snippet below to your service to start streaming logs.</p>' +
+      '<div class="alert alert-success">' +
+        '<strong>' + escapeHtml(data.user_id) + ' registered.</strong> Refresh Registered Services until the checkout is Ready.' +
+        '<p class="mt-4"><code style="user-select:all">' + escapeHtml(data.websocket_url) + '</code></p>' +
+        '<button class="btn btn-sm mt-4" type="button"><i class="ph ph-copy"></i> Copy WebSocket URL</button>' +
       '</div>';
-    showToast('Service registered successfully', 'success');
+    result.querySelector('button').onclick = function() { copyToClipboard(data.websocket_url, this); };
     form.reset();
     loadRegistered();
   } catch(err) {
-    result.innerHTML = '<div class="alert alert-danger"><i class="ph ph-warning-circle"></i> Registration failed. The user ID may already exist.</div>';
-    showToast('Registration failed', 'error');
+    var message = 'Could not register the service. Check the server connection and try again.';
+    if (err.status === 409) message = 'This service ID is already registered. Check Registered Services or choose a different ID.';
+    if (err.status === 400) message = err.detail === 'Invalid service identifier'
+      ? 'Use letters, numbers, underscores or hyphens in the service ID. A dot is allowed after the first character.'
+      : err.detail || 'Check the service ID, repository URL and base branch.';
+    if (err.status === 503) message = 'Could not save the registration. Check the server logs and retry.';
+    result.innerHTML = '<div class="alert alert-danger">' + escapeHtml(message) + '</div>';
+  } finally {
+    submit.disabled = false;
   }
 }
 
 async function loadRegistered() {
+  var list = document.getElementById('registeredList');
   try {
     var data = await api('/api/v1/repos/registered');
-    var list = document.getElementById('registeredList');
     var repos = data.repos || [];
     if (repos.length === 0) {
-      list.innerHTML = '<div class="empty-state"><i class="ph ph-users"></i><p>No services registered yet.</p></div>';
+      list.innerHTML = '<div class="empty-state"><i class="ph ph-users"></i><p>No services registered yet. Register a service to get its WebSocket URL.</p></div>';
     } else {
       list.innerHTML = repos.map(function(r) {
         var statusClass = r.status === 'ready' ? 'online' : 'offline';
-        var statusLabel = r.status === 'ready' ? 'Ready' : 'Cloning…';
+        var statusLabel = r.status === 'ready' ? 'Ready' : 'Not ready';
         return '<div style="display:flex;align-items:center;gap:8px;padding:10px 0;border-bottom:1px solid var(--border);">' +
           '<span class="status-dot ' + statusClass + '"></span>' +
           '<div style="flex:1;min-width:0;">' +
@@ -192,7 +178,9 @@ async function loadRegistered() {
         '</div>';
       }).join('');
     }
-  } catch(e) { console.error('Failed to load registered repos:', e); }
+  } catch(e) {
+    list.innerHTML = '<div class="alert alert-danger">Could not load services. Check the server connection and select Refresh.</div>';
+  }
 }
 
 loadRegistered();

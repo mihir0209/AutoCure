@@ -2,6 +2,29 @@
 {% block title %}Reports{% endblock %}
 {% block page_title %}<i class="ph ph-file-text"></i> Reports{% endblock %}
 
+{% block head %}
+<style>
+  #showChangesModal {
+    margin: auto; width: 700px; max-width: 95vw; max-height: 80vh;
+    background: var(--card-bg, #1e1e2e); color: var(--text-primary);
+    border: 0; border-radius: 12px; box-shadow: 0 8px 32px rgba(0,0,0,.4);
+  }
+  #showChangesModal[open] { display: flex; flex-direction: column; }
+  #showChangesModal::backdrop { background: rgba(0,0,0,.55); }
+  #showChangesModal button[aria-label] { min-width: 44px; justify-content: center; }
+  #showChangesBody { overflow-wrap: anywhere; }
+  #reviewStatus.alert { display: block; color: var(--text-primary); }
+  .report-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+  .report-actions .btn { white-space: nowrap; }
+  #showChangesFooter, .proposal-file { flex-wrap: wrap; }
+  .proposal-file { display: flex; align-items: center; gap: 8px; }
+  .proposal-code {
+    background: var(--bg-canvas); border-radius: var(--radius-sm);
+    padding: 8px; margin-top: 4px; font-size: 13px; white-space: pre-wrap;
+  }
+</style>
+{% endblock %}
+
 {% block content %}
 <div class="stats-grid mb-6" id="reportStats">
   <div class="stat-card">
@@ -23,8 +46,8 @@
 </div>
 
 <div class="filter-bar mb-4">
-  <input class="form-input" id="rptFilterUser" placeholder="Filter user..." style="width:180px">
-  <input class="form-input" id="rptFilterError" placeholder="Filter error type..." style="width:180px">
+  <input class="form-input" id="rptFilterUser" aria-label="Filter by service ID" placeholder="Service ID" style="width:180px">
+  <input class="form-input" id="rptFilterError" aria-label="Filter by error type" placeholder="Error type" style="width:180px">
   <button class="btn btn-sm" onclick="rptPage=0;loadReports()"><i class="ph ph-funnel"></i> Apply</button>
   <button class="btn btn-sm btn-ghost" style="margin-left:auto" onclick="loadStats();loadReports()"><i class="ph ph-arrows-clockwise"></i> Refresh</button>
 </div>
@@ -54,23 +77,27 @@
 <div class="pagination" id="rptPagination"></div>
 
 <!-- Show Changes Modal -->
-<div id="showChangesModal" style="display:none;position:fixed;top:0;left:0;width:100%;height:100%;background:rgba(0,0,0,.55);z-index:1000;align-items:center;justify-content:center;">
-  <div style="background:var(--card-bg,#1e1e2e);border-radius:12px;width:700px;max-width:95vw;max-height:80vh;display:flex;flex-direction:column;box-shadow:0 8px 32px rgba(0,0,0,.4);">
+<dialog id="showChangesModal" aria-labelledby="changesTitle">
     <div style="padding:16px 20px;border-bottom:1px solid var(--border,#333);display:flex;align-items:center;justify-content:space-between;">
-      <h3 style="margin:0;font-size:1.1rem;"><i class="ph ph-git-branch"></i> Proposed changes</h3>
-      <button class="btn btn-sm btn-ghost" onclick="closeChangesModal()"><i class="ph ph-x"></i></button>
+      <h3 id="changesTitle" style="margin:0;font-size:1.1rem;"><i class="ph ph-git-branch"></i> Proposed changes</h3>
+      <button class="btn btn-sm btn-ghost" aria-label="Close proposed changes" onclick="closeChangesModal()">
+        <svg width="14" height="14" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13"/></svg>
+      </button>
     </div>
-    <div id="showChangesBody" style="padding:20px;overflow-y:auto;flex:1;"></div>
+    <div id="showChangesBody" style="padding:20px;overflow-y:auto;flex:1;">
+      <div id="reviewStatus" role="status"></div>
+      <div id="proposalList"></div>
+    </div>
     <div id="showChangesFooter" style="padding:12px 20px;border-top:1px solid var(--border,#333);display:flex;gap:8px;justify-content:flex-end;">
       <button class="btn btn-sm btn-ghost" onclick="closeChangesModal()">Close</button>
     </div>
-  </div>
-</div>
+</dialog>
 {% endblock %}
 
 {% block scripts %}
 <script>
 var rptPage = 0, RPT_LIMIT = 20;
+var reportsRequest = 0;
 var USER_ROLE = '{{ user.role }}';
 var USER_NAME = '{{ user.username }}';
 
@@ -81,12 +108,13 @@ var SEV_BADGE = {
 };
 
 var STATUS_BADGE = {
+  publishing: '<span class="badge badge-info"><i class="ph ph-clock"></i> Publishing</span>',
   pushed: '<span class="badge badge-success" style="font-size:0.7rem;"><i class="ph ph-check-circle"></i> Pushed</span>',
   failed: '<span class="badge badge-danger" style="font-size:0.7rem;"><i class="ph ph-x-circle"></i> Failed</span>',
   no_token: '<span class="badge badge-warning" style="font-size:0.7rem;"><i class="ph ph-key"></i> No Token</span>',
   no_repo: '<span class="badge badge-warning" style="font-size:0.7rem;"><i class="ph ph-folder-notch-minus"></i> No Repo</span>',
   low_confidence: '<span class="badge badge-info" style="font-size:0.7rem;"><i class="ph ph-chart-bar"></i> Low Conf</span>',
-  pending: '<span class="badge" style="font-size:0.7rem;background:#6c757d;"><i class="ph ph-clock"></i> Pending</span>',
+  pending: '<span class="badge" style="font-size:0.7rem;background:var(--bg-tertiary);"><i class="ph ph-clock"></i> Pending</span>',
 };
 
 async function loadStats() {
@@ -100,6 +128,7 @@ async function loadStats() {
 }
 
 async function loadReports() {
+  var request = ++reportsRequest;
   try {
     var params = new URLSearchParams({ limit: RPT_LIMIT, offset: rptPage * RPT_LIMIT });
     var user = document.getElementById('rptFilterUser').value.trim();
@@ -114,6 +143,7 @@ async function loadReports() {
     if (errType) params.set('error_type', errType);
 
     var data = await api('/api/v1/reports?' + params);
+    if (request !== reportsRequest) return;
     var reports = data.reports || [];
     var total = data.total || 0;
     var totalPages = Math.max(1, Math.ceil(total / RPT_LIMIT));
@@ -126,6 +156,7 @@ async function loadReports() {
         var confPct = Math.min(r.confidence * 100, 100);
         var confCls = confPct >= 75 ? 'badge-success' : (confPct >= 50 ? 'badge-warning' : 'badge-danger');
         var fixStatus = r.fix_status || 'pending';
+        if (r.publishing && fixStatus !== 'pushed') fixStatus = 'publishing';
         var statusHtml = r.proposals_count ? (STATUS_BADGE[fixStatus] || STATUS_BADGE.pending) : '';
         var changesBtn = '';
         if (r.proposals_count > 0) {
@@ -139,11 +170,11 @@ async function loadReports() {
           '<td><span class="badge ' + confCls + '">' + confPct.toFixed(0) + '%</span></td>' +
           '<td>' + r.proposals_count + ' ' + statusHtml + '</td>' +
           '<td class="text-sm text-muted">' + timeAgo(r.created_at) + '</td>' +
-          '<td style="text-align:right">' +
+          '<td><div class="report-actions">' +
             '<a href="'+r.view_url+'" target="_blank" class="btn btn-sm btn-primary"><i class="ph ph-eye"></i> View</a> ' +
             changesBtn +
-            (USER_ROLE === 'admin' ? '<button class="btn btn-sm btn-danger" onclick="deleteReport(\''+r.report_id+'\')"><i class="ph ph-trash"></i></button>' : '') +
-          '</td>' +
+            (USER_ROLE === 'admin' ? '<button class="btn btn-sm btn-danger" aria-label="Delete report" onclick="deleteReport(\''+r.report_id+'\')">Delete</button>' : '') +
+          '</div></td>' +
         '</tr>';
       }).join('');
     }
@@ -158,7 +189,7 @@ async function loadReports() {
       pag.innerHTML = '';
     }
   } catch(e) {
-    showToast('Failed to load reports', 'error');
+    if (request === reportsRequest) showToast('Could not load reports. Check the connection and select Refresh.', 'error');
   }
 }
 
@@ -169,7 +200,12 @@ async function deleteReport(id) {
     showToast('Report deleted', 'success');
     loadReports(); loadStats();
   } catch(e) {
-    showToast('Delete failed', 'error');
+    if (e.status === 404) {
+      showToast('This report is no longer available.', 'info');
+      loadReports(); loadStats();
+    } else {
+      showToast(e.detail || 'Could not delete this report. Refresh the list and try again.', 'error');
+    }
   }
 }
 
@@ -178,103 +214,131 @@ loadReports();
 
 // ── Show Changes Modal ──
 var _changesReportId = '';
+var _changesRequest = 0;
+var changesModal = document.getElementById('showChangesModal');
 
 dashboardWS.onMessage(function(event) {
   if (event.type !== 'fix' || !event.report_id || !event.fix_status) return;
   loadReports();
-  if (_changesReportId === event.report_id) openChangesModal(event.report_id);
+  if (changesModal.open && _changesReportId === event.report_id) openChangesModal(event.report_id);
 });
+
+function reviewStatus(message, type) {
+  var status = document.getElementById('reviewStatus');
+  status.className = type ? 'alert alert-' + type : '';
+  status.textContent = message;
+  document.getElementById('showChangesBody').scrollTop = 0;
+}
 
 async function openChangesModal(reportId) {
   _changesReportId = reportId;
-
-  var modal = document.getElementById('showChangesModal');
-  var body = document.getElementById('showChangesBody');
+  var request = ++_changesRequest;
+  var list = document.getElementById('proposalList');
   var footer = document.getElementById('showChangesFooter');
-  modal.style.display = 'flex';
-  body.innerHTML = '<p class="text-muted">Loading proposals…</p>';
+  list.replaceChildren();
+  footer.replaceChildren(footer.firstElementChild);
+  if (!changesModal.open) changesModal.showModal();
+  reviewStatus('Loading proposals…');
 
-  footer.innerHTML = '<button class="btn btn-sm btn-ghost" onclick="closeChangesModal()">Close</button>';
+  function current() { return changesModal.open && request === _changesRequest; }
+  function offerRefresh(button) {
+    if (!button) {
+      button = document.createElement('button');
+      button.className = 'btn btn-sm';
+      footer.appendChild(button);
+    }
+    button.disabled = false;
+    button.textContent = 'Refresh status';
+    button.onclick = function() {
+      loadReports();
+      openChangesModal(reportId);
+    };
+  }
 
   try {
     var data = await api('/api/v1/reports/' + reportId);
-    if (_changesReportId !== reportId) return;
+    if (!current()) return;
     var proposals = data.proposals || [];
     var fixStatus = data.fix_status, branchName = data.branch_name;
+    if (fixStatus === 'pushed') {
+      reviewStatus('Review branch published' + (branchName ? ' · ' + branchName : ''), 'success');
+    } else if (data.publishing) {
+      reviewStatus('Publishing the review branch. You can close this window and check back later.', 'info');
+    } else if (data.publication_blocker) {
+      reviewStatus(data.publication_blocker, 'info');
+    } else if (fixStatus === 'failed') {
+      reviewStatus('The push failed. Check repository access and server logs before retrying. If the source changed, sync and analyze it again.', 'danger');
+    } else if (fixStatus === 'no_token') {
+      reviewStatus('Publishing requires a registration token with repository write access.', 'info');
+    } else {
+      reviewStatus('');
+    }
     if (fixStatus === 'pushed' && data.compare_url) {
       var link = document.createElement('a');
-      link.className = 'btn btn-sm btn-success';
+      link.className = 'btn btn-sm btn-primary';
       link.href = data.compare_url;
       link.target = '_blank';
       link.textContent = 'View changes on GitHub';
       footer.appendChild(link);
-    } else if (USER_ROLE === 'admin' && fixStatus !== 'pushed' && proposals.length) {
+    } else if (data.publishing && fixStatus !== 'pushed') {
+      offerRefresh();
+    } else if (USER_ROLE === 'admin' && fixStatus !== 'pushed' && !data.publication_blocker && proposals.length) {
       var button = document.createElement('button');
       button.className = 'btn btn-sm btn-primary';
-      button.textContent = 'Push review branch';
+      button.textContent = fixStatus === 'failed' ? 'Retry push' : 'Push review branch';
       button.onclick = async function() {
         button.disabled = true;
+        reviewStatus('Requesting a review branch…', 'info');
         try {
           var result = await api('/api/v1/fix/apply/' + encodeURIComponent(data.user_id), {
             method: 'POST', body: JSON.stringify({report_id: reportId})
           });
-          button.textContent = 'Queued';
-          showToast('Queued ' + result.branch_name + ' for publication', 'info');
+          if (!current()) return;
+          reviewStatus('Queued for publication · ' + result.branch_name, 'info');
+          offerRefresh(button);
+          loadReports();
         } catch (error) {
-          button.disabled = false;
-          showToast('Could not queue review branch. ' + error.message, 'error');
+          if (!current()) return;
+          if (error.status === 409 || !error.status || error.status >= 500) {
+            reviewStatus(error.detail || 'Could not confirm the push. Refresh the status before retrying.', 'info');
+            offerRefresh(button);
+          } else {
+            reviewStatus(error.detail || 'Could not queue the review branch. Check the registration and try again.', 'danger');
+            button.disabled = false;
+          }
         }
       };
       footer.appendChild(button);
     }
 
-    // Status banner
-    var bannerHtml = '';
-    if (fixStatus === 'pushed' && branchName) {
-      bannerHtml = '<div style="background:rgba(26,127,55,0.15);border:1px solid rgba(26,127,55,0.3);border-radius:8px;padding:12px;margin-bottom:16px;display:flex;align-items:center;gap:10px;">' +
-        '<i class="ph ph-check-circle" style="font-size:1.4rem;color:#1a7f37;"></i>' +
-        '<div><strong style="color:#1a7f37;">Fix branch pushed successfully</strong>' +
-        '<p class="text-sm text-muted" style="margin:2px 0 0;">Branch: <code>' + escapeHtml(branchName) + '</code></p></div></div>';
-    } else if (fixStatus === 'failed') {
-      bannerHtml = '<div style="background:rgba(207,34,46,0.15);border:1px solid rgba(207,34,46,0.3);border-radius:8px;padding:12px;margin-bottom:16px;display:flex;align-items:center;gap:10px;">' +
-        '<i class="ph ph-x-circle" style="font-size:1.4rem;color:#cf222e;"></i>' +
-        '<div><strong style="color:#cf222e;">Review branch push failed</strong>' +
-        '<p class="text-sm text-muted" style="margin:2px 0 0;">The fix proposals are shown below for reference.</p></div></div>';
-    } else if (fixStatus === 'no_token') {
-      bannerHtml = '<div style="background:rgba(130,80,223,0.15);border:1px solid rgba(130,80,223,0.3);border-radius:8px;padding:12px;margin-bottom:16px;display:flex;align-items:center;gap:10px;">' +
-        '<i class="ph ph-key" style="font-size:1.4rem;color:#8250df;"></i>' +
-        '<div><strong style="color:#8250df;">No PAT token configured</strong>' +
-        '<p class="text-sm text-muted" style="margin:2px 0 0;">Branch publication requires repository write access.</p></div></div>';
-    }
-
     if (proposals.length === 0) {
-      body.innerHTML = bannerHtml + '<div class="empty-state"><i class="ph ph-info"></i><p>No fix proposals stored for this report.</p></div>';
+      list.innerHTML = '<div class="empty-state"><i class="ph ph-info"></i><p>No fix proposals stored for this report.</p></div>';
       return;
     }
 
-    body.innerHTML = bannerHtml + proposals.map(function(p, i) {
+    list.innerHTML = proposals.map(function(p) {
       return '<div style="border:1px solid var(--border,#333);border-radius:8px;padding:12px;margin-bottom:12px;">' +
-        '<div style="display:flex;align-items:center;gap:8px;">' +
-          '<span class="mono text-sm" style="color:var(--primary,#7c3aed);">' + escapeHtml(p.target_file||'unknown') + '</span>' +
-          (p.line_number ? ' <span class="text-muted text-sm">:' + p.line_number + '</span>' : '') +
+        '<div class="proposal-file">' +
+          '<span class="mono text-sm text-accent">' + escapeHtml(p.target_file||'unknown').replaceAll('/', '/<wbr>') +
+            (p.line_number ? '<wbr>:' + p.line_number : '') + '</span>' +
           (p.risk_level ? ' <span class="badge ' + (p.risk_level==='low'?'badge-success':(p.risk_level==='medium'?'badge-warning':'badge-danger')) + '">' + escapeHtml(p.risk_level) + '</span>' : '') +
         '</div>' +
         (p.explanation ? '<p class="text-sm text-muted" style="margin:8px 0 4px;">' + escapeHtml(p.explanation) + '</p>' : '') +
-        '<div style="display:flex;gap:8px;margin-top:8px;">' +
-          '<div style="flex:1;"><div class="text-sm text-muted" style="margin-bottom:2px;">Original</div><pre style="background:var(--bg,#181825);padding:8px;border-radius:6px;font-size:0.8rem;overflow-x:auto;max-height:120px;">' + escapeHtml(p.original_code||'') + '</pre></div>' +
-          '<div style="flex:1;"><div class="text-sm text-muted" style="margin-bottom:2px;">Suggested</div><pre style="background:var(--bg,#181825);padding:8px;border-radius:6px;font-size:0.8rem;overflow-x:auto;max-height:120px;">' + escapeHtml(p.suggested_code||'') + '</pre></div>' +
-        '</div>' +
+        '<div class="text-sm text-muted mt-4">Original</div>' +
+        '<pre class="proposal-code mono">' + escapeHtml(p.original_code||'') + '</pre>' +
+        '<div class="text-sm text-muted mt-4">Suggested</div>' +
+        '<pre class="proposal-code mono">' + escapeHtml(p.suggested_code||'') + '</pre>' +
       '</div>';
     }).join('');
   } catch(e) {
-    if (_changesReportId !== reportId) return;
-    body.innerHTML = '<div class="empty-state"><i class="ph ph-warning"></i><p>Failed to load proposals.</p></div>';
+    if (!current()) return;
+    reviewStatus(e.status === 404 ? 'This report is no longer available.' : 'Could not load proposals. Check the connection and try again.', 'danger');
+    if (e.status !== 404) offerRefresh();
   }
 }
 
 function closeChangesModal() {
-  _changesReportId = '';
-  document.getElementById('showChangesModal').style.display = 'none';
+  changesModal.close();
 }
 </script>
 {% endblock %}
