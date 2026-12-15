@@ -1,559 +1,206 @@
-# AutoCure Handler Integration Guide
+# Send application logs to AutoCure
 
-> Drop-in error handlers that stream errors to the Self-Healing (AutoCure) system over WebSocket.
+[Register the service](WORKFLOW.md#connect-a-checkout) and wait for **Ready**. Use the returned WebSocket URL, including the service ID. The examples use `catalog-svc` and assume the process starts in the root of the Git checkout. Set `source_root` in Python or `sourceRoot` in Node if your application starts elsewhere.
 
-## How It Works
+Use one active connection per service ID. A second connection replaces the first. For multiple workers, give each sender its own registration or forward logs through one shared process. A path such as `src/catalog.py` must identify the same source on the registered branch.
 
-Your service connects to the AutoCure server via WebSocket at:
+The logging adapters read `AUTOCURE_WS_URL` and `AUTOCURE_SERVICE` from the process environment. Set them before startup or pass the values in code. The adapters do not load `.env` files themselves. The bundled [demo launcher](../README.md#run-the-demos) uses its own URL settings.
 
-```
-ws://<host>:<port>/ws/logs/<user_id>
-```
+## Python logging
 
-When an error occurs, the handler sends a **LogEntry** JSON message:
+Install `python -m pip install "websockets>=12"`. Copy [autocure_handler.py](../src/websocket_client/autocure_handler.py) and [python_client.py](../src/websocket_client/python_client.py) into the same directory on your import path. The examples use those files as top-level modules. Inside this repository, import them from `src.websocket_client`.
 
-```json
-{
-  "timestamp": "2026-03-11T09:30:00.000Z",
-  "level": "ERROR",
-  "message": "ZeroDivisionError: division by zero",
-  "source": "my-service",
-  "source_file": "/app/routes.py",
-  "line_number": 42,
-  "stack_trace": "Traceback (most recent call last):\n  ...",
-  "metadata": {}
-}
-```
+### Synchronous service
 
-The server then: analyzes the error with AI → traces the AST → generates fix proposals → sends an email report.
-
----
-
-## Python
-
-### Install
-
-```bash
-pip install websocket-client python-dotenv
-# OR for async apps:
-pip install websockets python-dotenv
-```
-
-### Setup
-
-1. Copy `autocure_handler.py` to your project root.
-2. Create a `.env` file:
-
-```env
-AUTOCURE_WS_URL=ws://localhost:9000/ws/logs/my-service
-AUTOCURE_SERVICE=my-service
-```
-
-3. Add **two lines** at the top of your main file:
+Call `attach_autocure` once at startup. It forwards `ERROR` and higher from the selected logger, including records from worker threads. Omitting `logger_name` attaches to the root logger. `logger.exception` inside an exception handler includes the traceback.
 
 ```python
-from autocure_handler import attach_autocure
-attach_autocure()
-```
-
-That's it. Every `logging.error()` or unhandled exception caught by your global error handler will be sent to AutoCure.
-
-### Flask Example
-
-```python
-from flask import Flask, jsonify, request
 import logging
+from pathlib import Path
 from autocure_handler import attach_autocure
 
-attach_autocure()
+logger = logging.getLogger("catalog")
+handler = attach_autocure(
+    ws_url="ws://127.0.0.1:9292/ws/logs/catalog-svc",
+    service_name="catalog",
+    logger_name=logger.name,
+    source_root=Path.cwd(),
+)
 
-app = Flask(__name__)
+def process_job(job):
+    try:
+        return job()
+    except Exception:
+        logger.exception("Catalog job failed")
+        raise
 
-@app.errorhandler(Exception)
-def handle_exception(e):
-    logging.error("Unhandled: %s %s: %s", request.method, request.path, e, exc_info=True)
-    return jsonify({"error": str(e)}), 500
-
-if __name__ == '__main__':
-    logging.basicConfig(level=logging.INFO)
-    app.run(port=5000)
+def shutdown():
+    if handler is not None:
+        handler.close()
 ```
 
-### FastAPI Example
+Call `shutdown()` when the service stops. `close()` removes the handler and stops its WebSocket thread. Without a URL, `attach_autocure()` returns `None` and logs a warning. Repeated calls with the same logger and URL reuse the handler.
+
+### Direct Python client
+
+Use `SelfHealerClient` to send individual errors from a synchronous service. Connect once at startup and call `shutdown()` when the service stops.
 
 ```python
+from python_client import SelfHealerClient
+
+client = SelfHealerClient("ws://127.0.0.1:9292/ws/logs/catalog-svc", service_name="catalog")
+client.connect()
+
+def lookup(items):
+    try:
+        return items[0]
+    except IndexError as exc:
+        client.error("Catalog lookup failed", exception=exc, metadata={"operation": "lookup"})
+        raise
+
+def shutdown():
+    client.disconnect()
+```
+
+The convenience function `create_client("catalog-svc")` starts the connection for you. Pass `server_host` and `server_port` to override its defaults of `localhost` and `9292`.
+
+### FastAPI lifespan
+
+For an async service, start `AutoCureHandler` inside its running event loop. This example forwards exceptions to AutoCure and lets FastAPI handle the HTTP error. The `extra` fields identify the original request and mark any replay.
+
+```python
+from contextlib import asynccontextmanager
+import logging
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse
-import logging
-from autocure_handler import attach_autocure
+from autocure_handler import AutoCureHandler
 
-attach_autocure()
+logger = logging.getLogger("catalog")
 
-app = FastAPI()
+@asynccontextmanager
+async def lifespan(app):
+    handler = AutoCureHandler(
+        "ws://127.0.0.1:9292/ws/logs/catalog-svc",
+        level=logging.ERROR, service_name="catalog",
+    )
+    handler.start_background()
+    logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        await handler.stop()
+        handler.close()
 
-@app.exception_handler(Exception)
-async def global_handler(request: Request, exc: Exception):
-    logging.error("Unhandled: %s %s: %s", request.method, request.url.path, exc, exc_info=True)
-    return JSONResponse({"error": str(exc)}, status_code=500)
+app = FastAPI(lifespan=lifespan)
+
+@app.middleware("http")
+async def report_errors(request: Request, call_next):
+    try:
+        return await call_next(request)
+    except Exception:
+        logger.exception("Catalog request failed", extra={
+            "api_endpoint": request.url.path,
+            "http_method": request.method,
+            "is_autocure_try": request.headers.get("autocure-try") == "true",
+        })
+        raise
 ```
 
-### Django Example
+The async handler runs on the existing loop. Use either the synchronous or lifespan adapter for a given logger. Both expose `is_connected`, `dropped` and `last_result`. The most recent connection error is available as `handler.stream.last_error`.
 
-In `settings.py`:
-```python
-from autocure_handler import attach_autocure
-attach_autocure()
+## Node.js
 
-LOGGING = {
-    'version': 1,
-    'handlers': {
-        'autocure': {
-            'class': 'autocure_handler._SyncWSHandler',
-            'ws_url': 'ws://localhost:9000/ws/logs/my-django',
-            'service_name': 'my-django',
-        }
-    },
-    'root': {
-        'handlers': ['autocure'],
-        'level': 'ERROR',
-    },
-}
-```
+Use Node.js 18+ and install `npm install ws`. Copy [autocure_handler.js](../src/websocket_client/autocure_handler.js) and [js_client.js](../src/websocket_client/js_client.js) together in a CommonJS directory. From this repository, run `npm ci` and adjust the relative import paths to `./src/websocket_client/`.
 
-Or simply call `attach_autocure()` in your `wsgi.py` / `asgi.py`.
+### Express
 
----
+In your Express application, install the error middleware **after** the routes and before the final error response handler. It forwards the original error with `next(error)`.
 
-## JavaScript / Node.js
-
-### Install
-
-```bash
-npm install ws dotenv
-```
-
-### Setup
-
-1. Copy `autocure_handler.js` to your project root.
-2. Create a `.env` file:
-
-```env
-AUTOCURE_WS_URL=ws://localhost:9000/ws/logs/my-service
-AUTOCURE_SERVICE=my-service
-```
-
-3. Add to your entry point:
-
-```javascript
-require('dotenv').config();
-const autocure = require('./autocure_handler');
-autocure.attach();
-```
-
-### Express Example
-
-```javascript
-require('dotenv').config();
+```js
 const express = require('express');
 const autocure = require('./autocure_handler');
-
-autocure.attach();
-
 const app = express();
-
-app.get('/test-error', (req, res) => {
-  throw new Error('Test error');
+const stream = autocure.attach({
+  wsUrl: 'ws://127.0.0.1:9292/ws/logs/catalog-svc',
+  serviceName: 'catalog',
+  sourceRoot: process.cwd(),
 });
 
-// AutoCure error middleware — MUST be after all routes
+// Register your routes here.
 app.use(autocure.expressErrorHandler());
-
-// Default error handler
-app.use((err, req, res, next) => {
-  res.status(500).json({ error: err.message });
-});
-
-app.listen(3000);
+const server = app.listen(3000, '127.0.0.1');
+server.once('close', () => autocure.detach());
 ```
 
-### Fastify Example
+Call `server.close()` during graceful shutdown. For errors you handle yourself, call `autocure.sendError(error, { operation: 'lookup' }, req)`. Omit `req` for background work. Avoid forwarding the same error through both paths.
 
-```javascript
-require('dotenv').config();
-const fastify = require('fastify')();
+### Fastify
+
+Fastify normally scopes hooks to the plugin that registers them. Use `fastify-plugin` to expose the `onError` hook to the application's routes. This example needs `fastify` and `fastify-plugin` in addition to `ws`. Fastify 5 requires Node.js 20 or newer.
+
+```js
+const app = require('fastify')();
+const plugin = require('fastify-plugin');
 const autocure = require('./autocure_handler');
 
-autocure.attach();
-fastify.register(autocure.fastifyPlugin);
+autocure.attach({ wsUrl: 'ws://127.0.0.1:9292/ws/logs/catalog-svc' });
+app.register(plugin(autocure.fastifyPlugin, { name: 'autocure' }));
+app.addHook('onClose', async () => autocure.detach());
+// Register your routes here, then start the app with app.listen().
+```
 
-fastify.get('/test-error', async () => {
-  throw new Error('Test error');
+Call `await app.close()` on shutdown. Both framework adapters forward object request bodies and read the replay marker from the request. `attach()` returns the active client or `null` when no URL is set. It installs an `uncaughtExceptionMonitor` listener. Node retains its normal fatal exception behavior, so delivery just before process exit is best effort. `detach()` removes the listener and disconnects the client.
+
+### Direct Node client
+
+For an independent client without a process listener, call `createClient` from `js_client`. The example uses the default server at `ws://127.0.0.1:9292`. For other servers pass the complete registration URL as `serverUrl` in the options. The third argument to `error` holds the original error and optional request fields. `reconnectDelay` is in milliseconds. The Python clients use seconds.
+
+```js
+const { createClient } = require('./js_client');
+const client = createClient('catalog-svc', { serviceName: 'catalog', capacity: 256 });
+client.on('message', event => {
+  if (event.type === 'analysis_complete') console.log(event.payload.report_id);
 });
 
-fastify.listen({ port: 3000 });
-```
+function reportLookup(error) {
+  client.error(error.message, { operation: 'lookup' }, {
+    error, endpoint: '/items', method: 'GET', responseStatus: 500,
+  });
+}
 
-### Manual Error Sending
-
-```javascript
-const autocure = require('./autocure_handler');
-autocure.attach();
-
-try {
-  riskyOperation();
-} catch (err) {
-  autocure.sendError(err, { context: 'payment processing', userId: 123 });
+function shutdown() {
+  client.disconnect();
 }
 ```
 
----
+Call `shutdown()` when the service stops. Inspect `connected`, `dropped`, `lastError` and `lastResult` on the client. `new SelfHealerClient({ serverUrl })` uses the default export of `js_client` and requires a separate `connect()` call.
 
-## Java (Spring Boot)
+## Raw WebSocket protocol
 
-No pre-built handler — implement using the WebSocket protocol directly.
-
-### Dependencies (Maven)
-
-```xml
-<dependency>
-  <groupId>org.java-websocket</groupId>
-  <artifactId>Java-WebSocket</artifactId>
-  <version>1.5.4</version>
-</dependency>
-```
-
-### Handler
-
-```java
-import org.java_websocket.client.WebSocketClient;
-import org.java_websocket.handshake.ServerHandshake;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-import com.fasterxml.jackson.databind.ObjectMapper;
-
-import java.net.URI;
-import java.time.Instant;
-import java.util.Map;
-
-public class AutoCureHandler {
-    private static final Logger log = LoggerFactory.getLogger(AutoCureHandler.class);
-    private static WebSocketClient ws;
-    private static String wsUrl;
-    private static String serviceName;
-    private static final ObjectMapper mapper = new ObjectMapper();
-
-    public static void attach(String url, String service) {
-        wsUrl = url;
-        serviceName = service;
-        connect();
-    }
-
-    private static void connect() {
-        try {
-            ws = new WebSocketClient(new URI(wsUrl)) {
-                @Override public void onOpen(ServerHandshake h) { log.info("[AutoCure] Connected"); }
-                @Override public void onMessage(String msg) {}
-                @Override public void onClose(int code, String reason, boolean remote) { ws = null; }
-                @Override public void onError(Exception ex) { ws = null; }
-            };
-            ws.connect();
-        } catch (Exception e) {
-            log.warn("[AutoCure] Connection failed: {}", e.getMessage());
-        }
-    }
-
-    public static void sendError(Throwable error, Map<String, Object> metadata) {
-        if (ws == null || !ws.isOpen()) connect();
-        if (ws == null || !ws.isOpen()) return;
-
-        try {
-            var payload = Map.of(
-                "timestamp", Instant.now().toString(),
-                "level", "ERROR",
-                "message", error.getClass().getSimpleName() + ": " + error.getMessage(),
-                "source", serviceName,
-                "source_file", error.getStackTrace().length > 0 ? error.getStackTrace()[0].getFileName() : "",
-                "line_number", error.getStackTrace().length > 0 ? error.getStackTrace()[0].getLineNumber() : 0,
-                "stack_trace", getStackTraceString(error),
-                "metadata", metadata != null ? metadata : Map.of()
-            );
-            ws.send(mapper.writeValueAsString(payload));
-        } catch (Exception e) {
-            log.warn("[AutoCure] Send failed: {}", e.getMessage());
-        }
-    }
-
-    private static String getStackTraceString(Throwable t) {
-        var sw = new java.io.StringWriter();
-        t.printStackTrace(new java.io.PrintWriter(sw));
-        return sw.toString();
-    }
-}
-```
-
-### Spring Boot Integration
-
-```java
-@ControllerAdvice
-public class GlobalExceptionHandler {
-    @ExceptionHandler(Exception.class)
-    public ResponseEntity<Map<String, String>> handleAll(Exception ex) {
-        AutoCureHandler.sendError(ex, Map.of("trigger", "globalHandler"));
-        return ResponseEntity.status(500).body(Map.of("error", ex.getMessage()));
-    }
-}
-
-// In your Application class:
-@PostConstruct
-public void initAutoCure() {
-    AutoCureHandler.attach(
-        "ws://localhost:9000/ws/logs/my-spring-app",
-        "my-spring-app"
-    );
-}
-```
-
----
-
-## Go
-
-### Handler
-
-```go
-package autocure
-
-import (
-	"encoding/json"
-	"fmt"
-	"runtime"
-	"sync"
-	"time"
-
-	"github.com/gorilla/websocket"
-)
-
-var (
-	conn        *websocket.Conn
-	wsURL       string
-	serviceName string
-	mu          sync.Mutex
-)
-
-type LogEntry struct {
-	Timestamp  string            `json:"timestamp"`
-	Level      string            `json:"level"`
-	Message    string            `json:"message"`
-	Source     string            `json:"source"`
-	SourceFile string            `json:"source_file"`
-	LineNumber int               `json:"line_number"`
-	StackTrace string            `json:"stack_trace,omitempty"`
-	Metadata   map[string]string `json:"metadata,omitempty"`
-}
-
-func Attach(url, service string) {
-	wsURL = url
-	serviceName = service
-	connect()
-}
-
-func connect() {
-	mu.Lock()
-	defer mu.Unlock()
-	var err error
-	conn, _, err = websocket.DefaultDialer.Dial(wsURL, nil)
-	if err != nil {
-		conn = nil
-	}
-}
-
-func SendError(err error, metadata map[string]string) {
-	mu.Lock()
-	defer mu.Unlock()
-
-	if conn == nil {
-		mu.Unlock()
-		connect()
-		mu.Lock()
-	}
-	if conn == nil {
-		return
-	}
-
-	_, file, line, _ := runtime.Caller(1)
-
-	entry := LogEntry{
-		Timestamp:  time.Now().UTC().Format(time.RFC3339),
-		Level:      "ERROR",
-		Message:    fmt.Sprintf("%T: %s", err, err.Error()),
-		Source:     serviceName,
-		SourceFile: file,
-		LineNumber: line,
-		StackTrace: fmt.Sprintf("%+v", err),
-		Metadata:   metadata,
-	}
-
-	data, _ := json.Marshal(entry)
-	if writeErr := conn.WriteMessage(websocket.TextMessage, data); writeErr != nil {
-		conn.Close()
-		conn = nil
-	}
-}
-
-// RecoverMiddleware is an HTTP middleware for net/http or chi/mux.
-func RecoverMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer func() {
-			if rec := recover(); rec != nil {
-				err, ok := rec.(error)
-				if !ok {
-					err = fmt.Errorf("%v", rec)
-				}
-				SendError(err, map[string]string{
-					"method": r.Method,
-					"path":   r.URL.Path,
-				})
-				http.Error(w, "Internal Server Error", 500)
-			}
-		}()
-		next.ServeHTTP(w, r)
-	})
-}
-```
-
-### Usage
-
-```go
-func main() {
-    autocure.Attach("ws://localhost:9000/ws/logs/my-go-app", "my-go-app")
-
-    mux := http.NewServeMux()
-    mux.HandleFunc("/test-error", func(w http.ResponseWriter, r *http.Request) {
-        panic("intentional error for testing")
-    })
-
-    handler := autocure.RecoverMiddleware(mux)
-    http.ListenAndServe(":3000", handler)
-}
-```
-
----
-
-## Ruby (Rails)
-
-### Gemfile
-
-```ruby
-gem 'websocket-client-simple'
-```
-
-### Initializer (`config/initializers/autocure.rb`)
-
-```ruby
-require 'websocket-client-simple'
-require 'json'
-
-module AutoCure
-  @ws = nil
-  @url = ENV['AUTOCURE_WS_URL'] || ''
-  @service = ENV['AUTOCURE_SERVICE'] || 'rails-app'
-
-  def self.connect
-    return if @url.empty?
-    @ws = WebSocket::Client::Simple.connect(@url)
-  rescue => e
-    Rails.logger.warn "[AutoCure] Connect failed: #{e.message}"
-    @ws = nil
-  end
-
-  def self.send_error(exception, metadata = {})
-    connect if @ws.nil?
-    return if @ws.nil?
-
-    payload = {
-      timestamp: Time.now.utc.iso8601,
-      level: 'ERROR',
-      message: "#{exception.class}: #{exception.message}",
-      source: @service,
-      source_file: exception.backtrace&.first&.split(':')&.first || '',
-      line_number: exception.backtrace&.first&.split(':')&.[](1)&.to_i || 0,
-      stack_trace: exception.backtrace&.join("\n") || '',
-      metadata: metadata,
-    }
-    @ws.send(payload.to_json)
-  rescue => e
-    @ws = nil
-  end
-end
-
-# Hook into Rails exception reporting
-Rails.application.config.after_initialize do
-  ActiveSupport::Notifications.subscribe('process_action.action_controller') do |*args|
-    event = ActiveSupport::Notifications::Event.new(*args)
-    if event.payload[:exception_object]
-      AutoCure.send_error(event.payload[:exception_object])
-    end
-  end
-end
-```
-
----
-
-## Generic: Any Language
-
-Any language that supports WebSocket can integrate. The protocol is simple:
-
-1. **Connect** to `ws://<host>:<port>/ws/logs/<user_id>`
-2. **Send** a JSON message on each error:
+Connect to `/ws/logs/{user_id}` using `ws` or `wss`. Send one JSON object per text or UTF-8 binary frame. For example, a service with a failing lookup at `src/catalog.py` line 12 could send this frame.
 
 ```json
 {
-  "timestamp": "ISO 8601 string",
   "level": "ERROR",
-  "message": "ErrorType: description",
-  "source": "your-service-name",
-  "source_file": "/path/to/file.ext",
-  "line_number": 42,
-  "stack_trace": "full stack trace string",
-  "metadata": { "any": "extra context" }
+  "message": "IndexError: list index out of range",
+  "source": "catalog",
+  "source_file": "src/catalog.py",
+  "line_number": 12,
+  "stack_trace": "Traceback (most recent call last):\n  File \"src/catalog.py\", line 12, in first\n    return items[0]\nIndexError: list index out of range",
+  "api_endpoint": "/items",
+  "http_method": "GET",
+  "response_status": 500,
+  "metadata": { "operation": "lookup" }
 }
 ```
 
-3. The server responds with `{"type": "error_received", ...}` and begins analysis.
+- The connection URL determines `user_id`. `source` labels the application. An omitted timestamp defaults to the server's current time. Supply an ISO 8601 timestamp with an offset to preserve the event time.
+- `level` defaults to `INFO`. `DEBUG`, `INFO` and `WARNING` are buffered. `ERROR`, `CRITICAL` and `FATAL` can start analysis. Use uppercase values. `message` defaults to an empty string.
+- Include the traceback and one-based line number. A parsed stack frame takes precedence over the explicit `source_file` and `line_number`. Use JSON objects for `payload` and `metadata`.
+- For a request marked `autocure-try: true`, set `is_autocure_try` to `true`. A Boolean `autocure-try` flag set to `true` in `payload` or `metadata` also suppresses repeat analysis. See [replay scoring](VALIDATION_SYSTEM.md#http-replay-and-confidence).
 
-### Required fields
-| Field | Type | Description |
-|-------|------|-------------|
-| `timestamp` | string | ISO 8601 UTC timestamp |
-| `level` | string | `ERROR`, `FATAL`, or `CRITICAL` |
-| `message` | string | Error description |
-| `source` | string | Service name |
+The server sends events with `type`, `user_id`, `timestamp` and `payload`. Actionable errors receive `error_received`, then `analysis_complete`, `error_ignored` or `analysis_failed`. Malformed frames receive `error`. Ordinary and filtered logs have no acknowledgement. Concurrent analyses may finish out of order. See [the one-error walkthrough](WORKFLOW.md#send-one-error) for a complete sender that waits for a result.
 
-### Optional fields
-| Field | Type | Description |
-|-------|------|-------------|
-| `source_file` | string | File where error occurred |
-| `line_number` | int | Line number |
-| `stack_trace` | string | Full stack trace |
-| `metadata` | object | Any extra context |
-| `payload` | object | Additional data |
-| `is_autocure_try` | bool | True if this is an auto-fix retry |
+## Delivery and shutdown
 
----
-
-## Registration
-
-Before your handler can connect, the service must be registered:
-
-```bash
-curl -X POST http://localhost:9000/api/v1/register \
-  -H "Content-Type: application/json" \
-  -b "session_token=<token>" \
-  -d '{
-    "user_id": "my-service",
-    "repo_url": "https://github.com/org/repo",
-    "email": "dev@example.com",
-    "base_branch": "main"
-  }'
-```
-
-Or register through the dashboard UI at `http://localhost:9000/`.
+The clients queue up to 256 pending messages by default. They send in order and evict the oldest entry when full. `dropped` counts these evictions. Reconnection is enabled by default. The Python stream backs off to 30 seconds and Node retries after its configured delay. Stopping a running client cancels reconnects and clears its pending queue. A completed send only tells you that the socket accepted the message. Use the report ID or the [report API](WORKFLOW.md#interpret-the-result) to confirm that analysis finished.

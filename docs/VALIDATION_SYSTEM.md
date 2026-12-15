@@ -1,178 +1,72 @@
-# Validation System Documentation
+# What AutoCure verifies
 
-## Overview
+An analysis report records a diagnosis, its confidence score and any proposed edits. A review branch adds a check against the current source and its syntax. Only the [local healing workflow](HEALING.md) runs the target project's tests. A test shown in a report as **Suggested test (not run)** still needs to be executed.
 
-The AutoCure validation system provides robust type checking and data validation for all AI responses and configuration data using Pydantic v2. This ensures data integrity, catches errors early, and provides clear error messages when validation fails.
+## Startup and input checks
 
-## Key Components
+Run `python quickstart.py --check` from the project root to check Python, Git, required imports, the database and provider choices, the port range and configuration parsing. On Windows the launcher also checks for Uvicorn's loop factory support. A successful check prints the configured address, database type and provider. It does not start a server or contact external services.
 
-### 1. Pydantic Models (`src/utils/models.py`)
+At startup, [validate_production_config](../src/utils/validators.py) logs warnings about default or missing secrets, wildcard origins and missing provider settings. These warnings allow startup to continue. A failed database connection can still prevent startup. `GET /health` shows that the server responds. Check `GET /api/v1/repo/{user_id}/status` separately for repository readiness.
 
-Three main AI response models with strict validation:
+- `POST /api/v1/register` requires `user_id` and `repo_url`. The optional `base_branch` defaults to `main`. Use letters, digits, underscores or hyphens in the ID. Dots are allowed after the first character. Invalid IDs and blank or whitespace-only URLs or branch names return HTTP 400 before saving or cloning. Duplicate IDs return 409 and a failure to save returns 503. FastAPI can return 422 for an invalid request model.
+- The [WebSocket receiver](../src/main.py) parses JSON and validates a [LogEntry](../src/utils/models.py). The connection path supplies the service ID. Malformed JSON and unsupported field values such as an unknown log level produce an `error` event. See the [frame format](HANDLER_INTEGRATION.md#raw-websocket-protocol).
+- `ERROR`, `CRITICAL` and `FATAL` can start analysis. The server filters replay markers, favicon and robots requests, and some framework routing errors. With an attached checkout, a source that cannot be mapped to a repository file produces `error_ignored` with `non_repo_source`.
 
-#### `AIAnalysisResponse`
-Validates root cause analysis from AI:
-- `root_cause`: Required string describing the error's root cause
-- `error_category`: Enum of error types (null_reference, type_error, etc.)
-- `confidence`: Float between 0.0 and 1.0
-- `error_pin`: Optional pinpointing of actual error location
-- Auto-validated fields with defaults where appropriate
+## Model responses
 
-#### `AIFixResponse`
-Validates fix proposals from AI:
-- `proposals`: List of `AIFixProposalItem` objects
-- Each proposal includes target file, line number, code changes
-- `risk_level`: Enum (low, medium, high)
-- All required fields validated
+[AIAnalyzer](../src/services/ai_analyzer.py) extracts JSON from provider output, including fenced JSON and objects surrounded by explanatory text. It tries a Pydantic response model first. If validation fails, the parser can use the extracted dictionary with defaults. For example, a missing diagnosis defaults to `Unable to determine root cause` with confidence `0.5` when neither value is present. Invalid conversions or model values can still fail the analysis and produce `analysis_failed`.
 
-#### `AICodeReviewResponse`
-Validates code review results:
-- `overall_assessment`: Enum (approve, request_changes, comment)
-- `overall_score`: Integer 0-100
-- `comments`: List of validated review comments
-- Optional highlights and AST insights
+| Response model | Checks and limits |
+| --- | --- |
+| `AIAnalysisResponse` | Requires a root cause. An optional `error_pin` specifies a file, line and reason. Category and severity are strings. |
+| `AIFixResponse` | Accepts an empty proposal list. Each `AIFixProposalResponse` requires a target file, line number, original code, suggested code and explanation. Risk is a string. |
+| `AICodeReviewResponse` | Accepts an assessment, numeric score and comments. The model does not constrain the assessment to an enum or the score to a fixed range. |
 
-### 2. Validators (`src/utils/validators.py`)
+The final `RootCauseAnalysis` and `FixProposal` models constrain confidence to the range 0–1. Mock mode uses a fixed initial confidence of `0.95`. A mock proposal requires a supported single-line Python change found by [ASTPatcher](../src/healing/ast_patcher.py) in the checkout. Mock reviews state that no AI assessment or test results are available.
 
-#### Configuration Validation
-```python
-validate_config(config: Dict[str, Any]) -> Tuple[bool, List[str]]
-```
-Validates system configuration at startup:
-- Checks required AI provider settings
-- Validates GitHub credentials
-- Verifies database configuration
-- Returns (is_valid, list_of_errors)
+## HTTP replay and confidence
 
-#### Syntax Validation
-```python
-validate_python_syntax(code: str) -> Tuple[bool, str]
-```
-Validates Python code before applying fixes:
-- Uses AST parsing to check syntax
-- Returns (is_valid, error_message)
-- Prevents applying syntactically invalid fixes
+Normal server analysis skips replay because the default [ErrorReplicator](../src/services/error_replicator.py) has no base URL. A Python caller can pass `base_url` to `ConfidenceValidator.validate_error` for a service that can receive test requests. Replay sends real HTTP requests and can change service data. The recorded endpoint must be service-relative, such as `/items`.
 
-## How It Works
+1. The replicator tries the original input and variations, up to five distinct requests. `GET` and `DELETE` send query parameters. `POST`, `PUT` and `PATCH` send JSON. `DELETE` runs once. Each request carries the `autocure-try` marker so the receiving service can suppress repeat analysis.
+2. A reproduction requires an HTTP error, the original status if known, and the exact exception type and detail. For example, `IndexError: bad index` can match a text body, a JSON `detail` or `message` containing that string, or `{"error_type":"IndexError","detail":"bad index"}`. Redirects are not followed. Responses longer than 5,000 bytes do not qualify.
+3. Only a reproduced error gets a second analysis. The root cause must match the initial one after case folding and whitespace normalization. An empty or undetermined cause cannot match. Successful responses, unrelated errors, timeouts, transport failures and failed or different analyses count as attempts with no match.
 
-### AI Response Parsing Flow
+[ConfidenceValidator](../src/services/confidence_validator.py) uses the initial percentage when replay is skipped. When replay runs or fails, it computes the following score.
 
-1. **Extract JSON** from AI response (handles markdown fences, preamble)
-2. **Pydantic Validation** attempts to parse into typed model
-3. **Success Path**: Use validated, type-safe model
-4. **Fallback Path**: If validation fails, use raw dict with defaults
-
-Example in `ai_analyzer.py`:
-```python
-def _parse_analysis_response(self, response: str, error: DetectedError):
-    # Try Pydantic validation first
-    parsed_data, validation_success = _parse_with_pydantic(response, AIAnalysisResponse)
-    
-    if validation_success and isinstance(parsed_data, AIAnalysisResponse):
-        # Use validated Pydantic model - type safe!
-        return RootCauseAnalysis(
-            error=error,
-            root_cause=parsed_data.root_cause,
-            error_category=parsed_data.error_category,
-            confidence=parsed_data.confidence,
-            # ... all fields type-checked
-        )
-    
-    # Fallback to manual dict parsing
-    data = parsed_data if isinstance(parsed_data, dict) else {}
-    logger.warning("Using fallback parsing (validation failed)")
-    # ... safe defaults for missing/invalid fields
+```text
+score = 0.4 × initial_percentage + 60 × matching_iterations / max(1, validation_iterations)
 ```
 
-### Benefits
+For an initial score of 95%, one match in five gives 50%. A replay failure before any recorded attempt gives 38%. Skipping replay leaves the score at 95%. The server requests proposals at **75% or higher**. It can still return zero proposals.
 
-1. **Type Safety**: Catch type mismatches immediately
-2. **Required Field Validation**: Ensure critical fields are present
-3. **Range Validation**: Confidence scores, percentages validated
-4. **Enum Validation**: Only valid values accepted for categories
-5. **Graceful Degradation**: Falls back to dict parsing if needed
-6. **Better Error Messages**: Pydantic provides detailed validation errors
-7. **Documentation**: Models serve as API documentation
+The `analysis_complete` event reports the percentage in `confidence`, the threshold result in `confidence_met`, both iteration counts and a `validation_evidence` summary. The report API stores confidence as a fraction, so a WebSocket score of `95` appears as `0.95` in report metadata.
 
-## Configuration Validation
+## Source and test evidence
 
-The system validates configuration at startup in `main.py`:
+An [explicit publication request](WORKFLOW.md#publish-a-review-branch) for a saved proposal requires the same service ID, repository URL and base branch as the analysis. Reports without a recorded checkout require a new analysis. The server checks the registration before queuing the request and the attached checkout before pushing. A changed or additional `origin` fetch or push URL prevents publication.
 
-```python
-from utils.validators import validate_config
+[GitHubService](../src/services/github_service.py) checks the entire batch against the fetched base. It requires unambiguous full-line matches in tracked regular files and rejects overlapping edits. It compiles the complete updated Python file or parses other supported languages with Tree-sitter. A missing parser or syntax error prevents publication. `queued` confirms acceptance. Only Git's confirmation that it created the requested remote branch counts as success. Check `publishing` for active work and `fix_status` for the stored result.
 
-is_valid, errors = validate_config(config)
-if not is_valid:
-    logger.error("Configuration validation failed:")
-    for error in errors:
-        logger.error(f"  - {error}")
-    sys.exit(1)
+The local CLI uses a [pytest probe](../src/healing/pytest_probe.py) to record executed test IDs, failures and collection, setup or teardown errors. It reads this evidence separately from terminal output. For `--apply`, the [verifier](../src/healing/verifier.py) requires a baseline failure at the exact file and line with the requested exception type. The candidate must pass the same set of executed tests, including the previously failing tests. Empty and skipped-only runs, inconsistent evidence, infrastructure errors, timeouts and unresolved descendants cannot authorize retention.
+
+The default and `--check` restore the original source after testing a candidate. A custom `test_cmd` passed to the Python verifier defines success by exit status. Check `metadata.final_state` and `metadata.errors` for the outcome of the file transaction. Follow the [recovery instructions](HEALING.md#verification-and-recovery) if a snapshot remains.
+
+## Verification scope
+
+After [installing the dependencies](../README.md#start-locally), run these focused checks from the project root. The [full suite](../README.md#run-the-tests) also covers the AST pipeline, load tests and standalone modules.
+
+```sh
+python -m pytest -q tests/test_confidence.py tests/test_dashboard_api.py tests/test_server_lifecycle.py
+python -m pytest -q tests/test_review_commit.py
+python -m pytest -q tests/test_websocket_client.py tests/test_demo_services.py tests/test_launchers.py
+python -m pytest -q tests/test_transaction.py tests/test_transaction_cli.py tests/test_ast_patcher_rigor.py tests/test_regression_guard.py
+npm ci
+npm test
 ```
 
-Validates:
-- AI provider (OpenAI/Azure) settings
-- API keys and endpoints
-- GitHub tokens and repository info
-- Database connection strings
+The automated server tests use temporary storage, mock analysis and local HTTP and WebSocket peers. Git tests use temporary file remotes to check branch attachment, changed destinations, existing refs, commit contents and preservation of local work. API tests cover registration replacement during requests and background work, old reports, overlapping publication and deletion, interrupted responses, cancellation and retry. The [one-error walkthrough](WORKFLOW.md#send-one-error) exercises registration, cloning, a real exception and a stored proposal without a hosted account.
 
-## Syntax Validation
+The stabilization checks covered the application on Windows with Python 3.12, the Node client on Node.js 24, and focused healing tests on Windows with Python 3.14 and on Linux. Separate loopback checks exercised PostgreSQL 16 and Redis 7. Chrome checks used touch emulation at widths from 320 to 2560 pixels. The pinned Tree-sitter packages can emit a `Language(path, name)` deprecation warning.
 
-Before applying any code fix, syntax is validated:
-
-```python
-from utils.validators import validate_python_syntax
-
-is_valid, error_msg = validate_python_syntax(suggested_code)
-if not is_valid:
-    logger.error(f"Invalid syntax in proposed fix: {error_msg}")
-    # Skip this fix proposal
-```
-
-## Adding New Validation
-
-### For New AI Response Types
-
-1. **Define Pydantic Model** in `src/utils/models.py`:
-```python
-class AINewFeatureResponse(BaseModel):
-    required_field: str
-    optional_field: Optional[str] = None
-    validated_number: int = Field(ge=0, le=100)
-```
-
-2. **Use in Parser**:
-```python
-parsed, success = _parse_with_pydantic(response, AINewFeatureResponse)
-```
-
-### For New Config Fields
-
-Add validation logic in `validate_config()` function in `validators.py`.
-
-## Testing Validation
-
-Run syntax checks on all modules:
-```bash
-python3 -m py_compile src/utils/validators.py src/utils/models.py src/services/ai_analyzer.py
-```
-
-## Error Handling
-
-The system logs validation failures but continues gracefully:
-- **Warning level**: Logs when Pydantic validation fails, uses fallback
-- **Error level**: Logs when both validation and fallback fail
-- **Never crashes**: Always provides safe defaults
-
-## Performance Impact
-
-- **Minimal**: Pydantic validation is fast (~microseconds)
-- **Early failure**: Catches errors before they propagate
-- **Reduced debugging**: Type errors caught immediately
-
-## Future Improvements
-
-- Add validation for more AI response types
-- Implement request validation (validate inputs to AI)
-- Add custom validators for domain-specific rules
-- Generate OpenAPI schemas from Pydantic models
-- Add validation metrics/monitoring
+Docker Compose, hosted AI responses, SMTP delivery, GitHub-hosted publication and physical phones were outside those checks.
