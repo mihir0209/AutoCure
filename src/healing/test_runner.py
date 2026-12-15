@@ -295,6 +295,8 @@ class _WindowsOwner:
         self.job = self.process = self.thread = self.reader = None
         self.admitted = False
         self.terminated = False
+        self.members = []
+        self.observed_total = None
         self.code: Optional[int] = None
 
         class SECURITY_ATTRIBUTES(ctypes.Structure):
@@ -354,6 +356,7 @@ class _WindowsOwner:
             "DeleteProcThreadAttributeList": (None, [w.LPVOID]),
             "CreateProcessW": (w.BOOL, [w.LPCWSTR, w.LPWSTR, w.LPVOID, w.LPVOID, w.BOOL, w.DWORD, w.LPVOID, w.LPCWSTR, ctypes.POINTER(STARTUPINFOEX), ctypes.POINTER(PROCESS_INFORMATION)]),
             "ResumeThread": (w.DWORD, [w.HANDLE]),
+            "OpenProcess": (w.HANDLE, [w.DWORD, w.BOOL, w.DWORD]),
             "TerminateProcess": (w.BOOL, [w.HANDLE, w.UINT]),
             "WaitForSingleObject": (w.DWORD, [w.HANDLE, w.DWORD]),
             "GetExitCodeProcess": (w.BOOL, [w.HANDLE, ctypes.POINTER(w.DWORD)]),
@@ -459,38 +462,71 @@ class _WindowsOwner:
             self.code = code.value
         # Terminate the job even on immediate successful runner exit.
         self.stop()
-        accounting = self.ACCOUNTING()
-        self._check(self.api.QueryInformationJobObject(self.job, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None))
-        if accounting.active:
+        if self._accounting().active:
             return None
         return dict(exit_code=self.code, outcome="completed-pass" if self.code == 0 else "completed-fail",
                     tree_stopped=True, error=None)
 
+    def _accounting(self):
+        info = self.ACCOUNTING()
+        self._check(self.api.QueryInformationJobObject(self.job, 1, ctypes.byref(info), ctypes.sizeof(info), None))
+        return info
+
+    def _pin_members(self) -> None:
+        # TerminateJobObject can set ActiveProcesses to zero while processes
+        # still hold files open. Pin the live members before requesting exit.
+        before = self._accounting()
+
+        class ProcessIds(ctypes.Structure):
+            _fields_ = [("assigned", self.w.DWORD), ("count", self.w.DWORD),
+                        ("ids", ctypes.c_size_t * max(1, before.active))]
+
+        members = ProcessIds()
+        self._check(self.api.QueryInformationJobObject(self.job, 3, ctypes.byref(members), ctypes.sizeof(members), None))
+        if members.assigned != members.count:
+            raise RuntimeError("Incomplete job process list")
+        for pid in members.ids[:members.count]:
+            handle = self.api.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE only
+            if not handle and ctypes.get_last_error() == 87:  # Process already gone
+                continue
+            self._check(handle)
+            self.members.append(handle)
+        self.observed_total = before.total
+
     def stop(self) -> None:
         if self.job and not self.terminated:
-            self._check(self.api.TerminateJobObject(self.job, 124))
-            self.terminated = True
-        if self.process and not self.admitted:
-            self._check(self.api.TerminateProcess(self.process, 127))
+            try:
+                if self.admitted:
+                    self._pin_members()
+                elif self.process:
+                    self._check(self.api.TerminateProcess(self.process, 127))
+            finally:
+                self._check(self.api.TerminateJobObject(self.job, 124))
+                self.terminated = True
 
     def close(self, deadline: float) -> bool:
-        stopped = self.process is None
         try:
-            if self.process:
-                self.stop()
+            if not self.process:
+                return True
+            self.stop()
+            for handle in (self.process, *self.members):
                 milliseconds = max(0, int((deadline - time.monotonic()) * 1000))
-                stopped = self.api.WaitForSingleObject(self.process, milliseconds) == 0
-                if self.admitted:
-                    accounting = self.ACCOUNTING()
-                    self._check(self.api.QueryInformationJobObject(self.job, 1, ctypes.byref(accounting), ctypes.sizeof(accounting), None))
-                    stopped = stopped and accounting.active == 0
+                if self.api.WaitForSingleObject(handle, milliseconds) != 0:
+                    return False
+            if not self.admitted:
+                return True
+            # A process admitted after the snapshot may have escaped the wait.
+            after = self._accounting()
+            return after.active == 0 and after.total == self.observed_total
         finally:
+            for handle in self.members:
+                self.api.CloseHandle(handle)
+            self.members.clear()
             for name in ("thread", "process", "reader", "job"):
                 handle = getattr(self, name)
                 if handle:
                     self.api.CloseHandle(handle)
                     setattr(self, name, None)
-        return stopped
 
 
 def _pytest_result(path: str, result: dict) -> None:

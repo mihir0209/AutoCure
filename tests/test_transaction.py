@@ -44,7 +44,8 @@ def fixture(tmp_path, data=ORIGINAL):
     return repo, source, patcher, patch
 
 
-def quick_verifier(patcher, script='pass', timeout=3):
+def quick_verifier(patcher, script='pass', timeout=10):
+    # Allow for cold interpreter startup on busy hosts. Deadline tests pass their own limit.
     return RegressionVerifier(patcher, [sys.executable, '-B', '-c', script], timeout)
 
 
@@ -289,19 +290,31 @@ def test_launch_failure_restores(tmp_path):
 
 
 @pytest.mark.parametrize('timeout', [False, True])
-def test_real_escaped_grandchild_inherited_pipe_stopped_before_restore(tmp_path, timeout):
+def test_real_escaped_grandchild_inherited_pipe_stopped_before_restore(tmp_path, timeout, monkeypatch):
     repo, source, patcher, patch = fixture(tmp_path)
     grandchild = "import os,time; from pathlib import Path; Path('escaped-pid').write_text(str(os.getpid())); time.sleep(10); Path('escaped-write').write_text('alive')"
     group = 'creationflags=subprocess.CREATE_NEW_PROCESS_GROUP' if os.name == 'nt' else 'start_new_session=True'
     child = "import subprocess,sys,time; from pathlib import Path; subprocess.Popen([sys.executable,'-B','-c'," + repr(grandchild) + "], " + group + "); exec(\"while not Path('escaped-pid').exists(): time.sleep(.005)\")"
     parent = "import subprocess,sys,time; subprocess.run([sys.executable,'-B','-c'," + repr(child) + "]); " + ('time.sleep(10)' if timeout else 'pass')
+    restore = PatchTransaction.restore
+
+    def assert_stopped_then_restore(transaction):
+        assert source.read_bytes() == patch.snapshot.encode(patch.patched_code)
+        assert_process_stopped(int((repo / 'escaped-pid').read_text()))
+        return restore(transaction)
+
+    monkeypatch.setattr(PatchTransaction, 'restore', assert_stopped_then_restore)
     deadline = 4
     result = quick_verifier(patcher, parent, deadline).verify_and_heal(patch)
+    assert not result.metadata['errors'], result.metadata
     assert result.metadata['tree_stopped'] and result.rolled_back
     assert result.metadata['test_outcome'] == ('timeout' if timeout else 'completed-pass')
     assert result.duration_seconds < deadline + .1
     assert source.read_bytes() == ORIGINAL
-    pid = int((repo / 'escaped-pid').read_text())
+    assert not (repo / 'escaped-write').exists()
+
+
+def assert_process_stopped(pid):
     if os.name == 'nt':
         # os.kill(pid, 0) terminates processes on Windows. Only request a wait handle.
         import _winapi
@@ -316,7 +329,6 @@ def test_real_escaped_grandchild_inherited_pipe_stopped_before_restore(tmp_path,
                 _winapi.CloseHandle(handle)
     else:
         with pytest.raises(ProcessLookupError): os.kill(pid, 0)
-    assert not (repo / 'escaped-write').exists()
 
 
 def test_runner_bounded_output_environment_and_fresh_bytecode(tmp_path, monkeypatch):

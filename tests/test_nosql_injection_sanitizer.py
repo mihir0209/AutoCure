@@ -26,8 +26,8 @@ def test_sanitize_mongo_query_value_blocks_operators():
     assert sanitize_mongo_query_value({"username": "bob"}) == {"username": "bob"}
 
     # Attacker tries to inject {"$gt": ""} to bypass password check
-    with pytest.raises(ValueError, match="Prohibited NoSQL query operator: \$gt"):
+    with pytest.raises(ValueError, match=r"Prohibited NoSQL query operator: \$gt"):
         sanitize_mongo_query_value({"password": {"$gt": ""}})
 
-    with pytest.raises(ValueError, match="Prohibited NoSQL query operator: \$regex"):
+    with pytest.raises(ValueError, match=r"Prohibited NoSQL query operator: \$regex"):
         sanitize_mongo_query_value({"token": {"$regex": "^admin"}})

@@ -60,15 +60,6 @@ class CommandInjectionVisitor(ast.NodeVisitor):
                                     remediation="Set shell=False and pass command as tokenized argument list",
                                 )
                             )
-                        elif isinstance(kw.value, ast.NameConstant) and kw.value.value is True:
-                            self.findings.append(
-                                CommandInjectionFinding(
-                                    line_number=node.lineno,
-                                    vulnerable_call=f"subprocess.{method_name}(..., shell=True)",
-                                    vulnerability_reason="Subprocess invocation with shell=True exposes shell expansion and command chaining",
-                                    remediation="Set shell=False and pass command as tokenized argument list",
-                                )
-                            )
 
         self.generic_visit(node)
 

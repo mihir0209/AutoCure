@@ -13,10 +13,10 @@ def test_safe_tempfile_open_creates_file_safely(tmp_path):
     with safe_tempfile_open(str(target), "w") as f:
         f.write("safe payload")
 
-    assert target.read_text() == "safe payload"
-    # Strict 0o600 permissions check
-    mode = os.stat(str(target)).st_mode & 0o777
-    assert mode == 0o600
+    assert f.closed and target.read_text() == "safe payload"
+    # Windows stat synthesizes group and other bits from the read-only attribute.
+    if os.name == 'posix':
+        assert target.stat().st_mode & 0o777 == 0o600
 
 
 def test_safe_tempfile_blocks_overwriting_existing_race_file(tmp_path):
