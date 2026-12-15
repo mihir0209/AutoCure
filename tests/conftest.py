@@ -62,7 +62,7 @@ def offline_server(tmp_path_factory):
     (repo / 'processor.py').write_bytes(b'def pick(items, index):\r\n    return items[index]\r\n')
     github = Mock(spec=GitHubService)
     github.repos = {}
-    github.clone_repository = AsyncMock(side_effect=lambda reg: RepositoryInfo(
+    github.prepare_checkout = AsyncMock(side_effect=lambda reg: RepositoryInfo(
         user_id=reg.user_id, repo_url=reg.repo_url, local_path=str(repo)))
     github._parse_repo_url.return_value = ('github.com', 'test', 'repo')
     github.publish_fixes = AsyncMock(return_value='abc123')

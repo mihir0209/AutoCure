@@ -1,10 +1,13 @@
 """Exercise review publication entirely within temporary local Git repositories."""
+import asyncio
 import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from services.github_service import GitHubService, _edit_source
 from services.repo_tools import get_repo_index
@@ -192,3 +195,112 @@ async def test_changed_remote_cannot_redirect_publication(checkout, push_only, a
     for remote in (other, origin):
         assert git(remote, 'branch', '--format=%(refname:short)') == b'main\n'
     assert result is None
+
+
+async def test_late_clone_cannot_replace_a_new_registration(checkout, offline_server, monkeypatch):
+    main, _, _ = offline_server
+    service, work, origin = checkout
+    replacement = origin.with_name('replacement')
+    git(origin, 'clone', '--', origin.as_uri(), str(replacement))
+    started, release = asyncio.Event(), asyncio.Event()
+    inspect = service.get_repo_info
+
+    async def delay_first(user_id, path):
+        if path == work:
+            started.set()
+            await asyncio.wait_for(release.wait(), timeout=15)
+        return await inspect(user_id, path)
+
+    monkeypatch.setattr(main, 'get_github_service', lambda: service)
+    monkeypatch.setattr(service, 'get_repo_info', delay_first)
+    async with main.app.router.lifespan_context(main.app), AsyncClient(
+        transport=ASGITransport(app=main.app), base_url='http://testserver'
+    ) as http:
+        url = '/api/v1/register'
+        first = asyncio.create_task(http.post(url, json=dict(user_id='demo', repo_url=origin.as_uri())))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=10)
+            assert (await http.delete('/api/v1/user/demo')).is_success
+            assert (await http.post(url, json=dict(user_id='demo', repo_url=replacement.as_uri()))).is_success
+        finally:
+            release.set()
+            assert (await first).is_success
+        ready = (await http.get('/api/v1/repo/demo/status')).json()
+        assert ready['status'] == 'ready' and Path(ready['local_path']) != work
+        assert service.repos['demo'].repo_url == replacement.as_uri()
+        assert service.repos['demo'].local_path == ready['local_path']
+        assert (await http.delete('/api/v1/user/demo')).is_success
+        assert 'demo' not in service.repos
+
+
+def stream_proposal(http):
+    with http.websocket_connect('/ws/logs/demo') as ws:
+        ws.send_json(dict(level='ERROR', message='IndexError: list index out of range',
+                          stack_trace='  File "processor.py", line 2, in pick\nIndexError: list index out of range'))
+        assert ws.receive_json()['type'] == 'error_received'
+        event = ws.receive_json()
+        assert event['type'] == 'analysis_complete' and event['payload']['fix_proposals_count'] == 1
+        return event['payload']['report_id']
+
+
+def test_stored_proposal_stays_with_the_original_repository_and_base(checkout, offline_server, monkeypatch):
+    main, _, _ = offline_server
+    service, work, origin = checkout
+    monkeypatch.setattr(main, 'get_github_service', lambda: service)
+    other = origin.with_name('replacement')
+    git(origin, 'clone', '--', origin.as_uri(), str(other))
+    reg = dict(user_id='demo', repo_url=origin.as_uri(), repo_token='offline-placeholder')
+    with TestClient(main.app) as http:
+        assert http.post('/api/v1/register', json=reg).is_success
+        rid = stream_proposal(http)
+        assert http.delete('/api/v1/user/demo').is_success
+        assert 'no longer registered' in http.get(f'/api/v1/reports/{rid}').json()['publication_blocker']
+    with TestClient(main.app) as http:
+        assert http.post('/api/v1/register', json=dict(reg, repo_url=other.as_uri())).is_success
+        assert http.get('/api/v1/repo/demo/status').json()['status'] == 'ready'
+        response = http.post('/api/v1/fix/apply/demo', json={'report_id': rid})
+        assert git(other, 'branch', '--format=%(refname:short)') == b'main\n'
+        assert response.status_code == 409
+        assert 'repository or base branch changed' in response.json()['detail']
+        assert response.json()['detail'] == http.get(f'/api/v1/reports/{rid}').json()['publication_blocker']
+        assert http.delete('/api/v1/user/demo').is_success
+
+        git(origin, 'branch', 'release')
+        git(work, 'checkout', '-b', 'release')
+        assert http.post('/api/v1/register', json=dict(reg, base_branch='release')).is_success
+        assert http.get('/api/v1/repo/demo/status').json()['status'] == 'ready'
+        assert http.post('/api/v1/fix/apply/demo', json={'report_id': rid}).status_code == 409
+        assert http.get(f'/api/v1/reports/{rid}').json()['fix_status'] == 'pending'
+        assert http.delete('/api/v1/user/demo').is_success
+
+
+def test_streamed_error_to_explicit_local_review_branch(checkout, offline_server, monkeypatch):
+    main, _, _ = offline_server
+    service, work, origin = checkout
+    monkeypatch.setattr(main, 'get_github_service', lambda: service)
+    initial = git(origin, 'rev-parse', 'main')
+    original = snapshot(work)
+    with TestClient(main.app) as http:
+        reg = dict(user_id='demo', repo_url=origin.as_uri(), repo_token='offline-placeholder')
+        assert http.post('/api/v1/register', json=reg).is_success
+        assert http.get('/api/v1/repo/demo/status').json()['status'] == 'ready'
+        rid = stream_proposal(http)
+        url = f'/api/v1/reports/{rid}'
+        report = http.get(url).json()
+        assert report['fix_status'] == 'pending'
+        proposal, = report['proposals']
+        assert proposal['target_file'] == 'processor.py' and proposal['line_number'] == 2
+        assert git(origin, 'branch', '--format=%(refname:short)') == b'main\n'
+        assert snapshot(work) == original
+
+        queued = http.post('/api/v1/fix/apply/demo', json={'report_id': rid}).json()
+        assert queued['status'] == 'queued'
+        updated = http.get(url).json()
+        branch = queued['branch_name']
+        assert (updated['fix_status'], updated['branch_name']) == ('pushed', branch)
+        assert updated['branch_url'] == updated['compare_url'] == ''
+        assert git(origin, 'rev-parse', branch + '^') == git(origin, 'rev-parse', 'main') == initial
+        expected = SOURCE.replace(b'return data[0]', proposal['suggested_code'].encode())
+        assert expected != SOURCE and git(origin, 'show', branch + ':processor.py') == expected
+        assert snapshot(work) == original
+        assert http.delete('/api/v1/user/demo').is_success

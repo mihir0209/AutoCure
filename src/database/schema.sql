@@ -407,7 +407,8 @@ CREATE TABLE IF NOT EXISTS store_reports (
     branch_name TEXT NOT NULL DEFAULT '',
     branch_url TEXT NOT NULL DEFAULT '',
     compare_url TEXT NOT NULL DEFAULT '',
-    fix_status TEXT NOT NULL DEFAULT 'pending'
+    fix_status TEXT NOT NULL DEFAULT 'pending',
+    publication_target TEXT NOT NULL DEFAULT ''
 );
 
 CREATE INDEX IF NOT EXISTS idx_store_reports_user ON store_reports(user_id);

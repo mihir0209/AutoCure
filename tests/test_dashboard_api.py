@@ -215,7 +215,10 @@ def test_publish_from_saved_report_tracks_failures_retry_and_success(client, reg
         github.publish_fixes.return_value = 'abc123'
     assert client.post(endpoint, json=payload).json()['status'] == 'queued'
     updated = client.get(url).json()
-    assert updated['fix_status'] == 'pushed' and updated['compare_url'].endswith(updated['branch_name'])
+    assert updated['fix_status'] == 'pushed'
+    branch = updated['branch_name']
+    assert updated['branch_url'] == f'https://github.com/test/repo/tree/{branch}'
+    assert updated['compare_url'] == f'https://github.com/test/repo/compare/main...{branch}'
     assert github.publish_fixes.await_args.args[3] == saved['proposals']
     assert client.post(endpoint, json=payload).status_code == 409
     assert github.publish_fixes.await_count == 2

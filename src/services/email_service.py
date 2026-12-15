@@ -1122,12 +1122,13 @@ class EmailService:
         validation_result: Optional['ValidationResult'] = None,
         user_id: str = "",
         branch_info: Optional[dict] = None,
+        publication_target: str = "",
     ) -> dict:
         """
         Send an error-analysis email with embedded AST parser trace.
 
         Also saves a full standalone HTML report to ``reports/`` indexed
-        in the SQLite report store so it can be served via API.
+        in the report store so it can be served via API.
 
         Returns dict with ``report_id``, ``report_path``, and ``email_sent``.
         """
@@ -1159,6 +1160,7 @@ class EmailService:
             analysis=analysis,
             proposals=proposals,
             confidence=confidence_score / 100,
+            publication_target=publication_target,
         )
 
         # 2. Build the email HTML (light theme, email-safe)
@@ -1230,8 +1232,9 @@ class EmailService:
         analysis: Optional[RootCauseAnalysis] = None,
         proposals: Optional[List[FixProposal]] = None,
         confidence: Optional[float] = None,
+        publication_target: str = "",
     ) -> tuple:
-        """Save HTML report to disk + index in SQLite. Returns (path, report_id)."""
+        """Save and index the HTML report. Returns (path, report_id)."""
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         safe_name = "".join(c if c.isalnum() else "_" for c in error_type)[:40]
         filename = f"report_{ts}_{safe_name}_{uuid.uuid4().hex[:6]}.html"
@@ -1253,6 +1256,7 @@ class EmailService:
             source_file=str(error.source_file or '') if error else '',
             line_number=(error.line_number or 0) if error else 0,
             proposals_count=len(proposals) if proposals else 0, proposals_json=proposals_json,
+            publication_target=publication_target,
         )
         logger.info(f"Report saved -> {path} (id={report_id})")
         return str(path), report_id

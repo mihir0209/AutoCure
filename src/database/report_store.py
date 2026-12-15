@@ -69,6 +69,7 @@ class ReportRecord:
     branch_url: str = ""      # GitHub tree URL for the branch
     compare_url: str = ""     # GitHub compare URL (base...branch)
     fix_status: str = "pending"  # "pushed" | "failed" | "no_token" | "low_confidence" | "pending"
+    publication_target: str = ""  # Fingerprint of the analyzed repository URL and base branch
 
 
 # ════════════════════════════════════════════════════════════════
@@ -137,6 +138,8 @@ class ReportStore:
                 conn.execute("ALTER TABLE reports ADD COLUMN compare_url TEXT NOT NULL DEFAULT ''")
             if "fix_status" not in cols:
                 conn.execute("ALTER TABLE reports ADD COLUMN fix_status TEXT NOT NULL DEFAULT 'pending'")
+            if "publication_target" not in cols:
+                conn.execute("ALTER TABLE reports ADD COLUMN publication_target TEXT NOT NULL DEFAULT ''")
             conn.commit()
             logger.info(f"Report store ready: {self.db_path}")
         finally:
@@ -161,6 +164,7 @@ class ReportStore:
         line_number: int = 0,
         proposals_count: int = 0,
         proposals_json: str = "",
+        publication_target: str = "",
     ) -> str:
         """Insert a new report record. Returns the generated report_id."""
         report_id = uuid.uuid4().hex[:12]
@@ -174,13 +178,13 @@ class ReportStore:
                     (report_id, user_id, error_type, severity, confidence,
                      root_cause, source_file, line_number,
                      file_path, file_name, report_type, proposals_count,
-                     proposals_json, created_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     proposals_json, created_at, publication_target)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (report_id, user_id, error_type, severity, self._norm_conf(confidence),
                  root_cause[:500], source_file, int(line_number or 0),
                  file_path, file_name, report_type, proposals_count,
-                 proposals_json, now),
+                 proposals_json, now, publication_target),
             )
             conn.commit()
             logger.info(f"Report indexed: {report_id} ({report_type})")

@@ -16,16 +16,19 @@ import hashlib
 import os
 import importlib.metadata as importlib_metadata
 from pathlib import Path
+from html import escape
 from typing import Dict, Optional
+from urllib.parse import quote
 from datetime import datetime, timezone
 from uuid import uuid4
 from contextlib import asynccontextmanager
 import json
 import re
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks, Query, Request, Form, UploadFile, File
+from fastapi import APIRouter, FastAPI, WebSocket, WebSocketDisconnect, HTTPException, BackgroundTasks, Query, Request, Form, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, RedirectResponse, FileResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, FileResponse
+from fastapi.routing import APIRoute
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
@@ -224,6 +227,9 @@ _registration_owners: Dict[str, str] = {}
 # Repository info: user_id -> RepositoryInfo
 user_repos: Dict[str, RepositoryInfo] = {}
 
+# Both publication routes run on the same application event loop.
+_publishing_reports: set[str] = set()
+
 # Persistent registration storage via token_store (DB-backed)
 
 
@@ -248,6 +254,8 @@ def _load_registrations():
     user_registrations.clear()
     _registration_owners.clear()
     user_repos.clear()
+    # Analysis, dashboard status and Git operations share one checkout per ID.
+    get_github_service().repos = user_repos
     for uid, info in db_regs.items():
         _registration_owners[uid] = info.pop("owner", "")
         # Normalize datetime strings that Pydantic can't parse (e.g. '+00' → '+00:00')
@@ -255,6 +263,45 @@ def _load_registrations():
             info["created_at"] = _fix_datetime_str(info["created_at"])
         user_registrations[uid] = UserRegistration(**info)
     logger.info(f"Loaded {len(db_regs)} registrations from token store")
+
+
+async def _attach_registered_checkout(registration: UserRegistration) -> Optional[RepositoryInfo]:
+    uid = registration.user_id
+    if user_registrations.get(uid) is not registration:
+        return None
+    info = await get_github_service().prepare_checkout(registration)
+    # A slow clone can outlive removal and re-registration of the same ID.
+    if not info or user_registrations.get(uid) is not registration:
+        return None
+    user_repos[uid] = info
+    return info
+
+
+def _publication_target(registration: UserRegistration) -> str:
+    """Bind stored proposals to a destination without copying the URL into reports."""
+    target = json.dumps([registration.repo_url, registration.base_branch])
+    return hashlib.sha256(target.encode()).hexdigest()
+
+
+def _publication_blocker(record) -> str:
+    if record.fix_status == 'pushed' or not (record.proposals_count or record.proposals_json):
+        return ''
+    registration = user_registrations.get(record.user_id)
+    if not registration:
+        return 'This service is no longer registered. Check the service ID in Integration.'
+    if not record.publication_target:
+        return 'This report has no recorded checkout. Analyze the error again with the repository ready.'
+    if record.publication_target != _publication_target(registration):
+        return 'The repository or base branch changed. Analyze the error again for the current registration.'
+    return ''
+
+
+def _stored_proposals(record) -> list:
+    try:
+        proposals = json.loads(record.proposals_json or '[]')
+    except json.JSONDecodeError:
+        return []
+    return proposals if isinstance(proposals, list) else []
 
 
 # ============================================================================
@@ -362,6 +409,12 @@ def _build_call_chain(
     return frames
 
 
+async def _analyze_if_current(user_id: str, log_entry: LogEntry, registration: Optional[UserRegistration]):
+    # Starlette runs a batch sequentially, possibly long after it was queued.
+    if user_registrations.get(user_id) is registration:
+        await analyze_error(user_id, log_entry)
+
+
 async def analyze_error(user_id: str, log_entry: LogEntry):
     """
     Full error analysis pipeline:
@@ -373,6 +426,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
     6. Send email notification with AST trace
     """
     config = get_config()
+    registration = user_registrations.get(user_id)
     
     logger.info(f"Starting analysis for user {user_id}: {log_entry.message[:80]}...")
     
@@ -495,6 +549,8 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             repo_path=repo_path,
             conversation=conversation,
         )
+        if user_registrations.get(user_id) is not registration:
+            return
         
         logger.info(f"AI Analysis complete - Initial Confidence: {analysis.confidence:.0%}")
 
@@ -528,6 +584,8 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
         
         # 4. Record whether any replay evidence was available.
         validation_result = await get_confidence_validator().validate_error(detected_error, analysis)
+        if user_registrations.get(user_id) is not registration:
+            return
         confidence_score = validation_result.confidence_score
         confidence_met = validation_result.confidence_met
         logger.info('Confidence %.1f%%. %s', confidence_score, validation_result.evidence)
@@ -545,6 +603,8 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
                 repo_path=repo_path,
                 conversation=conversation,
             )
+            if user_registrations.get(user_id) is not registration:
+                return
             
             if fix_proposals:
                 logger.info(f"Generated {len(fix_proposals)} fix proposal(s)")
@@ -559,7 +619,6 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             logger.info("Skipping fix proposal generation due to low confidence")
         
         # 6. Determine recipient email
-        registration = user_registrations.get(user_id)
         to_email = config.email.admin_email or ""
         if registration and hasattr(registration, 'notification_email') and registration.notification_email:
             to_email = registration.notification_email
@@ -572,7 +631,10 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             ast_trace=ast_trace,
             validation_result=validation_result,
             user_id=user_id,
+            publication_target=_publication_target(registration) if registration and repo_info else '',
         )
+        if user_registrations.get(user_id) is not registration:
+            return
         report_id = email_result.get("report_id", "")
         report_url = email_result.get("report_url", "")
         email_sent = email_result.get("email_sent", False)
@@ -610,6 +672,8 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
         import traceback
         traceback.print_exc()
         
+        if user_registrations.get(user_id) is not registration:
+            return
         # Notify user of failure
         await manager.send_message(user_id, WebSocketMessage(
             type="analysis_failed",
@@ -687,16 +751,13 @@ async def lifespan(app: FastAPI):
 
     # Load persisted registrations and re-attach repos
     _load_registrations()
-    if user_registrations:
-        github_service = get_github_service()
-        for uid, reg in user_registrations.items():
-            try:
-                result = await github_service.clone_repository(reg)
-                if result:
-                    user_repos[uid] = result
-                    logger.info(f"  Repo ready: {uid} -> {result.local_path}")
-            except Exception as e:
-                logger.warning(f"  Repo unavailable for {uid}: {e}")
+    for uid, reg in user_registrations.items():
+        try:
+            result = await _attach_registered_checkout(reg)
+            if result:
+                logger.info(f"  Repo ready: {uid} -> {result.local_path}")
+        except Exception as e:
+            logger.warning(f"  Repo unavailable for {uid}: {e}")
 
     # Periodic log-cache flush (every 10 minutes)
     async def _flush_loop():
@@ -771,6 +832,7 @@ async def lifespan(app: FastAPI):
         manager.dashboard_sockets.clear()
         manager.log_buffers.clear()
         manager._has_errors.clear()
+        _publishing_reports.clear()
         analyzer = get_log_analyzer()
         analyzer.recent_logs.clear()
         analyzer.detected_errors.clear()
@@ -1073,13 +1135,13 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
                         continue
                     logger.warning(f"Error detected from user {user_id}: {log_entry.message[:100]}")
                     
-                    # Acknowledge receipt
+                    registration = user_registrations.get(user_id)
                     await manager.send_message(user_id, WebSocketMessage(
                         type="error_received",
                         user_id=user_id,
                         payload={"message": "Error logged and queued for analysis"},
                     ))
-                    manager.schedule(analyze_error(user_id, log_entry))
+                    manager.schedule(_analyze_if_current(user_id, log_entry, registration))
                     
             except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as e:
                 logger.warning(f"Invalid log format from {user_id}: {e}")
@@ -1126,24 +1188,18 @@ async def register_user(registration: UserRegistration, request: Request, backgr
     """
     Register a new user with their repository access.
     
-    User provides:
-    - GitHub/GitLab token (read-only access)
-    - Repository URL
-    - Base branch to monitor
-    - Notification email
-    
-    On registration:
-    - Stores registration in memory
-    - Creates a viewer account in auth DB
-    - Clones the repository in background
-    - Returns the WebSocket URL for log streaming
+    Save the service ID, repository URL, base branch and optional contact and token.
+    Registration attempts to create a viewer account and queues a separate clone.
+    Check the repository status for readiness before streaming logs to the returned URL.
     """
     user_id = registration.user_id
     if not re.fullmatch(r'[\w-][\w.-]*', user_id):
         raise HTTPException(status_code=400, detail='Invalid service identifier')
     
-    if not registration.repo_url:
-        raise HTTPException(status_code=400, detail="repo_url is required. GitHub repository URL must be provided.")
+    if not registration.repo_url.strip():
+        raise HTTPException(status_code=400, detail="repo_url is required. Provide a Git repository URL.")
+    if not registration.base_branch.strip():
+        raise HTTPException(status_code=400, detail="base_branch is required. Provide the branch to analyze.")
 
     if user_id in user_registrations:
         raise HTTPException(status_code=409, detail="User already registered")
@@ -1169,13 +1225,10 @@ async def register_user(registration: UserRegistration, request: Request, backgr
         pass
     
     # Clone the repository in the background
-    github_service = get_github_service()
-
     async def _clone():
         try:
-            result = await github_service.clone_repository(registration)
-            if result and user_registrations.get(user_id) is registration:
-                user_repos[user_id] = result
+            result = await _attach_registered_checkout(registration)
+            if result:
                 logger.info(f"Repository cloned for {user_id}: {result.local_path}")
                 # Broadcast to dashboard
                 await manager.broadcast_dashboard({
@@ -1185,7 +1238,7 @@ async def register_user(registration: UserRegistration, request: Request, backgr
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
             else:
-                logger.warning(f"Repository clone failed for {user_id} (no token or invalid URL)")
+                logger.warning("No checkout attached for %s. Check the remote and base branch.", user_id)
         except Exception as e:
             logger.error(f"Clone failed for {user_id}: {e}")
 
@@ -1237,7 +1290,6 @@ async def unregister_user(user_id: str):
     del user_registrations[user_id]
     _registration_owners.pop(user_id, None)
     user_repos.pop(user_id, None)
-    get_github_service().repos.pop(user_id, None)
     manager.log_buffers.pop(user_id, None)
     manager._has_errors.pop(user_id, None)
     socket = manager.websockets.get(user_id)
@@ -1270,6 +1322,8 @@ async def sync_repository(user_id: str, background_tasks: BackgroundTasks):
 
     async def _sync():
         try:
+            if user_registrations.get(user_id) is not registration:
+                return
             repo_info = user_repos.get(user_id)
             if repo_info and repo_info.local_path:
                 # Pull existing repo
@@ -1280,9 +1334,8 @@ async def sync_repository(user_id: str, background_tasks: BackgroundTasks):
                     logger.warning(f"Pull failed for {user_id}, preserving the existing checkout")
             else:
                 # Fresh clone
-                result = await github_service.clone_repository(registration)
-                if result and user_registrations.get(user_id) is registration:
-                    user_repos[user_id] = result
+                result = await _attach_registered_checkout(registration)
+                if result:
                     logger.info(f"Repository cloned for {user_id}: {result.local_path}")
                 else:
                     logger.error(f"Clone failed for {user_id}")
@@ -1302,7 +1355,7 @@ async def get_repo_status(user_id: str):
     repo_info = user_repos.get(user_id)
     
     if not repo_info:
-        return {"status": "not_cloned", "message": "Repository not yet cloned"}
+        return {"status": "not_cloned", "message": "Checkout not ready. Check the repository URL, branch and server logs."}
     
     return {
         "status": "ready",
@@ -1515,16 +1568,42 @@ async def clear_user_logs(user_id: str):
     return {"status": "cleared", "user_id": user_id}
 
 
-@app.post("/api/v1/analyze/{user_id}")
-async def trigger_analysis(user_id: str, background_tasks: BackgroundTasks):
+class _RegisteredJobRoute(APIRoute):
+    """Capture the registration before FastAPI reads and validates a typed request body."""
+
+    def get_route_handler(self):
+        dispatch = super().get_route_handler()
+
+        async def handle(request: Request):
+            registration = user_registrations.get(request.path_params['user_id'])
+            if registration is None:
+                raise HTTPException(status_code=404, detail='User not found')
+            request.state.registration = registration
+            return await dispatch(request)
+
+        return handle
+
+
+def _job_registration(request: Request) -> UserRegistration:
+    """Check after the last request-time await, before queuing work."""
+    registration = request.state.registration
+    if user_registrations.get(registration.user_id) is not registration:
+        raise HTTPException(status_code=409, detail='Registration changed. Check the repository and base branch before retrying.')
+    return registration
+
+
+_jobs = APIRouter(route_class=_RegisteredJobRoute)
+
+
+@_jobs.post("/api/v1/analyze/{user_id}")
+async def trigger_analysis(user_id: str, request: Request, background_tasks: BackgroundTasks):
     """Manually trigger error analysis for a user."""
     # Rate limit: 10 analysis requests per minute per user
     from utils.cache import check_rate
     allowed, count = await check_rate(user_id, "analysis", max_req=10, window=60)
+    registration = _job_registration(request)
     if not allowed:
         raise HTTPException(status_code=429, detail=f"Rate limit exceeded ({count}/10 per min)")
-    if user_id not in user_registrations:
-        raise HTTPException(status_code=404, detail="User not found")
     
     logs = manager.log_buffers.get(user_id, [])
     errors = [log for log in logs if log.level.upper() in ('ERROR', 'FATAL', 'CRITICAL')
@@ -1533,9 +1612,8 @@ async def trigger_analysis(user_id: str, background_tasks: BackgroundTasks):
     if not errors:
         return {"status": "no_errors", "message": "No errors found in recent logs"}
     
-    # Queue analysis for each error in background
     for error_log in errors[-5:]:  # Analyse last 5 errors
-        background_tasks.add_task(analyze_error, user_id, error_log)
+        background_tasks.add_task(_analyze_if_current, user_id, error_log, registration)
 
     return {
         "status": "queued",
@@ -1548,14 +1626,36 @@ async def trigger_analysis(user_id: str, background_tasks: BackgroundTasks):
 # REST API Endpoints - Apply Fix Proposals
 # ============================================================================
 
-@app.post("/api/v1/repo/{user_id}/apply-fix")
-@app.post("/api/v1/fix/apply/{user_id}")
+class _PublicationResponse(JSONResponse):
+    """Hold a report through both response delivery and its background job."""
+
+    def __init__(self, content: dict, report_id: Optional[str], background: BackgroundTasks):
+        super().__init__(content, background=background)
+        self.report_id = report_id
+        # The endpoint has not yielded since checking the report and its status.
+        if report_id:
+            _publishing_reports.add(report_id)
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # A failed send skips Starlette's background tasks entirely.
+            if self.report_id:
+                _publishing_reports.discard(self.report_id)
+
+
+@_jobs.post("/api/v1/repo/{user_id}/apply-fix")
+@_jobs.post("/api/v1/fix/apply/{user_id}")
 async def apply_fix_proposal(user_id: str, request: Request, background_tasks: BackgroundTasks):
     """
     Queue an explicit review branch from stored proposals or a submitted batch.
     A queued response means the request was accepted. Publication runs in the background.
 
-    Request body: {
+    Pass {"report_id": "abc123def456"} for a saved proposal. Concurrent requests
+    for the same report and repeat requests after success return HTTP 409.
+    For an independent batch, use the following request body.
+    {
         "fixes": [
             {
                 "target_file": "src/server.js",
@@ -1568,18 +1668,14 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
         "commit_message": "optional custom commit message"
     }
     """
-    if user_id not in user_registrations:
-        raise HTTPException(status_code=404, detail="User not found")
-
-    registration = user_registrations[user_id]
-    repo_info = user_repos.get(user_id)
-    if not repo_info:
-        raise HTTPException(status_code=404, detail="Repository not cloned yet. Sync the repo first.")
-
     try:
         body = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON body")
+
+    registration = _job_registration(request)
+    if user_id not in user_repos:
+        raise HTTPException(status_code=404, detail="Checkout not ready. Check the registration and sync the repository.")
 
     fixes = body.get('fixes') if isinstance(body, dict) else None
     report_id = body.get('report_id') if isinstance(body, dict) else None
@@ -1591,7 +1687,12 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
             raise HTTPException(status_code=404, detail='Analysis report not found for this service')
         if record.fix_status == 'pushed':
             raise HTTPException(status_code=409, detail='This report already has a review branch')
-        fixes = json.loads(record.proposals_json or '[]')
+        if report_id in _publishing_reports:
+            raise HTTPException(status_code=409, detail='This report is already being published')
+        blocker = _publication_blocker(record)
+        if blocker:
+            raise HTTPException(status_code=409, detail=blocker)
+        fixes = _stored_proposals(record)
     if not isinstance(fixes, list) or not fixes:
         raise HTTPException(status_code=400, detail="No fixes provided. Expected 'fixes' array.")
     if any(not isinstance(fix, dict) or any(not isinstance(fix.get(key), str) or not fix[key].strip()
@@ -1601,7 +1702,7 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
     token = registration.access_token or registration.repo_token or ""
     _placeholders = {"your_github_token_here", "your_token_here", "changeme", ""}
     if not token or token.strip().lower() in _placeholders:
-        raise HTTPException(status_code=400, detail="No valid GitHub token for this user. Cannot push changes.")
+        raise HTTPException(status_code=400, detail="Publishing requires a registration token with repository write access.")
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S_%f")
     branch_name = body.get("branch_name", "") or f"autocure/fix-{report_id or ts}"
@@ -1624,6 +1725,8 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
         try:
             base_branch = registration.base_branch or "main"
             try:
+                if user_registrations.get(user_id) is not registration or user_id not in user_repos:
+                    raise RuntimeError('Registration changed before publication')
                 commit_sha = await github_service.publish_fixes(user_id, base_branch, branch_name, fixes,
                                                                 commit_message, token)
             except Exception:
@@ -1631,13 +1734,14 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
                 commit_sha = None
             applied = len({fix['target_file'] for fix in fixes})
             if commit_sha:
-                # Build the branch URL
-                host, owner, repo_name = github_service._parse_repo_url(registration.repo_url)
-                branch_url = f"https://github.com/{owner}/{repo_name}/tree/{branch_name}"
-                compare_url = f"https://github.com/{owner}/{repo_name}/compare/{base_branch}...{branch_name}"
+                repo = _normalize_repo_url(registration.repo_url)
+                branch_url = compare_url = ''
+                if re.fullmatch(r'github\.com/[\w.-]+/[\w.-]+', repo):
+                    branch_url = f"https://{repo}/tree/{quote(branch_name)}"
+                    compare_url = f"https://{repo}/compare/{quote(base_branch)}...{quote(branch_name)}"
 
                 record_status('pushed', branch_url, compare_url)
-                logger.info(f"✓ Fix branch pushed: {branch_url}")
+                logger.info('Review branch pushed for %s: %s', user_id, branch_url or branch_name)
                 await manager.broadcast_dashboard({
                     "type": "fix",
                     "report_id": report_id,
@@ -1654,20 +1758,21 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
                 to_email = registration.notification_email or registration.email or cfg.email.admin_email
                 if cfg.email.enable_notifications and to_email:
                     email_service = get_email_service()
+                    links = (f'<p><a href="{compare_url}">Review changes and create PR</a></p>'
+                             f'<p><a href="{branch_url}">View branch</a></p>') if compare_url else ''
                     try:
                         await email_service.send_generic_email(
                             to_email=to_email,
-                            subject=f"AutoCure Fix Applied: {branch_name}",
+                            subject=f"AutoCure review branch published: {branch_name}",
                             html_body=f"""
-                            <h2>AutoCure Fix Applied</h2>
+                            <h2>AutoCure review branch published</h2>
                             <p>Your requested changes are ready for review.</p>
                             <ul>
-                                <li><strong>Branch:</strong> {branch_name}</li>
+                                <li><strong>Branch:</strong> {escape(branch_name)}</li>
                                 <li><strong>Commit:</strong> {commit_sha[:8]}</li>
                                 <li><strong>Files Modified:</strong> {applied}</li>
                             </ul>
-                            <p><a href="{compare_url}">Review changes and create PR</a></p>
-                            <p><a href="{branch_url}">View branch</a></p>
+                            {links}
                             """,
                         )
                     except Exception as e:
@@ -1683,17 +1788,16 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
                     "user_id": user_id,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                 })
-        except Exception as e:
-            logger.error(f"Apply-fix pipeline failed: {e}")
-            import traceback
-            traceback.print_exc()
+        except Exception:
+            logger.exception('Apply-fix pipeline failed for %s', user_id)
+
     background_tasks.add_task(_apply_and_push)
-    return {
+    return _PublicationResponse({
         "status": "queued",
         "message": f"Applying {len(fixes)} fix(es) to branch '{branch_name}'",
         "branch_name": branch_name,
         "fixes_count": len(fixes),
-    }
+    }, report_id, background_tasks)
 
 
 @app.get("/api/v1/repo/{user_id}/branches")
@@ -1712,6 +1816,26 @@ async def list_repo_branches(user_id: str):
     return {"user_id": user_id, "branches": branches}
 
 
+async def _review_changes(registration: UserRegistration, diff: dict, pr_info: PRInfo,
+                          base_ref: str, head_ref: str):
+    """Review a downloaded diff only while the service still owns this registration."""
+    uid = registration.user_id
+    if user_registrations.get(uid) is not registration:
+        return None
+    repo = user_repos.get(uid)
+    if repo and repo.local_path:
+        await get_github_service().pull_repository(uid, token=registration.repo_token)
+    else:
+        repo = await _attach_registered_checkout(registration)
+    if user_registrations.get(uid) is not registration:
+        return None
+    review = await get_ai_analyzer().review_pull_request(
+        diff, pr_info, user_id=uid, repo_path=str(repo.local_path) if repo else '',
+        base_ref=base_ref, head_ref=head_ref,
+    )
+    return review if user_registrations.get(uid) is registration else None
+
+
 def _save_review(user_id, title, repository, review, email_service):
     path = REPORTS_DIR / f'review_{uuid4().hex}.html'
     return save_html_report(
@@ -1722,12 +1846,9 @@ def _save_review(user_id, title, repository, review, email_service):
     )
 
 
-@app.post("/api/v1/review/{user_id}/branch")
+@_jobs.post("/api/v1/review/{user_id}/branch")
 async def review_branch(user_id: str, request: Request, background_tasks: BackgroundTasks):
     """Trigger a code review for a specific branch (compared against base branch)."""
-    if user_id not in user_registrations:
-        raise HTTPException(status_code=404, detail="User not found")
-
     try:
         body = await request.json()
     except Exception:
@@ -1737,28 +1858,21 @@ async def review_branch(user_id: str, request: Request, background_tasks: Backgr
     if not isinstance(branch, str) or not branch.strip():
         raise HTTPException(status_code=400, detail="'branch' is required")
 
-    registration = user_registrations[user_id]
+    registration = _job_registration(request)
     base_branch = body.get("base_branch", "") or registration.base_branch or "main"
     token = registration.access_token or registration.repo_token or ""
     if not token:
         raise HTTPException(status_code=400, detail="No GitHub token available")
 
     github_service = get_github_service()
-    ai_analyzer = get_ai_analyzer()
     email_service = get_email_service()
 
     host, owner, repo_name = github_service._parse_repo_url(registration.repo_url)
 
     async def _review_branch():
         try:
-            repo_info = user_repos.get(user_id)
-            if repo_info and repo_info.local_path:
-                await github_service.pull_repository(user_id, token=token)
-            else:
-                cloned = await github_service.clone_repository(registration)
-                if cloned:
-                    user_repos[user_id] = cloned
-                    repo_info = cloned
+            if user_registrations.get(user_id) is not registration:
+                return
 
             # Get branch diff
             diff = await github_service.get_branch_diff(owner, repo_name, branch, base_branch, token)
@@ -1777,14 +1891,9 @@ async def review_branch(user_id: str, request: Request, background_tasks: Backgr
                 repo_url=registration.repo_url,
             )
 
-            review_result = await ai_analyzer.review_pull_request(
-                diff,
-                pr_info,
-                user_id=user_id,
-                repo_path=str(repo_info.local_path) if repo_info and repo_info.local_path else "",
-                base_ref=base_branch,
-                head_ref=branch,
-            )
+            review_result = await _review_changes(registration, diff, pr_info, base_branch, branch)
+            if review_result is None:
+                return
             logger.info(f"Branch {branch} reviewed: score={review_result.overall_score}")
 
             # Save report
@@ -1797,6 +1906,8 @@ async def review_branch(user_id: str, request: Request, background_tasks: Backgr
                 await email_service.send_code_review_email(to_email=to_email, review=review_result)
 
             # Notify dashboard
+            if user_registrations.get(user_id) is not registration:
+                return
             await manager.broadcast_dashboard({
                 "type": "review_complete",
                 "message": f"[{user_id}] Branch review: {branch} (score: {review_result.overall_score})",
@@ -1822,28 +1933,22 @@ async def review_branch(user_id: str, request: Request, background_tasks: Backgr
 # REST API Endpoints - Code Review
 # ============================================================================
 
-@app.post("/api/v1/review/{user_id}/pr")
-async def review_pull_request(user_id: str, pr_info: PRInfo, background_tasks: BackgroundTasks):
+@_jobs.post("/api/v1/review/{user_id}/pr")
+async def review_pull_request(user_id: str, request: Request, pr_info: PRInfo, background_tasks: BackgroundTasks):
     """Trigger a code review for a pull request."""
-    if user_id not in user_registrations:
-        raise HTTPException(status_code=404, detail="User not found")
+    return _queue_pr_review(_job_registration(request), pr_info, background_tasks)
 
-    registration = user_registrations[user_id]
+
+def _queue_pr_review(registration: UserRegistration, pr_info: PRInfo, background_tasks: BackgroundTasks):
+    user_id = registration.user_id
     github_service = get_github_service()
-    ai_analyzer = get_ai_analyzer()
     email_service = get_email_service()
 
     async def _review():
         try:
-            repo_info = user_repos.get(user_id)
+            if user_registrations.get(user_id) is not registration:
+                return
             token = registration.access_token or registration.repo_token or ""
-            if repo_info and repo_info.local_path:
-                await github_service.pull_repository(user_id, token=token)
-            else:
-                cloned = await github_service.clone_repository(registration)
-                if cloned:
-                    user_repos[user_id] = cloned
-                    repo_info = cloned
 
             # Fetch the PR diff from GitHub
             pr_diff = await github_service.get_pr_diff(registration, pr_info.pr_number)
@@ -1852,14 +1957,10 @@ async def review_pull_request(user_id: str, pr_info: PRInfo, background_tasks: B
                 return
 
             # Run AI code review
-            review_result = await ai_analyzer.review_pull_request(
-                pr_diff,
-                pr_info,
-                user_id=user_id,
-                repo_path=str(repo_info.local_path) if repo_info and repo_info.local_path else "",
-                base_ref=pr_info.target_branch,
-                head_ref=pr_info.source_branch,
-            )
+            review_result = await _review_changes(registration, pr_diff, pr_info,
+                                                  pr_info.target_branch, pr_info.source_branch)
+            if review_result is None:
+                return
             logger.info(f"PR #{pr_info.pr_number} reviewed: score={review_result.overall_score}")
             try:
                 host, owner, repo_name = github_service._parse_repo_url(registration.repo_url)
@@ -1883,6 +1984,8 @@ async def review_pull_request(user_id: str, pr_info: PRInfo, background_tasks: B
             except Exception as cmt_err:
                 logger.warning(f"Failed to post PR comment: {cmt_err}")
 
+            if user_registrations.get(user_id) is not registration:
+                return
             report_id = _save_review(user_id, f'PR Review: #{pr_info.pr_number}', registration.repo_url,
                                      review_result, email_service)
             # Send review email
@@ -1896,6 +1999,8 @@ async def review_pull_request(user_id: str, pr_info: PRInfo, background_tasks: B
                 logger.info(f"Review email sent to {to_email}")
 
             # Notify via WebSocket
+            if user_registrations.get(user_id) is not registration:
+                return
             await manager.send_message(user_id, WebSocketMessage(
                 type="review_complete",
                 user_id=user_id,
@@ -1919,6 +2024,9 @@ async def review_pull_request(user_id: str, pr_info: PRInfo, background_tasks: B
         "message": f"Code review started for PR #{pr_info.pr_number}",
         "pr_number": pr_info.pr_number,
     }
+
+
+app.include_router(_jobs)
 
 
 def _normalize_repo_url(url: str) -> str:
@@ -2063,24 +2171,15 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
         if target_user and commits:
             registration = user_registrations[target_user]
             github_service = get_github_service()
-            ai_analyzer = get_ai_analyzer()
             email_service = get_email_service()
             logger.info(f"Webhook push: matched user '{target_user}', {len(commits)} commit(s), ref={ref}")
 
             async def _review_commit():
                 try:
-                    # 1. Pull latest code
-                    repo_info = user_repos.get(target_user)
-                    if repo_info and repo_info.local_path:
-                        await github_service.pull_repository(target_user, token=registration.repo_token)
-                    else:
-                        result = await github_service.clone_repository(registration)
-                        if result:
-                            user_repos[target_user] = result
-                            repo_info = result
-                            logger.info(f"Webhook: cloned repo for {target_user}")
+                    if user_registrations.get(target_user) is not registration:
+                        return
 
-                    # 2. Get diff for the latest commit
+                    # Get diff for the latest commit
                     latest_commit = commits[-1]  # Most recent commit in the push
                     commit_sha = latest_commit.get("id", "")
                     commit_msg = latest_commit.get("message", "")
@@ -2113,7 +2212,7 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
                         logger.warning(f"Webhook: could not fetch commit diff for {commit_sha[:8]}")
                         return
 
-                    # 3. Build a PRInfo-like object for the AI review
+                    # Build a PRInfo-like object for the AI review
                     branch = ref.replace("refs/heads/", "") if ref.startswith("refs/heads/") else ref
                     pr_info = PRInfo(
                         pr_id=commit_sha[:8],
@@ -2126,20 +2225,13 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
                         repo_url=repo_url,
                     )
 
-                    # 4. Run AI code review on the commit
-                    logger.info(f"Webhook: sending commit diff to AI analyzer ({len(commit_diff.get('files', []))} files changed)...")
-                    review_result = await ai_analyzer.review_pull_request(
-                        commit_diff,
-                        pr_info,
-                        user_id=target_user,
-                        repo_path=str(repo_info.local_path) if repo_info and repo_info.local_path else "",
-                        base_ref=before_sha,
-                        head_ref=commit_sha,
-                    )
+                    review_result = await _review_changes(registration, commit_diff, pr_info, before_sha, commit_sha)
+                    if review_result is None:
+                        return
                     logger.info(f"Webhook: commit {commit_sha[:8]} reviewed, score={review_result.overall_score}, "
                                 f"comments={len(review_result.comments)}, assessment={review_result.overall_assessment}")
 
-                    # 5. Post or reuse commit review comment (dedupe by marker)
+                    # Post or reuse commit review comment (dedupe by marker)
                     try:
                         marker = _review_comment_marker("commit", commit_sha)
                         commit_comment = _build_github_review_markdown(
@@ -2161,11 +2253,12 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
                     except Exception as cmt_err:
                         logger.warning(f"Webhook: failed to post commit comment: {cmt_err}")
 
-                    # 6. Save review report to report store
+                    if user_registrations.get(target_user) is not registration:
+                        return
                     report_id = _save_review(target_user, f'Code Review: {commit_msg[:60]}',
                                              f'{owner}/{repo_name}', review_result, email_service)
 
-                    # 7. Send review email
+                    # Send review email
                     cfg = get_config()
                     to_email = registration.notification_email or registration.email or cfg.email.admin_email
                     if cfg.email.enable_notifications and to_email:
@@ -2175,7 +2268,8 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
                         )
                         logger.info(f"Webhook: commit review email sent to {to_email}")
 
-                    # 8. Notify via WebSocket
+                    if user_registrations.get(target_user) is not registration:
+                        return
                     await manager.broadcast_dashboard({
                         "type": "review_complete",
                         "message": f"[{target_user}] Commit review: {commit_msg[:80]} (score: {review_result.overall_score})",
@@ -2217,7 +2311,7 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
                 repo_url=repo_url,
             )
             # Trigger auto-review
-            await review_pull_request(target_user, pr_info, background_tasks)
+            _queue_pr_review(user_registrations[target_user], pr_info, background_tasks)
             logger.info(f"Webhook: auto-review queued for PR #{pr_info.pr_number} ({target_user})")
 
     return {"status": "received"}
@@ -2584,7 +2678,7 @@ async def dashboard_summary(request: Request):
 
 
 # ============================================================================
-# REST API Endpoints - Reports (SQLite-backed HTML report store)
+# REST API Endpoints - Reports
 # ============================================================================
 
 @app.get("/api/v1/reports")
@@ -2624,6 +2718,7 @@ async def list_reports(
                 "branch_url": getattr(r, 'branch_url', ''),
                 "compare_url": getattr(r, 'compare_url', ''),
                 "fix_status": getattr(r, 'fix_status', 'pending'),
+                "publishing": r.report_id in _publishing_reports,
             }
             for r in reports
         ],
@@ -2647,13 +2742,6 @@ async def get_report_meta(report_id: str):
     rec = store.get(report_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Report not found")
-    # Parse proposals_json back to a list
-    proposals = []
-    if rec.proposals_json:
-        try:
-            proposals = json.loads(rec.proposals_json)
-        except json.JSONDecodeError:
-            proposals = []
     return {
         "report_id": rec.report_id,
         "user_id": rec.user_id,
@@ -2666,11 +2754,13 @@ async def get_report_meta(report_id: str):
         "file_name": rec.file_name,
         "report_type": rec.report_type,
         "fix_status": rec.fix_status,
+        "publishing": report_id in _publishing_reports,
+        "publication_blocker": _publication_blocker(rec),
         "branch_name": rec.branch_name,
         "compare_url": rec.compare_url,
         "branch_url": rec.branch_url,
         "proposals_count": rec.proposals_count,
-        "proposals": proposals,
+        "proposals": _stored_proposals(rec),
         "created_at": rec.created_at,
         "view_url": f"/api/v1/reports/{rec.report_id}/view",
     }
@@ -2683,13 +2773,7 @@ async def get_report_proposals(report_id: str):
     rec = store.get(report_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Report not found")
-    proposals = []
-    if rec.proposals_json:
-        try:
-            proposals = json.loads(rec.proposals_json)
-        except json.JSONDecodeError:
-            proposals = []
-    return {"report_id": report_id, "user_id": rec.user_id, "proposals": proposals}
+    return {"report_id": report_id, "user_id": rec.user_id, "proposals": _stored_proposals(rec)}
 
 
 @app.get("/api/v1/reports/{report_id}/view")
@@ -2711,6 +2795,8 @@ async def view_report(report_id: str):
 @app.delete("/api/v1/reports/{report_id}")
 async def delete_report(report_id: str):
     """Delete a report (metadata + file)."""
+    if report_id in _publishing_reports:
+        raise HTTPException(status_code=409, detail='Wait for the review branch push to finish before deleting this report.')
     store = get_report_store()
     rec = store.get(report_id)
     if not rec:
@@ -2718,9 +2804,9 @@ async def delete_report(report_id: str):
 
     try:
         if not store.delete_with_file(report_id):
-            raise HTTPException(status_code=409, detail='Report was not deleted')
+            raise HTTPException(status_code=409, detail='Could not delete this report. Refresh the list and try again.')
     except OSError as exc:
-        raise HTTPException(status_code=503, detail='Report file unavailable') from exc
+        raise HTTPException(status_code=503, detail='Report file unavailable. Check file access and try again.') from exc
     return {"status": "deleted", "report_id": report_id}
 
 

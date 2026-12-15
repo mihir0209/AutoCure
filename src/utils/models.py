@@ -59,7 +59,7 @@ class UserRegistration(BaseModel):
     user_id: str
     email: str = ""
     repo_url: str = ""
-    repo_token: str = ""  # Read-only access token
+    repo_token: str = ""  # Read access for cloning, write access for publishing review branches
     access_token: str = ""  # Alias for repo_token
     base_branch: str = "main"
     notification_email: Optional[str] = None

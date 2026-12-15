@@ -43,6 +43,7 @@ class ReportRecord:
     branch_url: str = ""
     compare_url: str = ""
     fix_status: str = "pending"
+    publication_target: str = ""
 
 
 class PgReportStore:
@@ -84,6 +85,7 @@ class PgReportStore:
                         fix_status TEXT NOT NULL DEFAULT 'pending'
                     )
                 """)
+                cur.execute(f"ALTER TABLE {_TABLE} ADD COLUMN IF NOT EXISTS publication_target TEXT NOT NULL DEFAULT ''")
                 cur.execute(f"CREATE INDEX IF NOT EXISTS idx_sr_user ON {_TABLE}(user_id)")
                 cur.execute(f"CREATE INDEX IF NOT EXISTS idx_sr_type ON {_TABLE}(report_type)")
                 cur.execute(f"CREATE INDEX IF NOT EXISTS idx_sr_created ON {_TABLE}(created_at DESC)")
@@ -130,6 +132,7 @@ class PgReportStore:
         line_number: int = 0,
         proposals_count: int = 0,
         proposals_json: str = "",
+        publication_target: str = "",
     ) -> str:
         report_id = uuid.uuid4().hex[:12]
         now = datetime.now(timezone.utc).isoformat()
@@ -140,12 +143,12 @@ class PgReportStore:
                         (report_id, user_id, error_type, severity, confidence,
                          root_cause, source_file, line_number,
                          file_path, file_name, report_type, proposals_count,
-                         proposals_json, created_at)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                         proposals_json, created_at, publication_target)
+                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (report_id, user_id, error_type, severity, self._norm_conf(confidence),
                      root_cause[:500], source_file, int(line_number or 0),
                      file_path, file_name, report_type, proposals_count,
-                     proposals_json, now),
+                     proposals_json, now, publication_target),
                 )
         logger.info(f"Report indexed (PG): {report_id} ({report_type})")
         return report_id

@@ -2,15 +2,18 @@
 import asyncio
 import json
 import socket
+import sqlite3
 import struct
 import sys
 import threading
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 from urllib.parse import urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
 
 from conftest import make_log, serve_app
 from database.report_store import ReportStore, get_report_store, save_html_report
@@ -56,7 +59,7 @@ def test_registration_survives_restart_and_store_failures(offline_server):
         with patch.object(store, 'save_registration', side_effect=OSError('disk full')):
             assert http.post('/api/v1/register', json=REG).status_code == 503
         assert 'lifecycle' not in main.user_registrations and 'lifecycle' not in main._registration_owners
-        github.clone_repository.assert_not_awaited()
+        github.prepare_checkout.assert_not_awaited()
         registered = http.post('/api/v1/register', json=REG)
         assert registered.json()['websocket_url'] == 'wss://testserver:8123/ws/logs/lifecycle'
         assert http.post('/api/v1/register', json=REG).status_code == 409
@@ -77,6 +80,18 @@ def test_registration_survives_restart_and_store_failures(offline_server):
         assert store.get_registration('lifecycle') is None
         assert 'lifecycle' not in main._registration_owners and 'lifecycle' not in main.user_repos
         assert http.get('/api/v1/user/lifecycle').status_code == 404
+
+
+def test_blank_repository_or_base_is_rejected_before_cloning(offline_server):
+    main, github, _ = offline_server
+    with TestClient(main.app) as http:
+        github.reset_mock()
+        for field in ('repo_url', 'base_branch'):
+            for value in ('', '  '):
+                reg = dict(REG, user_id='blank-target', **{field: value})
+                assert http.post('/api/v1/register', json=reg).status_code == 400
+        assert get_token_store().get_registration('blank-target') is None
+        github.prepare_checkout.assert_not_awaited()
 
 
 def test_exception_context_isolated_by_service_and_flag():
@@ -152,6 +167,119 @@ def test_manual_analysis_filters_replays_and_noise_before_limiting(offline_serve
         assert [call.args[1].message for call in analyze.await_args_list] == list('12345')
 
 
+async def test_queued_and_inflight_analyses_stay_with_original_registration(offline_server):
+    main, _, _ = offline_server
+    user_id = 'reassigned'
+    reg = dict(REG, user_id=user_id)
+    analyzer = main.get_ai_analyzer()
+    original = analyzer.analyze_error
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def pause_analysis(**kwargs):
+        started.set()
+        await asyncio.wait_for(release.wait(), timeout=5)
+        return await original(**kwargs)
+
+    async with main.app.router.lifespan_context(main.app), AsyncClient(
+        transport=ASGITransport(app=main.app), base_url='http://testserver'
+    ) as http:
+        assert (await http.post('/api/v1/register', json=reg)).is_success
+        for _ in range(2):
+            main.manager.add_log(user_id, LogEntry(**make_log('ERROR', 'IndexError: empty', 'processor.py', 2)))
+        with patch.object(analyzer, 'analyze_error', side_effect=pause_analysis) as analyze:
+            pending = asyncio.create_task(http.post(f'/api/v1/analyze/{user_id}'))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                assert (await http.delete(f'/api/v1/user/{user_id}')).is_success
+                replacement = dict(reg, repo_url='https://github.com/example/replacement')
+                assert (await http.post('/api/v1/register', json=replacement)).is_success
+            finally:
+                release.set()
+                assert (await pending).json()['error_count'] == 2
+            assert get_report_store().count(user_id=user_id) == 0
+            analyze.assert_awaited_once()
+
+
+@pytest.mark.parametrize(('endpoint', 'payload'), [
+    ('/api/v1/fix/apply/slow-request', {'fixes': [
+        dict(target_file='processor.py', original_code='return items[index]', suggested_code='return None'),
+    ]}),
+    ('/api/v1/review/slow-request/branch', {'branch': 'example'}),
+    ('/api/v1/review/slow-request/pr', {
+        'pr_number': 17, 'pr_id': '17', 'title': 'Demo', 'source_branch': 'example',
+        'target_branch': 'main', 'author': 'local',
+    }),
+])
+async def test_replacement_during_request_cannot_receive_submitted_changes(offline_server, endpoint, payload):
+    main, github, _ = offline_server
+    reg = dict(REG, user_id='slow-request')
+    async with main.app.router.lifespan_context(main.app), AsyncClient(
+        transport=ASGITransport(app=main.app), base_url='http://testserver'
+    ) as http:
+        assert (await http.post('/api/v1/register', json=reg)).is_success
+
+        async def delayed_body():
+            yield b'{'
+            assert (await http.delete('/api/v1/user/slow-request')).is_success
+            replacement = dict(reg, repo_url='https://github.com/example/replacement')
+            assert (await http.post('/api/v1/register', json=replacement)).is_success
+            yield json.dumps(payload).encode()[1:]
+
+        github.reset_mock()
+        response = await http.post(endpoint, content=delayed_body(), headers={'Content-Type': 'application/json'})
+        assert response.status_code == 409
+        github.publish_fixes.assert_not_awaited()
+        github.get_branch_diff.assert_not_awaited()
+        github.get_pr_diff.assert_not_awaited()
+        assert (await http.delete('/api/v1/user/slow-request')).is_success
+
+
+async def test_manual_analysis_does_not_pick_up_logs_from_replacement(offline_server):
+    main, _, _ = offline_server
+    user_id = 'delayed-analysis'
+    reg = dict(REG, user_id=user_id)
+    async with main.app.router.lifespan_context(main.app), AsyncClient(
+        transport=ASGITransport(app=main.app), base_url='http://testserver'
+    ) as http:
+        assert (await http.post('/api/v1/register', json=reg)).is_success
+
+        async def delayed_rate_check(*args, **kwargs):
+            assert (await http.delete(f'/api/v1/user/{user_id}')).is_success
+            assert (await http.post('/api/v1/register', json=reg)).is_success
+            main.manager.add_log(user_id, LogEntry(level='ERROR', message='new registration'))
+            return True, 1
+
+        with (patch('utils.cache.check_rate', side_effect=delayed_rate_check),
+              patch.object(main, 'analyze_error') as analyze):
+            response = await http.post(f'/api/v1/analyze/{user_id}')
+            assert response.status_code == 409
+            analyze.assert_not_awaited()
+
+
+async def test_replaced_registration_discards_unfinished_review(offline_server):
+    main, github, _ = offline_server
+    reg = dict(REG, user_id='reviewing')
+    async with main.app.router.lifespan_context(main.app), AsyncClient(
+        transport=ASGITransport(app=main.app), base_url='http://testserver'
+    ) as http:
+        assert (await http.post('/api/v1/register', json=reg)).is_success
+
+        async def delayed_diff(*args):
+            assert (await http.delete('/api/v1/user/reviewing')).is_success
+            assert (await http.post('/api/v1/register', json=reg)).is_success
+            return {'files': [], 'author': 'fixture', 'patch': 'example'}
+
+        with (patch.object(github, 'get_pr_diff', side_effect=delayed_diff) as diff,
+              patch.object(github, 'post_pr_comment', return_value={'ok': True}) as comment):
+            result = await http.post('/api/v1/review/reviewing/pr', json={
+                'pr_number': 17, 'pr_id': '17', 'title': 'Demo', 'source_branch': 'example',
+                'target_branch': 'main', 'author': 'local'})
+            assert result.json()['status'] == 'queued'
+            diff.assert_awaited_once()
+            comment.assert_not_awaited()
+        assert get_report_store().count(user_id='reviewing') == 0
+
+
 def test_shutdown_cancels_inflight_analysis(offline_server):
     main, _, _ = offline_server
     running, stopped = threading.Event(), threading.Event()
@@ -200,6 +328,135 @@ def test_report_index_failure_collision_and_pagination(offline_server, tmp_path)
         assert not path.exists() and not store.get(rid)
 
 
+def save_proposal(tmp_path, user_id, target):
+    return save_html_report(
+        tmp_path / 'changes.html', 'review', user_id=user_id, proposals_count=1,
+        publication_target=target,
+        proposals_json=json.dumps([dict(target_file='processor.py', original_code='return items[index]',
+                                        suggested_code='return None')]),
+    )
+
+
+def test_legacy_reports_remain_readable_and_require_fresh_analysis(offline_server, tmp_path):
+    from database import report_store
+
+    main, github, _ = offline_server
+    db = tmp_path / 'legacy.db'
+    html = tmp_path / 'legacy.html'
+    html.write_text('Original report', encoding='utf-8')
+    edits = [dict(target_file='processor.py', original_code='return items[index]', suggested_code='return None')]
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute('''CREATE TABLE reports (
+            report_id TEXT PRIMARY KEY, user_id TEXT, error_type TEXT, severity TEXT, confidence REAL,
+            root_cause TEXT, source_file TEXT, line_number INTEGER, file_path TEXT, file_name TEXT,
+            report_type TEXT, proposals_count INTEGER, proposals_json TEXT, created_at TEXT,
+            branch_name TEXT, branch_url TEXT, compare_url TEXT, fix_status TEXT)''')
+        conn.execute('''INSERT INTO reports VALUES (
+            'legacy', 'migrated', 'IndexError', 'high', 0.95, 'Empty list', 'processor.py', 2,
+            ?, ?, 'analysis', 1, ?, '2026-01-02', 'review/old', '', '', 'failed')''',
+            (str(html), html.name, json.dumps(edits)))
+        conn.commit()
+
+    with patch.object(report_store, '_store', ReportStore(db)), TestClient(main.app) as http:
+        assert http.post('/api/v1/register', json=dict(REG, user_id='migrated')).is_success
+        old = http.get('/api/v1/reports/legacy').json()
+        assert old['proposals'] == edits and old['branch_name'] == 'review/old'
+        assert http.get(old['view_url']).text == 'Original report'
+        assert 'Analyze the error again' in old['publication_blocker']
+        github.reset_mock()
+        endpoint = '/api/v1/fix/apply/migrated'
+        denied = http.post(endpoint, json={'report_id': 'legacy'})
+        assert denied.status_code == 409 and denied.json()['detail'] == old['publication_blocker']
+        github.publish_fixes.assert_not_awaited()
+
+        with http.websocket_connect('/ws/logs/migrated') as ws:
+            ws.send_json(make_log('ERROR', 'IndexError: list index out of range', 'processor.py', 2))
+            assert ws.receive_json()['type'] == 'error_received'
+            fresh = ws.receive_json()['payload']['report_id']
+        assert not http.get(f'/api/v1/reports/{fresh}').json()['publication_blocker']
+        assert http.post(endpoint, json={'report_id': fresh}).is_success
+        github.publish_fixes.assert_awaited_once()
+        assert http.delete('/api/v1/user/migrated').is_success
+
+    reopened = ReportStore(db)
+    assert reopened.get('legacy').fix_status == 'failed' and not reopened.get('legacy').publication_target
+    assert reopened.get(fresh).fix_status == 'pushed' and reopened.get(fresh).publication_target
+
+
+async def test_concurrent_publication_cannot_overwrite_the_successful_branch(offline_server, tmp_path):
+    main, github, _ = offline_server
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def publish(user_id, base, branch, *args):
+        if branch != 'review/first':
+            return None
+        started.set()
+        await asyncio.wait_for(release.wait(), timeout=5)
+        return 'abc123'
+
+    async with main.app.router.lifespan_context(main.app), AsyncClient(
+        transport=ASGITransport(app=main.app), base_url='http://testserver'
+    ) as http:
+        assert (await http.post('/api/v1/register', json=dict(REG, user_id='concurrent'))).is_success
+        report_id = save_proposal(tmp_path, 'concurrent', main._publication_target(main.user_registrations['concurrent']))
+        with patch.object(github, 'publish_fixes', side_effect=publish) as push:
+            first = asyncio.create_task(http.post('/api/v1/fix/apply/concurrent',
+                                                  json=dict(report_id=report_id, branch_name='review/first')))
+            try:
+                await asyncio.wait_for(started.wait(), timeout=5)
+                report = (await http.get(f'/api/v1/reports/{report_id}')).json()
+                listing = (await http.get('/api/v1/reports?user_id=concurrent')).json()
+                assert report['publishing'] and listing['reports'][0]['publishing']
+                second = await http.post('/api/v1/repo/concurrent/apply-fix',
+                                         json=dict(report_id=report_id, branch_name='review/second'))
+                deletion = await http.delete(f'/api/v1/reports/{report_id}')
+            finally:
+                release.set()
+                result = await first
+            assert result.json()['status'] == 'queued'
+            assert second.status_code == deletion.status_code == 409
+            push.assert_awaited_once()
+        record = get_report_store().get(report_id)
+        assert (record.fix_status, record.branch_name) == ('pushed', 'review/first')
+        assert not (await http.get(f'/api/v1/reports/{report_id}')).json()['publishing']
+        assert (await http.delete(f'/api/v1/reports/{report_id}')).is_success
+
+
+@pytest.mark.parametrize('phase', ['response', 'publication'])
+async def test_interrupted_publication_allows_retry(offline_server, tmp_path, phase):
+    main, github, _ = offline_server
+    user_id = f'interrupted-{phase}'
+    endpoint = f'/api/v1/fix/apply/{user_id}'
+
+    async def interrupted_send(scope, receive, send):
+        async def disconnect(message):
+            if message['type'] == 'http.response.body':
+                raise ConnectionResetError('Client disconnected')
+            await send(message)
+
+        await main.app(scope, receive, disconnect)
+
+    async with main.app.router.lifespan_context(main.app), AsyncClient(
+        transport=ASGITransport(app=main.app), base_url='http://testserver'
+    ) as http:
+        assert (await http.post('/api/v1/register', json=dict(REG, user_id=user_id))).is_success
+        report_id = save_proposal(tmp_path, user_id, main._publication_target(main.user_registrations[user_id]))
+        payload = {'report_id': report_id}
+        with patch.object(github, 'publish_fixes', side_effect=asyncio.CancelledError) as push:
+            if phase == 'response':
+                async with AsyncClient(transport=ASGITransport(app=interrupted_send), base_url=http.base_url) as abort:
+                    with pytest.raises(ConnectionResetError):
+                        await abort.post(endpoint, json=payload)
+                push.assert_not_awaited()
+            else:
+                with pytest.raises(asyncio.CancelledError):
+                    await http.post(endpoint, json=payload)
+                push.assert_awaited_once()
+        assert not (await http.get(f'/api/v1/reports/{report_id}')).json()['publishing']
+        assert (await http.post(endpoint, json=payload)).is_success
+        assert get_report_store().get(report_id).fix_status == 'pushed'
+
+
 def test_reviews_produce_retrievable_reports(offline_server):
     main, github, _ = offline_server
     diff = {'files': [], 'author': 'fixture', 'patch': 'example'}
@@ -214,15 +471,21 @@ def test_reviews_produce_retrievable_reports(offline_server):
         assert http.post('/api/v1/review/review/pr', json={
             'pr_number': 17, 'pr_id': '17', 'title': 'Demo', 'source_branch': 'example',
             'target_branch': 'main', 'author': 'local'}).json()['status'] == 'queued'
+        webhook = http.post('/api/v1/webhook/github', headers={'X-GitHub-Event': 'pull_request'}, json={
+            'action': 'opened', 'repository': {'html_url': 'https://github.com/test/review'},
+            'pull_request': {'id': 18, 'number': 18, 'title': 'Webhook', 'head': {'ref': 'feature'},
+                             'base': {'ref': 'main'}, 'user': {'login': 'local'}}})
+        assert webhook.json()['status'] == 'received'
         push = http.post('/api/v1/webhook/github', headers={'X-GitHub-Event': 'push'}, json={
             'repository': {'html_url': 'https://github.com/test/review.git'}, 'ref': 'refs/heads/main',
             'commits': [{'id': 'a' * 40, 'message': 'local change'}]})
         assert push.json()['matched_user'] == 'review'
         reports = http.get('/api/v1/reports?user_id=review&report_type=review').json()['reports']
-        assert {r['error_type'] for r in reports} == {'Branch Review: feature/demo', 'PR Review: #17',
-                                                    'Code Review: local change'}
+        assert {r['error_type'] for r in reports} == {
+            'Branch Review: feature/demo', 'PR Review: #17', 'PR Review: #18', 'Code Review: local change',
+        }
         for record in reports:
             assert record['proposals_count'] == 0
             assert 'Mock' in http.get(record['view_url']).text
-        github.post_pr_comment.assert_awaited_once()
+        assert [call.kwargs['pr_number'] for call in github.post_pr_comment.await_args_list] == [17, 18]
         github.post_commit_comment.assert_awaited_once()
