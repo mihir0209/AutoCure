@@ -77,7 +77,7 @@ def offline_server(tmp_path_factory):
 
 
 @contextmanager
-def serve_app(app):
+def serve_app(app, *, loop='auto'):
     """Bind an ephemeral loopback socket and signal when ASGI startup has completed."""
     import uvicorn
     ready = threading.Event()
@@ -90,7 +90,7 @@ def serve_app(app):
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
-        server = Server(uvicorn.Config(app, log_config=None, access_log=False))
+        server = Server(uvicorn.Config(app, loop=loop, log_config=None, access_log=False))
         thread = threading.Thread(target=server.run, kwargs={'sockets': [sock]}, daemon=True)
         thread.start()
         try:
@@ -105,7 +105,7 @@ def serve_app(app):
 @pytest.fixture(scope='module')
 def live_server(offline_server):
     main, _, _ = offline_server
-    with serve_app(main.app) as address:
+    with serve_app(main.app, loop=main.SERVER_LOOP) as address:
         yield address
 
 

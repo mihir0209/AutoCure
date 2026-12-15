@@ -2,7 +2,7 @@
 
 # Web Framework
 fastapi>=0.109.0
-uvicorn[standard]>=0.27.0
+uvicorn[standard]>=0.36.0
 
 # Template engine & form parsing (for HTML dashboard)
 jinja2>=3.1.0

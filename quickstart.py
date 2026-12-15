@@ -43,6 +43,10 @@ def check_prerequisites():
     missing = [module for module in modules if find_spec(module) is None]
     if missing:
         issues.append('Missing modules: ' + ', '.join(missing) + '. Run python -m pip install -r requirements.txt')
+    if sys.platform == 'win32' and 'uvicorn' not in missing:
+        from uvicorn import Config
+        if not hasattr(Config, 'get_loop_factory'):
+            issues.append('Windows requires Uvicorn 0.36 or newer. Run python -m pip install -r requirements.txt')
     for issue in issues:
         print(issue, file=sys.stderr)
     return not issues

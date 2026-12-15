@@ -2744,6 +2744,11 @@ app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 # Entry Point
 # ============================================================================
 
+# On Windows a reset connection can strand a Proactor transport in
+# Server.wait_closed(). Scope the selector to this Uvicorn server.
+SERVER_LOOP = 'asyncio:SelectorEventLoop' if sys.platform == 'win32' else 'auto'
+
+
 def main():
     """Entry point for the server."""
     try:
@@ -2768,6 +2773,7 @@ def main():
         'main:app' if reload else app,
         host=config.server.host,
         port=config.server.port,
+        loop=SERVER_LOOP,
         reload=reload,
         reload_dirs=[str(Path(__file__).parent)] if reload else None,
         log_level="info",

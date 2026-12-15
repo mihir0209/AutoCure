@@ -1,14 +1,18 @@
 """Exercise application state through ASGI lifespans and isolated SQLite stores."""
 import asyncio
 import json
+import socket
+import struct
+import sys
 import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
+from urllib.parse import urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
 
-from conftest import make_log
+from conftest import make_log, serve_app
 from database.report_store import ReportStore, get_report_store, save_html_report
 from database.token_store import get_token_store
 from services.log_analyzer import LogAnalyzer
@@ -27,6 +31,20 @@ def test_entry_points_and_factories_share_state():
     assert main_new.app is main.app and main_new.manager is main.manager
     assert main.get_github_service() is github_service.get_github_service()
     assert main.get_ai_analyzer() is ai_analyzer.get_ai_analyzer()
+
+
+def test_server_shuts_down_after_clients_reset_keepalive_sockets(offline_server):
+    main, _, _ = offline_server
+    # A browser can abort a keep-alive connection when navigating away. On
+    # Windows the old server loop could hang in wait_closed() after this.
+    linger = struct.pack('HH' if sys.platform == 'win32' else 'ii', 1, 0)
+    with serve_app(main.app, loop=main.SERVER_LOOP) as address:
+        url = urlsplit(address)
+        for _ in range(3):
+            with socket.create_connection((url.hostname, url.port), timeout=5) as client:
+                client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, linger)
+                client.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                assert client.recv(1024).startswith(b'HTTP/1.1 200')
 
 
 def test_registration_survives_restart_and_store_failures(offline_server):
