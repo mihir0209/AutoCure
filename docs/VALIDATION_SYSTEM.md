@@ -54,6 +54,14 @@ The default and `--check` restore the original source after testing a candidate.
 
 ## Verification scope
 
+For pinned setup and an aggregate result, follow the [development guide](DEVELOPMENT.md)
+and run `python scripts/verify.py --suite all` in the Python 3.12 environment.
+The runner uses fixed pytest settings, loopback proxy bypass and a new artifact
+directory per run. Its JSON summary distinguishes failures and incomplete runs
+from passes. `--suite healing` uses a separate minimal Python 3.14 environment;
+it is not full-application coverage. See [phase status](development/STATUS.md)
+for fresh results and unexecuted platform gates.
+
 After [installing the dependencies](../README.md#start-locally), run these focused checks from the project root. The [full suite](../README.md#run-the-tests) also covers the AST pipeline, load tests and standalone modules.
 
 ```sh

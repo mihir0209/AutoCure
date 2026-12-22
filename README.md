@@ -95,10 +95,18 @@ The default and `--check` try the candidate and restore the source. Only `--appl
 
 ## Run the tests
 
+For repeatable verification, use Python 3.12 and Node 24 in an isolated
+environment:
+
 ```sh
-python -m pytest -q
+python -m pip install -r requirements.txt -c requirements/py312.txt
 npm ci
-npm test
+python scripts/verify.py --suite all
 ```
+
+Each run writes separate logs, pytest XML and a JSON summary under
+`test-results/verification/`. Direct `python -m pytest -q` and `npm test` remain
+available. See the [development guide](docs/DEVELOPMENT.md) for the minimal
+Python 3.14 healing lane, CI configuration and evidence handling.
 
 The Python tests start their own loopback servers and use temporary application data. Git publication tests use local file remotes. The Node suite exercises the WebSocket client and logging adapter. See [validation and verification coverage](docs/VALIDATION_SYSTEM.md) for focused commands, confidence scoring and external integration limits.
