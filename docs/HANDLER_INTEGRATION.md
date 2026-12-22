@@ -6,6 +6,12 @@ Use one active connection per service ID. A second connection replaces the first
 
 The logging adapters read `AUTOCURE_WS_URL` and `AUTOCURE_SERVICE` from the process environment. Set them before startup or pass the values in code. The adapters do not load `.env` files themselves. The bundled [demo launcher](../README.md#run-the-demos) uses its own URL settings.
 
+To exercise all seven paths against a temporary AutoCure server, follow the
+[integration setup](DEVELOPMENT.md#opt-in-integration-checks) and run
+`python scripts/verify_integration.py clients`. The check expects a stored
+analysis for every sender. JavaScript errors can produce a report with no
+suggested change in mock mode.
+
 ## Python logging
 
 Install `python -m pip install "websockets>=12"`. Copy [autocure_handler.py](../src/websocket_client/autocure_handler.py) and [python_client.py](../src/websocket_client/python_client.py) into the same directory on your import path. The examples use those files as top-level modules. Inside this repository, import them from `src.websocket_client`.

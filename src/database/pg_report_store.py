@@ -85,7 +85,15 @@ class PgReportStore:
                         fix_status TEXT NOT NULL DEFAULT 'pending'
                     )
                 """)
-                cur.execute(f"ALTER TABLE {_TABLE} ADD COLUMN IF NOT EXISTS publication_target TEXT NOT NULL DEFAULT ''")
+                cur.execute(f"""
+                    ALTER TABLE {_TABLE}
+                        ADD COLUMN IF NOT EXISTS proposals_json TEXT NOT NULL DEFAULT '',
+                        ADD COLUMN IF NOT EXISTS branch_name TEXT NOT NULL DEFAULT '',
+                        ADD COLUMN IF NOT EXISTS branch_url TEXT NOT NULL DEFAULT '',
+                        ADD COLUMN IF NOT EXISTS compare_url TEXT NOT NULL DEFAULT '',
+                        ADD COLUMN IF NOT EXISTS fix_status TEXT NOT NULL DEFAULT 'pending',
+                        ADD COLUMN IF NOT EXISTS publication_target TEXT NOT NULL DEFAULT ''
+                """)
                 cur.execute(f"CREATE INDEX IF NOT EXISTS idx_sr_user ON {_TABLE}(user_id)")
                 cur.execute(f"CREATE INDEX IF NOT EXISTS idx_sr_type ON {_TABLE}(report_type)")
                 cur.execute(f"CREATE INDEX IF NOT EXISTS idx_sr_created ON {_TABLE}(created_at DESC)")

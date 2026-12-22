@@ -122,6 +122,77 @@ container startup, provider responses, SMTP delivery, hosted publication,
 browser interaction or physical-device behavior. Those need their own explicit
 integration scenarios. Do not add real secrets to make an offline job pass.
 
+## Opt-in integration checks
+
+Use a separate Python 3.12 environment with the [full requirements](#full-application-lane)
+and Git on PATH. Other Python versions record a blocked result before any worker
+starts. The `sqlite` lane requires no installed database server:
+
+```sh
+python scripts/verify_integration.py sqlite
+```
+
+It upgrades sample legacy data, then starts a real one-worker server against
+empty storage and registers a disposable repository. A Python exception should
+produce a reviewable report. Two server restarts check persistence before and
+after explicit publication to a temporary bare file remote. The `postgres`
+lane repeats those checks using PostgreSQL. The `redis` lane exercises a real
+cache, its outage and its recovery. Supply trusted executables, **never an
+existing service, credentials or data directory**:
+
+```sh
+python scripts/verify_integration.py postgres --pg-bin /path/to/postgresql/16/bin
+python scripts/verify_integration.py redis --redis-server /path/to/redis-server
+```
+
+The PostgreSQL directory must contain `initdb`, `postgres` and `pg_ctl` plus
+their normal installation resources. Use PostgreSQL 16 and Redis 7.4. Run as
+a normal user on a trusted single-user host. The checks start and stop private
+instances on ephemeral loopback ports and discard their work directories on
+success. They do not download tools or use Docker. The application uses mock AI,
+disabled email and scheduled pulls, and Git file transport only.
+
+For the [seven sender examples](HANDLER_INTEGRATION.md), use Node 24 and install
+both locks from the repository root. Avoid a separate installation under
+`src/websocket_client`, which could mask the tested root `ws` version.
+
+```sh
+npm ci
+npm ci --prefix integration
+python scripts/verify_integration.py clients
+```
+
+For dashboard automation, add the pinned browser packages to the full integration
+environment. Install the matching Chromium headless shell into a dedicated
+directory. The cache path passed to the runner must match the installation:
+
+```sh
+python -m pip install -r requirements/browser.txt
+export PLAYWRIGHT_BROWSERS_PATH="$PWD/test-results/playwright"
+python -m playwright install --only-shell chromium
+python scripts/verify_integration.py browser --browser-path "$PLAYWRIGHT_BROWSERS_PATH"
+```
+
+In PowerShell, set `$env:PLAYWRIGHT_BROWSERS_PATH = "$PWD\test-results\playwright"`
+and use `--browser-path "$env:PLAYWRIGHT_BROWSERS_PATH"`. On Linux install
+Playwright's OS dependencies first. External dashboard assets are blocked in
+this test. Headless screenshots cover desktop and narrow layouts, not physical
+phones or external icon delivery.
+
+To run every lane sequentially:
+
+```sh
+python scripts/verify_integration.py all --pg-bin /path/to/postgresql/16/bin --redis-server /path/to/redis-server --browser-path "$PLAYWRIGHT_BROWSERS_PATH"
+```
+
+Each run gets a separate directory under `test-results/integration/`. Optional
+`--artifacts DIR` and executable/cache paths are relative to the caller's
+working directory. A blocked prerequisite, timeout, failed assertion, missing
+completion record or cleanup failure makes the command fail. An interrupted
+run returns 130. Inspect the current run's summary and per-lane logs before
+sharing; artifacts may contain local paths and synthetic reports. The
+[Phase 2 plan](development/PHASE_2.md) lists the individual acceptance checks.
+
 ## Updating the pinned versions
 
 Resolve root `requirements.txt` in a new empty Python 3.12 environment. Capture

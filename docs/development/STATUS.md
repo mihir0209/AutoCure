@@ -5,13 +5,14 @@ Owner approval: full roadmap, phase by phase, 2026-12-22. No-push hold remains.
 | Phase | State | Evidence / next action |
 | --- | --- | --- |
 | 0 | Complete | [Baseline and review decisions](PHASE_0.md): 389 Python passed, 1 skip; 3 Node passed; history intact |
-| 1 | Complete locally; Linux/hosted execution pending | [Implementation and evidence](PHASE_1.md#integration-results--2026-12-22): full 438 passed/1 skip; healing 165 passed/1 skip; Node 3 passed |
-| 2 | Read-only specification preparation | Database/Redis and client/workflow coverage inventory; no Phase 2 implementation started |
+| 1 | Complete locally; hosted CI pending | [Initial Windows results](PHASE_1.md#integration-results--2026-12-22): full 438 passed/1 skip; healing 165 passed/1 skip; Node 3 passed. [Linux reruns](PHASE_2.md#linux-evidence) during Phase 2. |
+| 2 | Complete locally | [Integration evidence](PHASE_2.md#post-review-gate): all five lanes passed on Windows and Linux. Full Python: 473 passed/1 skip and 474 passed respectively; healing 165 passed/1 skip and 166 passed; Node 3 passed on each. |
 | 3–6 | Not started | [Approved scope and gates](ROADMAP.md) |
 
 Starting code revision: `738b03f7390e1eea606ce19492a00f826f8744c6`.
 Phase 0 documentation commit: `9ae2170`.
+Phase 1 dependency and verification commits: `f82d0a3`, `6fb4715`.
 No hosted CI run or hosted publication is authorized or claimed.
-Phase 1 closes reproducible Windows verification; it does not certify Linux,
-real services, containers or production deployment. Node `ws` was updated to
-8.23.0 after fresh installation exposed advisories in the former lock.
+Node `ws` was updated to 8.23.0 after fresh installation exposed advisories in
+the former lock. All service data and Git remotes for these checks were local
+and disposable. The scope remains trusted-local and single-worker.

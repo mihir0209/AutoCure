@@ -110,3 +110,8 @@ available. See the [development guide](docs/DEVELOPMENT.md) for the minimal
 Python 3.14 healing lane, CI configuration and evidence handling.
 
 The Python tests start their own loopback servers and use temporary application data. Git publication tests use local file remotes. The Node suite exercises the WebSocket client and logging adapter. See [validation and verification coverage](docs/VALIDATION_SYSTEM.md) for focused commands, confidence scoring and external integration limits.
+
+Run `python scripts/verify_integration.py sqlite` to follow an exception through
+report storage, server restarts and explicit publication to a disposable Git
+remote. The [integration guide](docs/DEVELOPMENT.md#opt-in-integration-checks)
+also covers PostgreSQL, Redis, all seven client examples and headless Chromium.

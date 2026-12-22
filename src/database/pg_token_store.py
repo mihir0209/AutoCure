@@ -62,6 +62,7 @@ class PgTokenStore:
                         created_at TEXT DEFAULT now()::text
                     )
                 """)
+                cur.execute("ALTER TABLE token_registrations ADD COLUMN IF NOT EXISTS owner TEXT DEFAULT ''")
         logger.info("PG token store ready")
 
     def save_registration(
