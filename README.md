@@ -77,6 +77,7 @@ Copy [.env.example](.env.example) to `.env` to customize startup. Environment va
 - `AUTOCURE_DATA_ROOT` selects the parent of `data/`, `logs/`, `repos/`, `reports/` and `temp/`. It defaults to the project root. Set it before startup to isolate separate instances.
 - `PUBLIC_URL` controls absolute report links. The registration response derives its WebSocket URL from the incoming request.
 - For PostgreSQL, select an existing database and a role that can create the application tables. Redis adds caching, buffering and rate limits. See [storage and startup](docs/ARCHITECTURE.md#storage-and-startup) for details, including Docker Compose.
+- Before an upgrade or after an interruption, see [Operating AutoCure locally](docs/OPERATIONS.md) for how to stop writers, restore a backup and check a pending publication.
 - Hosted analysis supports Groq, Cerebras and Azure OpenAI. Missing keys or `MOCK_AI=1` can select mock mode. Reports are saved even with email disabled.
 
 ## Review or verify a change
@@ -114,4 +115,5 @@ The Python tests start their own loopback servers and use temporary application 
 Run `python scripts/verify_integration.py sqlite` to follow an exception through
 report storage, server restarts and explicit publication to a disposable Git
 remote. The [integration guide](docs/DEVELOPMENT.md#opt-in-integration-checks)
-also covers PostgreSQL, Redis, all seven client examples and headless Chromium.
+also covers PostgreSQL, Redis, all seven client examples, headless Chromium,
+local provider and mail checks, and [recovery and workload drills](docs/DEVELOPMENT.md#operations-drills).

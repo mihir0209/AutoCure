@@ -1,6 +1,8 @@
 """Run one scenario inside the verification runner's owned process tree."""
 
 import asyncio
+from contextlib import contextmanager
+from importlib import import_module
 import inspect
 from importlib.util import find_spec
 import json
@@ -15,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if __name__ == '__main__':
     sys.path[:0] = [str(ROOT), str(ROOT / 'src')]
 
+from integration import drill
 from integration.support import Blocked, Context
 from scripts.verify import _write_report
 
@@ -80,17 +83,15 @@ def _dispatch(ctx):
     elif ctx.lane == 'smtp':
         from integration import smtp
         _run(smtp.run, ctx)
+    elif ctx.lane in drill.STAGES:
+        _run(import_module(f'integration.{ctx.lane}').run, ctx)
     else:
         raise ValueError(f'Unknown integration lane {ctx.lane}')
 
 
-def main(lane, artifacts, options):
-    paths = {key: Path(value) if value else None for key, value in json.loads(options).items()}
-    ctx = Context(Path.cwd(), Path(artifacts), lane, **paths)
-    completion = ctx.artifacts / 'completion.json'
-    if (not sys.flags.isolated or any(ctx.root.iterdir()) or completion.exists()
-            or ctx.root.is_relative_to(ROOT)):
-        raise RuntimeError('Expected an isolated worker with new scratch and evidence directories')
+@contextmanager
+def isolated_environment(root):
+    """Configure a disposable process for its lifetime, including nested servers."""
     # The supervisor supplies only OS essentials and private HOME/TEMP. Keep the
     # default Redis port reserved and non-listening so it cannot select a host DB.
     prefixes = ('GIT_', 'GITHUB_', 'DB_', 'REDIS_', 'NODE_', 'NPM_', 'PYTEST_',
@@ -98,27 +99,46 @@ def main(lane, artifacts, options):
     for name in list(os.environ):
         if name.upper().startswith(prefixes) or name.lower().endswith('_proxy'):
             del os.environ[name]
+    with socket.socket() as unused:
+        unused.bind(('127.0.0.1', 0))
+        os.environ.update(
+            PYTHON_DOTENV_DISABLED='1', AI_PROVIDER='mock', ENABLE_EMAIL_NOTIFICATIONS='false',
+            GIT_PULL_INTERVAL='0', DB_TYPE='sqlite', AUTOCURE_DATA_ROOT=str(root / 'app'),
+            REDIS_HOST='127.0.0.1', REDIS_PORT=str(unused.getsockname()[1]), NO_PROXY='*',
+            GIT_ALLOW_PROTOCOL='file', GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1',
+            GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME='Integration', GIT_COMMITTER_NAME='Integration',
+            GIT_AUTHOR_EMAIL='integration@example.invalid', GIT_COMMITTER_EMAIL='integration@example.invalid',
+        )
+        yield
+
+
+def main(lane, artifacts, options):
+    paths = {key: Path(value) if value else None for key, value in json.loads(options).items()}
+    is_drill = lane in drill.STAGES
+    context = drill.DrillContext if is_drill else Context
+    ctx = context(Path.cwd(), Path(artifacts), lane, **paths)
+    completion = ctx.artifacts / 'completion.json'
+    if (not sys.flags.isolated or any(ctx.root.iterdir()) or completion.exists()
+            or ctx.root.is_relative_to(ROOT) or (is_drill and any(ctx.artifacts.iterdir()))):
+        raise RuntimeError('Expected an isolated worker with new scratch and evidence directories')
     try:
-        with socket.socket() as unused:
-            unused.bind(('127.0.0.1', 0))
-            os.environ.update(
-                PYTHON_DOTENV_DISABLED='1', AI_PROVIDER='mock', ENABLE_EMAIL_NOTIFICATIONS='false',
-                GIT_PULL_INTERVAL='0', DB_TYPE='sqlite', AUTOCURE_DATA_ROOT=str(ctx.root / 'app'),
-                REDIS_HOST='127.0.0.1', REDIS_PORT=str(unused.getsockname()[1]), NO_PROXY='*',
-                GIT_ALLOW_PROTOCOL='file', GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1',
-                GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME='Integration', GIT_COMMITTER_NAME='Integration',
-                GIT_AUTHOR_EMAIL='integration@example.invalid', GIT_COMMITTER_EMAIL='integration@example.invalid',
-            )
+        with isolated_environment(ctx.root):
             # Only explicit case summaries belong in the peer logs. Even a
             # library's error handler can include a request or server reply.
             if lane in PEER_LANES:
                 logging.disable(logging.CRITICAL)
             _dispatch(ctx)
+            if is_drill:
+                drill.validate(lane, ctx.artifacts, ctx.root)
     except Blocked as exc:
-        ctx.note(f'Blocked: {exc}')
-        _write_report(completion, {'lane': lane, 'status': 'blocked', 'error': str(exc)})
+        reason = drill.BLOCKED if is_drill else str(exc)
+        ctx.note(f'Blocked: {reason}')
+        _write_report(completion, {'lane': lane, 'status': 'blocked', 'error': reason})
         return 2
     except (Exception, asyncio.CancelledError) as exc:
+        if is_drill:
+            (ctx.root / 'drill-error').write_text(drill.error_name(exc), encoding='ascii')
+            return 1
         if lane not in PEER_LANES:
             raise
         ctx.note(f'Local peer check failed: {type(exc).__name__}')

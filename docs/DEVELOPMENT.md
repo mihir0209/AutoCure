@@ -203,9 +203,45 @@ the scenario, including when the client handled the exception. Inspect case
 summaries and counts in `worker.log`. Live API compatibility, provider quotas
 and mailbox delivery remain untested. See the [contract and failure cases](development/PHASE_4.md).
 
+### Operations drills
+
+Use the full Python 3.12 environment and Git. The fixtures create their own
+workspaces, SQLite databases and local Git remotes. Run from the project root:
+
+```sh
+python scripts/verify_integration.py recovery
+python scripts/verify_integration.py operations
+python scripts/verify_integration.py workload
+```
+
+- `recovery` interrupts a real patch transaction. The supervisor must observe
+  child exit 73 and confirm the process tree has stopped before the drill checks
+  workspace exclusion, restores the exact bytes and mode and tries another rollback.
+- `operations` takes an offline backup of all three SQLite databases, report
+  files and checkout. It verifies the restored tree before reopening it. The
+  second of four servers exits with code 74 after creating a local review ref.
+  Two restarts check the stale report, a single conditional repair and duplicate
+  rejection (HTTP 409). Neither restart may try to publish again.
+- `workload` sends 400 ordered events from four simultaneous WebSocket clients
+  and verifies delivery within 30 seconds. Ten interleaved health probes each
+  have a five-second limit. Two services then have 45 seconds to receive their
+  own analyses and verify both stored reports and HTML. These limits describe
+  a short, repeatable test on one worker. They do not predict sustained throughput.
+
+Each worker has a 240-second limit. Its named JSON file (for example,
+`operations.json`) records ordered stages, measured facts and limits. Inspect
+it alongside `integration.json`, `completion.json` and the sanitized lifecycle
+logs. A partial checkpoint can help locate a failure. Both deliberate exits
+are nested; the verifier itself must exit zero. If termination is uncertain,
+keep the recorded scratch directory private and confirm all writers have
+stopped before inspecting it. See [the runbook](OPERATIONS.md) for manual
+recovery and [Phase 5](development/PHASE_5.md) for the exact assertions.
+The separate [Redis check](#opt-in-integration-checks) covers an outage and
+reconnection with a real disposable Redis 7.4 server.
+
 ### Combined run and evidence
 
-To run every lane sequentially:
+To run all ten lanes sequentially:
 
 ```sh
 python scripts/verify_integration.py all --pg-bin /path/to/postgresql/16/bin --redis-server /path/to/redis-server --browser-path "$PLAYWRIGHT_BROWSERS_PATH"

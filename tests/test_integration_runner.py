@@ -2,8 +2,10 @@
 
 import io
 import json
+import math
 from pathlib import Path
 import socket
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -81,6 +83,54 @@ def _summary(directory):
     return json.loads(manifest.read_text(encoding='utf-8'))
 
 
+_FACTS = {
+    'recovery': dict(child_exit=73, tree_stopped=True, lease_blocked=True, original_sha256='a' * 64,
+                     candidate_sha256='b' * 64, restored_sha256='a' * 64, mode_restored=True, rollback_verified=True),
+    'operations': dict(backup_files=52, restore_verified=True, crash_exit=74, crash_log='server-000000000002.log',
+                       crash_stopped=False, created_sha='e' * 40, branch_verified=True, pending_verified=True,
+                       retry_calls=0, reconciled_rows=1, duplicate_status=409),
+    'workload': dict(events=400, healthy=10, health_seconds=[0.125] * 10, max_health_seconds=0.125,
+                     info_seconds=30, analysis_seconds=45, report_ids=['a' * 12, 'b' * 12], routing_verified=True),
+}
+_PRIVATE = 'synthetic-private-git-argument'
+_SHUTDOWN = b'SELF-HEALING SYSTEM SHUTDOWN COMPLETE\n'
+
+
+def _drill_fixture(runner, lane, root, directory):
+    ctx = runner.drill.DrillContext(root, directory, lane)
+    count = {'operations': 4, 'workload': 1, 'recovery': 0}[lane]
+    for pid in range(1, count + 1):
+        name = f'server-{pid:012x}.log'
+        ctx.note(f'Started server pid={pid}, log={name}')
+        exit_info = b'74 tree_stopped=1\n' if pid == 2 else b'0 tree_stopped=1\n' + _SHUTDOWN
+        (directory / name).write_bytes(f'pid={pid} exit='.encode() + exit_info)
+    with runner.drill.Drill(ctx) as drill:
+        for stage in runner.drill.STAGES[lane][:-1]:
+            drill.record(stage)
+        drill.record('complete', **_FACTS[lane])
+    (directory / 'completion.json').write_text(json.dumps({'lane': lane, 'status': 'passed'}))
+    return ctx
+
+
+@pytest.mark.parametrize('duration', [240, math.nextafter(240.0, math.inf), 241])
+def test_enforce_worker_cap_including_start_and_finish(runner, tmp_path, monkeypatch, duration):
+    def worker(command, cwd, timeout):
+        assert timeout == 240
+        directory = Path(command[-2])
+        _drill_fixture(runner, 'recovery', Path(cwd), directory)
+        return completed(duration_seconds=duration, output=_PRIVATE)
+
+    monkeypatch.setattr(runner, 'run_tests', worker)
+    assert runner.main(['recovery', '--artifacts', str(tmp_path)]) == int(duration > 240)
+    report = _summary(tmp_path)
+    step, = report['steps']
+    status = 'failed' if duration > 240 else 'passed'
+    assert step['status'] == report['status'] == status
+    assert step['seconds'] == duration and step['tree_stopped'] and 'scratch' not in step
+    log = Path(step['log']).read_text()
+    assert f'result={status}' in log and _PRIVATE not in log
+
+
 def test_unicode_evidence_path_with_redirected_console(runner, tmp_path, monkeypatch):
     path = tmp_path / 'test results 雪'
     buffer = io.BytesIO()
@@ -105,6 +155,9 @@ def test_all_continues_after_failure_in_fresh_directories(runner, tmp_path, monk
         assert not record.exists()
         if lane == 'sqlite':
             return completed(exit_code=1, outcome='completed-fail')
+        if lane in _FACTS:
+            _drill_fixture(runner, lane, scratch, Path(directory))
+            return completed(output=_PRIVATE)
         record.write_text(json.dumps({'lane': lane, 'status': 'passed'}))
         return completed()
 
@@ -115,7 +168,11 @@ def test_all_continues_after_failure_in_fresh_directories(runner, tmp_path, monk
     assert 'code 1' in report['steps'][0]['error'] and 'worker.log' in report['steps'][0]['error']
     assert [s['lane'] for s in report['steps']] == list(runner.LANES)
     assert [s['status'] for s in report['steps']] == ['failed'] + ['passed'] * (len(runner.LANES) - 1)
-    assert all(Path(s['log']).read_text() == 'observed' for s in report['steps'])
+    assert list(runner.LANES[-3:]) == list(_FACTS)
+    assert all(Path(s['log']).read_text() == 'observed' for s in report['steps'][:-3])
+    for step, count in zip(report['steps'][-3:], (0, 4, 1), strict=True):
+        text = Path(step['log']).read_text()
+        assert 'result=passed' in text and text.count('Started server pid=') == count and _PRIVATE not in text
     assert all(not p.exists() for p in scratch_paths)
     assert runner.main(['clients', '--artifacts', str(tmp_path)]) == 0
     assert len(list(tmp_path.glob('*/integration.json'))) == 2
@@ -274,7 +331,7 @@ sys.exit(worker.main('sqlite', {str(tmp_path)!r}, '{{}}'))
 @pytest.mark.parametrize('lane,dependency', [('providers', 'aiohttp'), ('smtp', 'cryptography'),
                                              *((lane, 'jsonschema') for lane in (
                                                  'sqlite', 'postgres', 'redis', 'clients', 'browser',
-                                                 'providers', 'smtp'))])
+                                                 'providers', 'smtp', *_FACTS))])
 def test_missing_dependency_blocks_before_import(runner, tmp_path, monkeypatch, lane, dependency):
     from integration import worker
     from integration.support import Blocked, Context
@@ -411,3 +468,245 @@ def test_provider_handler_errors_cannot_look_like_expected_rejections(runner):
     with pytest.raises(AssertionError) as rejected:
         _check_peer([RuntimeError('private.invalid')])
     assert 'private.invalid' not in str(rejected.value)
+
+
+@pytest.mark.parametrize('lane', _FACTS)
+def test_drill_checkpoint_order_and_complete_facts(runner, tmp_path, lane):
+    ctx = runner.drill.DrillContext(tmp_path, tmp_path, lane)
+    stages = runner.drill.STAGES[lane]
+    path = tmp_path / f'{lane}.json'
+    with pytest.raises(ValueError), runner.drill.Drill(ctx) as drill:
+        assert json.loads(path.read_text())['stages'] == [stages[0]]
+        drill.record(stages[2])
+    assert json.loads(path.read_text())['status'] == 'failed'
+    with pytest.raises(ValueError), runner.drill.Drill(ctx) as drill:
+        drill.record(stages[1])
+        drill.record(stages[1])
+        drill.record(stages[0])
+    record = json.loads(path.read_text())
+    assert record['stages'] == list(stages[:2]) and record['stage'] == stages[1]
+    with pytest.raises(ValueError), runner.drill.Drill(ctx) as drill:
+        for stage in stages:
+            drill.record(stage)
+    assert json.loads(path.read_text())['status'] == 'failed'
+    with pytest.raises(ValueError), runner.drill.Drill(ctx) as drill:
+        drill.record(stages[0], diagnostic=_PRIVATE)
+    assert _PRIVATE not in path.read_text()
+
+
+@pytest.mark.parametrize('lane,facts', [
+    ('recovery', {'original_sha256': _PRIVATE}), ('recovery', {'child_exit': True}),
+    ('operations', {'crash_log': '../server-000000000002.log'}), ('operations', {'created_sha': _PRIVATE}),
+    ('workload', {'info_seconds': float('nan')}), ('workload', {'health_seconds': [float('inf')]}),
+    ('workload', {'report_ids': [_PRIVATE]}), ('workload', {'analysis_seconds': -1}),
+])
+def test_invalid_observations_never_reach_checkpoints(runner, tmp_path, lane, facts):
+    ctx = runner.drill.DrillContext(tmp_path, tmp_path, lane)
+    with pytest.raises(ValueError), runner.drill.Drill(ctx) as drill:
+        drill.record(runner.drill.STAGES[lane][0], **facts)
+    data = json.loads((tmp_path / f'{lane}.json').read_text())
+    assert data['status'] == 'failed' and data['facts'] == {}
+
+
+@pytest.mark.parametrize('lane,stage,facts', [
+    ('recovery', 'crash', dict(child_exit=73, tree_stopped=False)),
+    ('operations', 'publish', dict(crash_log='server-000000000002.log', crash_exit=74, crash_stopped=False)),
+    ('workload', 'info', dict(healthy=2, health_seconds=[0.1, 5.01], max_health_seconds=5.01, events=80)),
+    ('workload', 'analysis', dict(analysis_seconds=45.1)),
+])
+def test_abort_retains_latest_safe_facts(runner, tmp_path, lane, stage, facts):
+    ctx = runner.drill.DrillContext(tmp_path, tmp_path, lane)
+    stages = runner.drill.STAGES[lane]
+    with pytest.raises(TimeoutError), runner.drill.Drill(ctx) as drill:
+        for milestone in stages[:stages.index(stage) + 1]:
+            drill.record(milestone)
+        drill.record(stage, **facts)
+        raise TimeoutError(_PRIVATE)
+    data = json.loads((tmp_path / f'{lane}.json').read_text())
+    assert data['status'] == 'failed' and data['stage'] == stage and data['facts'] == facts
+    assert _PRIVATE not in str(data) and 'complete' not in data['stages']
+
+
+@pytest.mark.parametrize('lane', _FACTS)
+def test_outer_gate_rechecks_every_fact_and_milestone(runner, tmp_path, lane):
+    directory = tmp_path / lane
+    directory.mkdir()
+    _drill_fixture(runner, lane, tmp_path, directory)
+    path = directory / f'{lane}.json'
+    record = json.loads(path.read_text())
+
+    def reject(**changes):
+        path.write_text(json.dumps(record | changes))
+        assert runner._classify(completed(), directory, lane, tmp_path)[0] == 'failed'
+
+    assert runner._classify(completed(), directory, lane, tmp_path) == ('passed', None)
+    for key in record['facts']:
+        reject(facts={k: v for k, v in record['facts'].items() if k != key})
+    for stage in record['stages']:
+        reject(stages=[s for s in record['stages'] if s != stage])
+    for key, value in [('seconds', False), ('seconds', 241), ('status', 'running'), ('stage', 'crash'),
+                       ('limits', {'child_seconds': 20}), ('stages', record['stages'][::-1]), ('extra', 1)]:
+        reject(**{key: value})
+    for change in {
+        'recovery': [dict(child_exit=0), dict(tree_stopped=1), dict(rollback_verified=False),
+                     dict(restored_sha256='b' * 64), dict(candidate_sha256='a' * 64)],
+        'operations': [dict(backup_files=0), dict(crash_stopped=0), dict(crash_exit=0), dict(retry_calls=1),
+                       dict(reconciled_rows=2), dict(duplicate_status=200), dict(restore_verified=False)],
+        'workload': [dict(events=399), dict(healthy=9), dict(info_seconds=30.01), dict(analysis_seconds=45.01),
+                     dict(health_seconds=[5.1] * 10, max_health_seconds=5.1), dict(max_health_seconds=0.1),
+                     dict(report_ids=['b' * 12] * 2), dict(routing_verified=1)],
+    }[lane]:
+        reject(facts=record['facts'] | change)
+
+
+@pytest.mark.parametrize('fault', ['missing', 'unexpected', 'duplicate', 'mismatch', 'shutdown', 'wrong-crash',
+                                   'extra-text', 'crlf', 'stopped', 'extra-log'])
+def test_runner_reconciles_starts_with_exact_server_logs(runner, tmp_path, monkeypatch, fault):
+    def worker(command, cwd, timeout):
+        root, directory = Path(cwd), Path(command[-2])
+        ctx = _drill_fixture(runner, 'operations', root, directory)
+        normal, crash = sorted(directory.glob('server-*.log'))[:2]
+        if fault == 'missing':
+            normal.unlink()
+        elif fault == 'unexpected':
+            normal.write_bytes(b'pid=1 exit=74 tree_stopped=1\n')
+        elif fault == 'duplicate':
+            ctx.note(f'Started server pid=1, log={normal.name}')
+        elif fault == 'mismatch':
+            normal.write_bytes(normal.read_bytes().replace(b'pid=1', b'pid=2'))
+        elif fault == 'shutdown':
+            normal.write_bytes(normal.read_bytes().replace(_SHUTDOWN, b''))
+        elif fault == 'wrong-crash':
+            crash.write_bytes(crash.read_bytes() + _SHUTDOWN)
+        elif fault == 'extra-text':
+            normal.write_bytes(normal.read_bytes() + b'123\n')
+        elif fault == 'crlf':
+            normal.write_bytes(normal.read_bytes().replace(b'\n', b'\r\n'))
+        elif fault == 'stopped':
+            crash.write_bytes(crash.read_bytes().replace(b'stopped=1', b'stopped=0'))
+        else:
+            (directory / 'server-111111111111.log').write_bytes(normal.read_bytes())
+        return completed()
+
+    monkeypatch.setattr(runner, 'run_tests', worker)
+    assert runner.main(['operations', '--artifacts', str(tmp_path)]) == 1
+    step, = _summary(tmp_path)['steps']
+    assert step['error'] == 'Drill evidence missing or invalid' and step['status'] == 'failed'
+    assert 'scratch' not in step
+
+
+def _no_private_text(capsys, artifacts):
+    out, err = capsys.readouterr()
+    assert _PRIVATE not in out + err
+    for file in artifacts.rglob('*'):
+        if file.is_file():
+            assert _PRIVATE.encode() not in file.read_bytes()
+
+
+@pytest.mark.parametrize('lane', [*_FACTS, 'all'])
+def test_unwritable_manifest_does_not_expose_exception(runner, tmp_path, monkeypatch, capsys, lane):
+    def fail(*args):
+        raise PermissionError(_PRIVATE)
+
+    monkeypatch.setattr(runner, '_write_report', fail)
+    monkeypatch.setattr(runner, 'run_tests', lambda *a, **kw: pytest.fail('worker started without manifest'))
+    assert runner.main([lane, '--artifacts', str(tmp_path)]) == 1
+    _no_private_text(capsys, tmp_path)
+
+
+@pytest.mark.parametrize('lane', _FACTS)
+@pytest.mark.parametrize('fault', ['git-timeout', 'blocked', 'missing-milestones'])
+def test_drill_worker_discards_private_streams(runner, tmp_path, monkeypatch, capsys, lane, fault):
+    supervise = runner.run_tests
+
+    def inject(command, cwd, timeout):
+        program = f'''
+import logging, subprocess, sys
+sys.path[:0] = [{str(runner.ROOT)!r}, {str(runner.ROOT / 'src')!r}]
+from integration import worker, drill
+def scenario(ctx):
+    private = {_PRIVATE!r}
+    logging.error(private)
+    assert logging.getLogger().isEnabledFor(logging.ERROR)
+    print(private, file=sys.stderr)
+    print(private)
+    ctx.note(private)
+    if {fault!r} == 'blocked':
+        raise worker.Blocked(private)
+    if {fault!r} == 'missing-milestones':
+        return
+    with drill.Drill(ctx):
+        raise subprocess.TimeoutExpired(['git', private], 15)
+worker._dispatch = scenario
+sys.exit(worker.main(*sys.argv[1:]))
+'''
+        result = supervise([sys.executable, '-I', '-B', '-c', program, *command[-3:]], cwd, timeout)
+        assert _PRIVATE in result.output
+        return result
+
+    monkeypatch.setattr(runner, 'run_tests', inject)
+    assert runner.main([lane, '--artifacts', str(tmp_path)]) == 1
+    step, = _summary(tmp_path)['steps']
+    assert step['tree_stopped'] and 'scratch' not in step
+    if fault == 'blocked':
+        assert step['status'] == 'blocked' and step['exit_code'] == 2 and step['error'] == runner.drill.BLOCKED
+    else:
+        assert step['status'] == 'failed' and step['exit_code'] == 1
+        assert not list(tmp_path.rglob('completion.json'))
+        if fault == 'git-timeout':
+            assert 'error=TimeoutExpired' in Path(step['log']).read_text()
+            assert json.loads(next(tmp_path.rglob(lane + '.json')).read_text())['status'] == 'failed'
+    _no_private_text(capsys, tmp_path)
+
+
+@pytest.mark.parametrize('fault', ['supervisor', 'outcome', 'log', 'scratch', 'raised', 'blocked', 'completion',
+                                   'evidence', 'interrupted', 'timeout', 'exit', 'unknown-error', 'success'])
+def test_private_values_never_enter_drill_reports(runner, tmp_path, monkeypatch, capsys, fault):
+    scratch, artifacts = tmp_path / 'scratch', tmp_path / 'evidence'
+    scratch.mkdir()
+    monkeypatch.setattr(runner.tempfile, 'mkdtemp', lambda **kw: str(scratch))
+
+    def fail(*args, **kwargs):
+        raise subprocess.TimeoutExpired(['git', _PRIVATE], 15)
+
+    def worker(command, cwd, timeout):
+        directory = Path(command[-2])
+        if fault == 'raised':
+            fail()
+        if fault == 'unknown-error':
+            raise type(_PRIVATE, (Exception,), {})(_PRIVATE)
+        if fault == 'interrupted':
+            exc = KeyboardInterrupt(_PRIVATE)
+            exc.test_run = completed(exit_code=130, outcome='interrupted', output=_PRIVATE, error=_PRIVATE)
+            raise exc
+        ctx = _drill_fixture(runner, 'recovery', scratch, directory)
+        ctx.note(f'Started server pid=42, log={_PRIVATE}')
+        return completed(output=_PRIVATE, **{
+            'supervisor': dict(error=_PRIVATE), 'outcome': dict(outcome=_PRIVATE),
+            'timeout': dict(exit_code=124, outcome='timeout'), 'exit': dict(exit_code=_PRIVATE),
+            'blocked': dict(exit_code=2, outcome='completed-fail'),
+        }.get(fault, {}))
+
+    if fault == 'scratch':
+        monkeypatch.setattr(runner.shutil, 'rmtree', fail)
+    if fault == 'log':
+        write = Path.write_text
+        monkeypatch.setattr(Path, 'write_text', lambda path, *a, **kw:
+                            fail() if path.name == 'worker.log' else write(path, *a, **kw))
+    if fault in ('blocked', 'completion', 'evidence'):
+        read = Path.read_text
+
+        def inject(path, *args, **kwargs):
+            if path.name == 'completion.json' and fault == 'blocked':
+                return json.dumps(dict(lane='recovery', status='blocked', error=_PRIVATE))
+            if path.name == ('recovery.json' if fault == 'evidence' else 'completion.json'):
+                raise ValueError(_PRIVATE)
+            return read(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, 'read_text', inject)
+    monkeypatch.setattr(runner, 'run_tests', worker)
+    assert runner.main(['recovery', '--artifacts', str(artifacts)]) == {'interrupted': 130, 'success': 0}.get(fault, 1)
+    step, = _summary(artifacts)['steps']
+    assert step['status'] == {'interrupted': 'interrupted', 'success': 'passed'}.get(fault, 'failed')
+    assert ('scratch' in step) == scratch.exists() == (fault in ('raised', 'unknown-error', 'scratch'))
+    _no_private_text(capsys, artifacts)

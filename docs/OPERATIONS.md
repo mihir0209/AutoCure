@@ -1,0 +1,142 @@
+# Operating AutoCure locally
+
+Use one application process on a trusted machine. Keep the listener on
+loopback. Development accounts, incomplete API access controls and reversibly
+encoded repository tokens make this configuration unsuitable for a shared or
+public service. Treat backups, logs, reports, error payloads and source as
+private. Keep access to their directories restricted to the operator.
+
+## Start, check and stop
+
+1. Record the code revision, Python environment, backend and absolute data
+   root. Set `AUTOCURE_DATA_ROOT` before startup. A dedicated private directory
+   keeps state separate from the checkout. If unset, the root is the project
+   directory. Check shell and `.env` overrides before using the [local
+   defaults](../README.md#start-locally): SQLite, `127.0.0.1`, mock AI,
+   `ENABLE_EMAIL_NOTIFICATIONS=false` and `GIT_PULL_INTERVAL=0`.
+2. Run `python quickstart.py --check`, then `python quickstart.py --yes` from
+   the project root. Preflight checks configuration and prerequisites. Verify
+   `GET /health` returns `healthy`, confirm the intended provider at
+   `GET /api/v1/status` and check the backend in startup logs. Verify sign-in,
+   repository readiness and a known saved report including its HTML. A healthy
+   HTTP listener alone cannot establish that these operations work.
+3. To stop, pause senders, webhooks, CLI users and other writers. Wait for
+   analyses and queued publications to finish; record outstanding report IDs,
+   target branches and observed commits. Stop the launcher with Ctrl+C, or use
+   `docker compose stop` for the correct project. Look for `SELF-HEALING SYSTEM
+   SHUTDOWN COMPLETE`. Confirm that the worker and all owned test, Git and
+   other child processes have exited. A shutdown message alone does not prove
+   this. If ownership or termination is uncertain, leave storage and recovery
+   files in place and investigate before touching them.
+
+## When a dependency fails
+
+| Observation | Action |
+| --- | --- |
+| Quickstart or application startup fails | Check the selected interpreter, dependencies, free disk space, private directory permissions and occupied port. For PostgreSQL verify the original database, credentials and connectivity before restarting. A new empty database can hide missing data. |
+| Redis is unavailable | The native app may run with cache misses and fail-open rate limits. Pause senders if buffering or rate enforcement matters. Restore the intended instance and verify fresh writes. Previous in-memory logs and counters may be lost. Compose requires both Redis and PostgreSQL for startup and health. |
+| A report is missing or its HTML cannot open | Check the database selection, absolute `file_path`, mounts, access and matching backup. Avoid deleting or recreating rows during diagnosis. |
+| A proposal or notification is missing | Check the selected provider, unavailable or low-confidence result, notification settings, saved report and `email_sent`. A successful report save does not guarantee delivery. Do not disable TLS or repeatedly resubmit errors. |
+| A service is detached after restart | Compare the saved registration and base branch to the actual checkout and original remote. Preserve local edits. Never point an old proposal at a replacement repository. |
+
+Connections, log buffers, active jobs and publication reservations are local
+to one process. Reconnect clients after a restart. Check for lost work before
+resubmitting. There is no durable job queue or automatic delivery guarantee.
+
+## Offline backup and restore
+
+1. Stop all writers as above. Record the exact root, service IDs, expected
+   report IDs, code and environment versions, Git refs, current checkout state,
+   absolute paths and bind destinations. Keep credentials and configuration
+   privately with the corresponding release. Preserve any pending healing
+   evidence separately, including the original temporary directory location.
+2. For SQLite, copy `data/` (including `auth.db`, `tokens.db`, `reports.db`
+   and any journal, WAL or shared-memory sidecars), `reports/`, `repos/`
+   (including `.git` and untracked files), `logs/` and `temp/` as a single
+   stopped set. Include other application state stored with them. Use an
+   independent destination outside the source. Preserve permissions and
+   ownership. Do not follow links, junctions or external Git object stores;
+   stop and resolve unexpected shared state before relying on a copy.
+3. Inventory the stopped original: relative paths, file types, modes, sizes
+   and SHA-256 of every file, including hidden files. Verify the backup against
+   that inventory, including membership and lack of shared file links. Keep an
+   untouched copy. For a dry run use an isolated machine with no outbound
+   access, a separate disk and the same absolute paths. Keep email, provider
+   traffic, pulls and external senders off. Registration startup can contact a
+   repository. Never attach the dry run to live storage or a live remote.
+4. Keep the old root aside. Restore to an empty destination at the original
+   absolute location. Compare the entire restored set against the original
+   inventory **before** opening SQLite, invoking Git or launching the server.
+   Stop on any mismatch. On the working copy check `PRAGMA integrity_check;`
+   returns `ok` for each database. Check the expected users, registrations,
+   report counts and IDs, proposal contents and HTML bytes. Verify branch,
+   HEAD, index and local changes. In each restored checkout run
+   `git fsck --full --cache --no-dangling` and compare important staged bytes
+   (`git cat-file blob :path/to/file`) to independent records. The index can
+   still list an object that is missing from disk. Stop on any discrepancy.
+5. Start one worker, check login and registration, open the known report and
+   compare its proposal, status and HTML. Reconcile uncertain publications
+   before accepting new work. If verification fails, stop all writers, retain
+   the failed copy and restore the complete known-good set with its matching
+   code and configuration. Recheck it before resuming service.
+
+For PostgreSQL, coordinate an independently verified database backup and
+restore with the stopped file set. Use the same role, database and absolute
+paths. For Compose follow [the volume and bind-mount procedure](ARCHITECTURE.md#upgrading-an-existing-project).
+Avoid `down -v` or an unplanned project-name change. These drills exercise
+offline SQLite restoration and separate container persistence. PostgreSQL
+point-in-time recovery and recovery after disk failure are outside their scope.
+
+## Interrupted CLI transaction
+
+An unresolved transaction blocks another [healing run](HEALING.md). Stop all
+writers and confirm the entire test tree is gone. Keep the same user, workspace
+and temporary directory settings. Preserve the CLI report, the current target
+and the reported recovery directory (`autocure-recovery-…` in the system temp
+directory), including `transaction.json` and `source.snapshot`. Never clear
+the directory simply to unblock the next attempt.
+
+Compare the exact target path, mode, `original_sha256` and `candidate_sha256`
+against independent records. Check the snapshot bytes against the original.
+If the target already matches the original bytes and mode, avoid rewriting it.
+If it matches only the known candidate, an operator can restore the verified
+original using a same-directory temporary file, flush and sync it, preserve
+mode, recheck the unchanged target immediately before atomic replacement and
+verify the resulting bytes and mode. Keep line endings and any BOM intact.
+Stop on missing or inconsistent evidence, links, an unknown target, changed
+permissions or any independent edit. Reconcile those changes manually on a
+copy. Move the pending directory to private archival storage only after
+verification. Exercise a normal rollback on a disposable copy first. A process
+crash drill cannot guarantee recovery from power loss or temporary-file cleanup.
+
+## Interrupted review publication
+
+A `queued` response confirms scheduling. The application can exit after Git
+creates the review ref and before the report records success. A pending row or
+`publishing=false` after restart is insufficient reason to try again.
+
+1. Pause work and stop the writers. Back up the stopped set. Record the service
+   ID, report ID, original registration, base commit, expected review branch
+   and proposal. Inspect the authorized remote read-only. If unavailable,
+   leave the result unresolved. The local drill uses a disposable bare remote.
+2. Compare the actual ref and commit ID against independent records. Verify
+   the sole parent, base ref, exact changed paths, modes, reviewed bytes and
+   preserved checkout including unrelated changes. Compare registration URL,
+   base branch and the report's `publication_target`. An existing branch name
+   by itself proves nothing. Never overwrite, delete or force-update it.
+3. If any check fails, preserve both versions and investigate. If the branch
+   is absent, recheck the original request, registration, base and proposal
+   with the operator before any separately approved manual retry. A changed
+   registration or proposal requires a new analysis and review.
+4. If the exact commit exists and the row is stale, keep publication paused.
+   There is no automatic repair endpoint. The SQLite drill models a reviewed,
+   offline transaction: require the original report and service IDs, analysis
+   type, pending state, empty branch, matching target and identical proposal
+   JSON and count. Set `fix_status` to `pushed` and `branch_name` to the verified
+   name only if exactly one row matches. Roll back on disagreement. Check the
+   persisted row, the remote and report after restart. Exercise duplicate
+   rejection only on a disposable fixture; never test by publishing again to
+   a real repository.
+
+See [local operations drills](DEVELOPMENT.md#operations-drills) for the
+isolated commands, expected failures and workload limits.
