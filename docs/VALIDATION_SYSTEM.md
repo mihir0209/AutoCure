@@ -77,4 +77,12 @@ The automated server tests use temporary storage, mock analysis and local HTTP a
 
 The stabilization checks covered the application on Windows with Python 3.12, the Node client on Node.js 24, and focused healing tests on Windows with Python 3.14 and on Linux. Separate loopback checks exercised PostgreSQL 16 and Redis 7. Chrome checks used touch emulation at widths from 320 to 2560 pixels. The pinned Tree-sitter packages can emit a `Language(path, name)` deprecation warning.
 
-Docker Compose, hosted AI responses, SMTP delivery, GitHub-hosted publication and physical phones were outside those checks.
+The [native integration runner](DEVELOPMENT.md#opt-in-integration-checks)
+separately exercises both application databases, Redis 7.4, seven senders,
+Chromium and review-branch creation on local file remotes. The [Compose
+verifier](DEVELOPMENT.md#opt-in-container-checks) builds the image in a
+disposable Linux project, checks expected startup failures, and verifies
+report bytes, PostgreSQL rows, Redis state and checkout data across container
+replacement. See [development status](development/STATUS.md) for execution
+evidence. Hosted AI responses, real email delivery, GitHub-hosted publication
+and physical phones remain outside these checks.

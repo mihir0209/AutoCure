@@ -57,7 +57,57 @@ The server allows two seconds to initialize Redis and can proceed without it. Re
 
 ### Docker Compose
 
-[docker-compose.yml](../docker-compose.yml) defines PostgreSQL 16, Redis 7 and the Python 3.12 application. Create `.env` from [.env.example](../.env.example) and set `DB_PASSWORD` for both PostgreSQL and the app before running `docker compose up --build`. Compose overrides the app's database type, service hosts and ports. Its entry point waits for both services. Only port 9292 is published. The mounted directories assume the default `/app` data root. See the [verification scope](VALIDATION_SYSTEM.md#verification-scope) for what has been exercised.
+For a **fresh, trusted-local** [Compose project](../docker-compose.yml), copy
+[.env.example](../.env.example) to `.env`, set a nonempty `DB_PASSWORD` and run
+`docker compose up --build --wait`. Keep `.env` private. Shell values take
+precedence over the file. The app and PostgreSQL 16 share `DB_NAME`, `DB_USER`
+and `DB_PASSWORD`. The app uses packaged Redis 7.4 on database 0 without a
+password. Neither dependency publishes a host port. The dashboard listens on
+`127.0.0.1:9292` on the host. When changing `AUTOCURE_HOST_PORT`, update
+`PUBLIC_URL` too. Use a current Docker Engine (28 or newer) for loopback port
+isolation. Anyone with access to this host or network of containers must be
+trusted. The image uses the default root user and runs a single Python worker.
+
+Compose waits for both services to become healthy. The app entrypoint requires
+a real `SELECT 1` and Redis `PING` before launching. The container health check
+repeats these operations and checks HTTP liveness. An outage can mark a running
+container unhealthy; this alone does not cause Compose to restart it. Use
+`docker compose stop` for a graceful shutdown. See the [verification
+scope](VALIDATION_SYSTEM.md#verification-scope) for the limits of these checks.
+
+#### Upgrading an existing project
+
+1. Before replacing anything, record the current project name (`docker compose ls`),
+   Compose files, image IDs, private settings, named volumes and actual source
+   and destination of every bind. Retain the old images under local rollback
+   tags. Stop new work, allow writes to finish and stop the old stack. Preserve
+   a consistent offline backup of PostgreSQL, Redis and all five binds together.
+   Keep the backup private; it includes credentials and source. Verify a copy
+   can be restored into separate storage before upgrading.
+2. Use the **same project name** (`docker compose -p NAME ...`), project
+   directory and database credentials. Changing `.env` does not change a role
+   password in an existing volume. Confirm the existing database and both
+   volumes before startup. Do not replay the first-run SQL. Refer to services
+   by Compose service name; container names are now project-specific.
+3. Confirm `logs`, `temp`, `repos`, `data` and `reports` map to the original
+   directories under `/app` inside the container. The standard stack fixes
+   `AUTOCURE_DATA_ROOT=/app`. If your previous root was different, **stop**
+   until you have explicitly restored the original absolute paths and root via
+   a reviewed local override. Stored report filenames include the full path.
+4. Check each existing checkout as the image user in a disposable copy:
+   `docker compose run --rm --no-deps --entrypoint git autocure -C /app/repos/USER/REPO status`.
+   Resolve ownership differences on the copy first. The image no longer marks
+   all repositories safe. A green health check cannot confirm checkout access.
+5. Bring up the replacement stack and verify an old login, registration,
+   checkout, report and its HTML. For rollback, stop the new stack, restore
+   the saved images and configuration with the same project name. In a private
+   copy of the previous configuration **replace** the old all-interface port
+   mapping with `127.0.0.1:9292:9292`. Inspect `docker compose config` locally
+   before startup; confirm that only the app publishes a port, on loopback.
+   Never share the resolved output: it contains credentials. Start against
+   restored copies of the complete pre-upgrade snapshot. Preserve the
+   newer state separately for reconciliation. Never run `down --volumes` on a
+   project with user data.
 
 ## Local verification
 

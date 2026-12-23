@@ -49,14 +49,12 @@ class ReportRecord:
 class PgReportStore:
     def __init__(self):
         cfg = get_config().database
-        self._dsn = (
-            f"host={cfg.host} port={cfg.port} dbname={cfg.database} "
-            f"user={cfg.user} password={cfg.password}"
-        )
+        self._connection = dict(host=cfg.host, port=cfg.port, dbname=cfg.database,
+                                user=cfg.user, password=cfg.password)
         self._ensure_schema()
 
     def _conn(self):
-        c = psycopg2.connect(self._dsn)
+        c = psycopg2.connect(**self._connection)
         c.autocommit = True
         return closing(c)
 

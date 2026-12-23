@@ -1,30 +1,28 @@
 services:
   postgres:
     image: postgres:16-alpine
-    container_name: autocure-postgres
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${DB_NAME:-selfhealer}
       POSTGRES_USER: ${DB_USER:-postgres}
-      POSTGRES_PASSWORD: ${DB_PASSWORD:-postgres}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./src/database/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${DB_USER:-postgres} -d ${DB_NAME:-selfhealer}"]
+      test: ["CMD-SHELL", 'pg_isready -h 127.0.0.1 -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"']
       interval: 5s
       timeout: 5s
       retries: 20
 
   redis:
-    image: redis:7-alpine
-    container_name: autocure-redis
+    image: redis:7.4-alpine
     restart: unless-stopped
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", 'test "$$(redis-cli --raw ping)" = PONG']
       interval: 5s
       timeout: 5s
       retries: 20
@@ -33,22 +31,36 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: autocure-app
     restart: unless-stopped
+    stop_grace_period: 30s
     depends_on:
-      - postgres
-      - redis
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     env_file:
       - .env
     environment:
       SERVER_HOST: 0.0.0.0
-      SERVER_PORT: 9292
-      DB_HOST: postgres
-      DB_PORT: 5432
+      SERVER_PORT: "9292"
+      WEB_CONCURRENCY: "1"
+      UVICORN_RELOAD: "false"
+      AUTOCURE_DATA_ROOT: /app
+      PYTHON_DOTENV_DISABLED: "1"
+      AI_PROVIDER: ${AI_PROVIDER:-mock}
+      ENABLE_EMAIL_NOTIFICATIONS: ${ENABLE_EMAIL_NOTIFICATIONS:-false}
+      GIT_PULL_INTERVAL: ${GIT_PULL_INTERVAL:-0}
       DB_TYPE: postgres
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_NAME: ${DB_NAME:-selfhealer}
+      DB_USER: ${DB_USER:-postgres}
+      DB_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD in .env}
       REDIS_HOST: redis
-      REDIS_PORT: 6379
-      WAIT_FOR_SERVICES_TIMEOUT: 120
+      REDIS_PORT: "6379"
+      REDIS_DB: "0"
+      REDIS_PASSWORD: ""
+      WAIT_FOR_SERVICES_TIMEOUT: ${WAIT_FOR_SERVICES_TIMEOUT:-120}
     volumes:
       - ./logs:/app/logs
       - ./temp:/app/temp
@@ -56,12 +68,13 @@ services:
       - ./data:/app/data
       - ./reports:/app/reports
     ports:
-      - "9292:9292"
+      - "127.0.0.1:${AUTOCURE_HOST_PORT:-9292}:9292"
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:9292/health', timeout=3).read()"]
-      interval: 10s
-      timeout: 5s
+      test: ["CMD", "python", "/app/docker/entrypoint.py", "--check"]
+      interval: 5s
+      timeout: 12s
       retries: 20
+      start_period: 20s
 
 volumes:
   postgres_data:

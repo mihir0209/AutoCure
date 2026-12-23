@@ -6,18 +6,18 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    git \
-    build-essential \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates git \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt ./
-RUN pip install --upgrade pip setuptools wheel \
-    && pip install -r requirements.txt
+COPY requirements/py312.txt ./requirements/
+RUN python -m pip install -r requirements.txt -c requirements/py312.txt \
+    && python -m pip check
 
-COPY . .
-
-RUN mkdir -p /app/logs /app/temp /app/repos /app/data
+COPY docker/entrypoint.py ./docker/
+COPY src/ ./src/
+RUN mkdir -p /app/logs /app/temp /app/repos /app/data /app/reports
 
 EXPOSE 9292
 

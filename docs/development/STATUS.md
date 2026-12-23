@@ -7,11 +7,13 @@ Owner approval: full roadmap, phase by phase, 2026-12-22. No-push hold remains.
 | 0 | Complete | [Baseline and review decisions](PHASE_0.md): 389 Python passed, 1 skip; 3 Node passed; history intact |
 | 1 | Complete locally; hosted CI pending | [Initial Windows results](PHASE_1.md#integration-results--2026-12-22): full 438 passed/1 skip; healing 165 passed/1 skip; Node 3 passed. [Linux reruns](PHASE_2.md#linux-evidence) during Phase 2. |
 | 2 | Complete locally | [Integration evidence](PHASE_2.md#post-review-gate): all five lanes passed on Windows and Linux. Full Python: 473 passed/1 skip and 474 passed respectively; healing 165 passed/1 skip and 166 passed; Node 3 passed on each. |
-| 3–6 | Not started | [Approved scope and gates](ROADMAP.md) |
+| 3 | Complete locally | [Container evidence](PHASE_3.md#post-review-gate): 61 Compose steps on Ubuntu, including image inputs, readiness termination, persistence and cleanup. Full Python: Windows 574 passed/4 Linux-only skips, Ubuntu 578 passed; Node 3 passed on each. |
+| 4–6 | Not started | [Approved scope and gates](ROADMAP.md) |
 
 Starting code revision: `738b03f7390e1eea606ce19492a00f826f8744c6`.
 Phase 0 documentation commit: `9ae2170`.
 Phase 1 dependency and verification commits: `f82d0a3`, `6fb4715`.
+Phase 2 integration commit: `d9e7faa`.
 No hosted CI run or hosted publication is authorized or claimed.
 Node `ws` was updated to 8.23.0 after fresh installation exposed advisories in
 the former lock. All service data and Git remotes for these checks were local

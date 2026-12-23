@@ -193,6 +193,45 @@ run returns 130. Inspect the current run's summary and per-lane logs before
 sharing; artifacts may contain local paths and synthetic reports. The
 [Phase 2 plan](development/PHASE_2.md) lists the individual acceptance checks.
 
+## Opt-in container checks
+
+Use a trusted checkout on a single-user Linux x86-64 host with Python 3.12,
+Git, Docker Engine 28+ on `/var/run/docker.sock`, Docker Buildx and Compose v2
+with `up --wait`. Docker access gives broad control over the host. Use a
+disposable VM for isolation. The build can download base images, Debian
+packages and Python wheels. Run from the project root:
+
+```sh
+python scripts/verify_containers.py
+```
+
+This stages tracked build inputs from the current working tree. Stage new
+inputs in Git first. When adding, removing or renaming runtime files, update
+the exact paths in `.dockerignore` too. Run `python -m pytest -q
+tests/test_container_config.py` in the Git checkout to check the list against
+the index. Local code changes to listed files still affect the image. Review
+the checkout and use a clean tree when verifying a candidate.
+
+The verifier uses a private project, throwaway data and credentials,
+an ephemeral host loopback port, mock AI, disabled email and scheduled pulls,
+and a local Git fixture. It checks two expected failures, a fresh install,
+shutdown and recreation with the same database, cache volumes and files.
+The second cycle must recover the original report and accept another log.
+
+Read `containers.json` and the step logs under `test-results/containers/`
+(or `--artifacts DIR`). A missing runtime is blocked. Evidence is local and
+may include paths and synthetic service data. A failed cleanup fails the run.
+For recovery after interruption, locate the exact project and scratch directory
+in the report. Allow the verifier to finish cleanup on SIGTERM or Ctrl+C.
+If a mutating CLI was terminated, the daemon may still be working even when
+the CLI process tree has stopped. Recheck project resources after daemon
+work finishes. Compare Docker project labels and mounts to that directory;
+if ownership is uncertain, leave resources alone. Clean up only the verified
+disposable project. Do not use global prune or delete volumes on a developer
+stack. Downloaded base images and reusable build cache can remain. See the
+[Compose upgrade notes](ARCHITECTURE.md#upgrading-an-existing-project) before
+touching an existing installation.
+
 ## Updating the pinned versions
 
 Resolve root `requirements.txt` in a new empty Python 3.12 environment. Capture
