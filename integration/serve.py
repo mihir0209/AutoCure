@@ -97,6 +97,13 @@ def serve(control, *, fixture=False):
             _instrument(control, main.get_github_service())
 
         class ControlledServer(uvicorn.Server):
+            async def startup(self, sockets=None):
+                await super().startup(sockets=sockets)
+                if not self.started or self.should_exit or self.force_exit or self.lifespan.should_exit:
+                    raise RuntimeError('Application failed or exited during startup')
+                (control / 'port.tmp').write_text(str(port), encoding='ascii')
+                (control / 'port.tmp').replace(control / 'port')
+
             async def on_tick(self, counter):
                 return (control / 'stop').exists() or await super().on_tick(counter)
 
@@ -104,8 +111,6 @@ def serve(control, *, fixture=False):
         # silently cancel outstanding requests and return with a zero exit.
         server = ControlledServer(uvicorn.Config(main.app, host=host, port=port,
                                                 loop=main.SERVER_LOOP, lifespan='on'))
-        (control / 'port.tmp').write_text(str(port), encoding='ascii')
-        (control / 'port.tmp').replace(control / 'port')
         server.run(sockets=[listener])
         if (not server.started or server.force_exit or server.lifespan.should_exit
                 or not (control / 'stop').exists()):

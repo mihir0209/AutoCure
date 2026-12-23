@@ -1,5 +1,7 @@
 """Offline tests of the integration gate. Never launch a real application or DB."""
 
+import asyncio
+from contextlib import nullcontext
 import io
 import json
 import math
@@ -8,6 +10,7 @@ import socket
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
@@ -245,14 +248,58 @@ def test_redis_multicall_executable_keeps_invocation_name(runner, tmp_path, monk
     assert runner.main(['redis', '--redis-server', link.name, '--artifacts', 'evidence']) == 0
 
 
-def test_server_cannot_record_forced_exit_as_graceful(runner, tmp_path, monkeypatch):
+@pytest.fixture
+def controlled_server(runner, tmp_path, monkeypatch):
     from integration import serve
 
     monkeypatch.setattr(sys, 'path', sys.path.copy())
     monkeypatch.setitem(sys.modules, 'main', SimpleNamespace(app=object(), SERVER_LOOP='auto'))
-    for key, value in dict(GIT_ALLOW_PROTOCOL='file', AI_PROVIDER='mock', ENABLE_EMAIL_NOTIFICATIONS='false',
-                           PYTHON_DOTENV_DISABLED='1', AUTOCURE_DATA_ROOT=str(tmp_path.parent / 'app')).items():
-        monkeypatch.setenv(key, value)
+    env = dict(GIT_ALLOW_PROTOCOL='file', AI_PROVIDER='mock', ENABLE_EMAIL_NOTIFICATIONS='false',
+               PYTHON_DOTENV_DISABLED='1', AUTOCURE_DATA_ROOT=str(tmp_path.parent / 'app'))
+    monkeypatch.setattr(serve, 'os', SimpleNamespace(environ=env))
+    listener = Mock()
+    listener.getsockname.return_value = ('127.0.0.1', 43210)
+    monkeypatch.setattr(serve, 'socket', SimpleNamespace(socket=lambda: nullcontext(listener)))
+    return serve, listener
+
+
+@pytest.mark.parametrize('fault', [None, 'exception', 'not-started', 'early-exit', 'forced-exit', 'lifespan'])
+def test_server_publishes_port_only_after_startup(controlled_server, tmp_path, monkeypatch, fault):
+    serve, listener = controlled_server
+    port, pending, stopped = tmp_path / 'port', tmp_path / 'port.tmp', tmp_path / 'stopped'
+
+    async def startup(server, sockets):
+        assert sockets == [listener]
+        assert not port.exists() and not pending.exists()
+        if fault == 'exception':
+            raise OSError('Injected startup failure')
+        server.started = fault != 'not-started'
+        server.should_exit = fault == 'early-exit'
+        server.force_exit = fault == 'forced-exit'
+        server.lifespan = SimpleNamespace(should_exit=fault == 'lifespan')
+
+    def run(server, sockets):
+        listener.bind.assert_called_once_with(('127.0.0.1', 0))
+        assert not port.exists() and not pending.exists()
+        asyncio.run(server.startup(sockets=sockets))
+        assert fault is None, 'Invalid startup returned normally'
+        assert port.read_bytes() == b'43210'
+        assert not pending.exists() and not stopped.exists()
+        (tmp_path / 'stop').touch()
+
+    monkeypatch.setattr(serve.uvicorn.Server, 'startup', startup)
+    monkeypatch.setattr(serve.uvicorn.Server, 'run', run)
+    if fault is None:
+        serve.serve(tmp_path)
+        assert stopped.exists()
+    else:
+        with pytest.raises(OSError if fault == 'exception' else RuntimeError):
+            serve.serve(tmp_path)
+        assert not port.exists() and not pending.exists() and not stopped.exists()
+
+
+def test_server_cannot_record_forced_exit_as_graceful(controlled_server, tmp_path, monkeypatch):
+    serve, _ = controlled_server
 
     def force_exit(server, sockets):
         assert server.config.timeout_graceful_shutdown is None

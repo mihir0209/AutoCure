@@ -157,9 +157,12 @@ def _publish(ctx: Context, page: Page, app: Server, detail: dict, action: str, e
 
     saved = wait_for(finished)
     assert saved['branch_name'] == branch and saved['proposals'] == detail['proposals']
-    # Refresh from persisted state regardless of when the dashboard WebSocket updated.
     page.keyboard.press('Escape')
-    page.get_by_role('button', name='Refresh', exact=True).click()
+    page.get_by_role('dialog', name='Proposed changes', exact=True).wait_for(state='hidden')
+    # A WebSocket update may already show the terminal state in the old table.
+    reloaded = page.reload()
+    assert reloaded is not None and reloaded.ok
+    assert reloaded.url == app.url + '/reports' and reloaded.request.redirected_from is None
     page.locator('#rptTableBody').get_by_text(expected.title(), exact=True).wait_for()
     dialog = _open_changes(page, detail['proposals'][0])
     if expected == 'failed':
