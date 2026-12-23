@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import os
 import smtplib
+import ssl
 import uuid
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -1946,16 +1947,16 @@ class EmailService:
 
             loop = asyncio.get_event_loop()
             await loop.run_in_executor(None, self._send_smtp, msg)
-            logger.info(f"Email sent to {to}")
+            logger.info("Email sent")
             return True
         except Exception as e:
-            logger.error(f"Failed to send email: {e}")
+            logger.error("Failed to send email: %s", type(e).__name__)
             return False
 
     def _send_smtp(self, msg: MIMEMultipart):
         """Blocking SMTP send (called via executor)."""
-        with smtplib.SMTP(self.config.smtp_server, self.config.smtp_port) as server:
-            server.starttls()
+        with smtplib.SMTP(self.config.smtp_server, self.config.smtp_port, timeout=10) as server:
+            server.starttls(context=ssl.create_default_context())
             server.login(self.config.sender_email, self.config.sender_password)
             server.send_message(msg)
 

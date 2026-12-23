@@ -179,6 +179,32 @@ Playwright's OS dependencies first. External dashboard assets are blocked in
 this test. Headless screenshots cover desktop and narrow layouts, not physical
 phones or external icon delivery.
 
+### Local provider and mail checks
+
+Use the same full Python 3.12 environment and Git. These two checks require
+neither a browser nor an installed database server. Leave real credentials out.
+
+```sh
+python scripts/verify_integration.py providers
+python scripts/verify_integration.py smtp
+```
+
+`providers` runs Groq, Cerebras and Azure OpenAI request handling against a
+local HTTP stub. It checks a read-only tool call, analysis, proposals, review,
+retries and invalid replies. `smtp` starts a local sink with a temporary
+certificate. It verifies STARTTLS, authentication and receipt of one synthetic
+message. The saved report must survive disabled mail, missing credentials and
+each injected protocol failure. The sink cannot forward mail.
+
+Each worker uses a private numeric loopback endpoint and checks audited Python
+connections against observations from the peer. This is a test of these clients,
+not operating-system network isolation. A mismatch or blocked connection fails
+the scenario, including when the client handled the exception. Inspect case
+summaries and counts in `worker.log`. Live API compatibility, provider quotas
+and mailbox delivery remain untested. See the [contract and failure cases](development/PHASE_4.md).
+
+### Combined run and evidence
+
 To run every lane sequentially:
 
 ```sh

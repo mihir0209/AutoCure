@@ -7,105 +7,224 @@ Features:
 - Chat history: analysis → fix conversation is shared (saves tokens)
 - Repository tools: search_code, dir_tree, read_file (AI calls on demand)
 - Code review for pull requests
-- Robust JSON extraction with fallback parsing
+- Strict provider and model response validation
 """
 
 import asyncio
 import json
+import math
 import os
 import re
-from typing import Optional, List, Dict, Any, Tuple
+import ssl
 from datetime import datetime, timezone
+from typing import Annotated, Any, Dict, List, Literal, Optional
+
 import aiohttp
+from jsonschema import Draft4Validator
+from pydantic import Field, PositiveInt, model_validator
 
 from config import get_config
 from services.ast_review_service import get_ast_review_service
 from utils.models import (
-    DetectedError, ASTContext, RootCauseAnalysis, FixProposal,
-    PRInfo, CodeReviewComment, CodeReviewResult, ErrorReplicationSummary,
-    AIAnalysisResponse, AIFixResponse, AICodeReviewResponse,
+    DetectedError, RootCauseAnalysis, FixProposal, PRInfo, CodeReviewResult,
+    ErrorReplicationSummary, AIAnalysisResponse, ErrorPinPoint,
+    AIFixResponse, AIFixProposalResponse, AICodeReviewResponse, AIReviewCommentResponse,
 )
 from utils.logger import setup_colored_logger
-from pydantic import ValidationError
 
 
 logger = setup_colored_logger("ai_analyzer")
 
 
 # ════════════════════════════════════════════════════════════════
-#  Helpers
+#  Provider response contracts
 # ════════════════════════════════════════════════════════════════
 
-def _extract_json(text: str) -> dict:
-    """
-    Extract JSON from AI response, handling markdown fences and preamble.
-    Returns empty dict on failure (fallback for legacy code).
-    """
-    if not text:
-        return {}
+# Tighten the wire format without changing defaults used by local callers.
+_NonBlank = Annotated[str, Field(pattern=r"\S")]
+_Confidence = Annotated[float, Field(ge=0, le=1, allow_inf_nan=False)]
 
-    # Strip <think>...</think> tags (DeepSeek / reasoning models)
-    text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL).strip()
 
-    # Strip markdown code fences
-    text = re.sub(r'^```(?:json)?\s*', '', text, flags=re.MULTILINE)
-    text = re.sub(r'```\s*$', '', text, flags=re.MULTILINE)
+class _Pin(ErrorPinPoint):
+    file: _NonBlank
+    line: PositiveInt
 
-    # Try direct parse first
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
 
-    # Find the outermost { ... }
-    depth = 0
-    start = None
-    for i, ch in enumerate(text):
-        if ch == '{':
-            if depth == 0:
-                start = i
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0 and start is not None:
-                candidate = text[start:i + 1]
-                # Remove trailing commas before } or ]
-                candidate = re.sub(r',\s*([}\]])', r'\1', candidate)
-                try:
-                    return json.loads(candidate)
-                except json.JSONDecodeError:
-                    pass  # keep looking
+class _Analysis(AIAnalysisResponse):
+    root_cause: _NonBlank
+    confidence: _Confidence
+    error_pin: Optional[_Pin] = None
 
-    return {}
+
+class _Proposal(AIFixProposalResponse):
+    target_file: _NonBlank
+    line_number: PositiveInt
+    confidence: _Confidence
+
+    @model_validator(mode="after")
+    def check_edit(self):
+        # Match the line semantics of github_service._edit_source without
+        # changing the whitespace of either piece of code.
+        old, new = self.original_code.splitlines(), self.suggested_code.splitlines()
+        if not old or not new or old == new or not old[0].strip() or not self.suggested_code.strip():
+            raise ValueError("Unusable edit")
+        return self
+
+
+class _Fixes(AIFixResponse):
+    proposals: List[_Proposal]
+
+
+class _Comment(AIReviewCommentResponse):
+    file_path: _NonBlank
+    line_number: PositiveInt
+    message: _NonBlank
+
+
+class _Review(AICodeReviewResponse):
+    overall_assessment: Literal["approve", "request_changes", "comment"]
+    overall_score: float = Field(ge=0, le=100, allow_inf_nan=False)
+    summary: _NonBlank
+    comments: List[_Comment] = Field(default_factory=list)
+
+
+def _unique_keys(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return result
+
+
+def _finite_number(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError("Nonfinite JSON number")
+    return number
+
+
+def _json_object(text: str) -> dict:
+    if not isinstance(text, str):
+        raise ValueError("Expected JSON text")
+    data = json.loads(text, object_pairs_hook=_unique_keys,
+                      parse_float=_finite_number, parse_constant=_finite_number)
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object")
+    return data
+
+
+def _without_reasoning(text: str) -> str:
+    text = text.strip()
+    if text.startswith("<think>"):
+        thoughts, closing, answer = text.removeprefix("<think>").partition("</think>")
+        if closing and "<think>" not in thoughts:
+            return answer.strip()
+    return text
+
+
+# Prose can introduce an object or a fence. Never skip an earlier JSON value
+# (including an incomplete array, object or quoted string) to find an answer.
+_PREAMBLE = re.compile(r"^[^\W\d_][\w\s'’.,:!?()—–-]*[\s:](?=\{|```)")
+_JSON_SCALAR = re.compile(r"\b(?:true|false|null|NaN|Infinity)\b|(?<!\w)\d")
 
 
 def _parse_with_pydantic(text: str, model_class):
+    """Unwrap only a leading explanation and a complete Markdown fence.
+
+    Decode the entire remaining document, so a malformed outer structure can
+    never be skipped in search of a nested answer.
     """
-    Parse AI response using Pydantic model for robust validation.
-    Falls back to JSON extraction if Pydantic parsing fails.
-    
-    Returns: (parsed_model_or_dict, success: bool)
-    """
-    if not text:
-        return {}, False
-    
-    # Extract JSON first
-    data = _extract_json(text)
-    if not data:
-        logger.warning(f"Could not extract JSON from AI response (len={len(text)})")
-        return {}, False
-    
-    # Try Pydantic validation
     try:
-        validated = model_class(**data)
-        return validated, True
-    except ValidationError as e:
-        logger.warning(f"Pydantic validation failed for {model_class.__name__}: {e}")
-        # Return raw dict as fallback
-        return data, False
-    except Exception as e:
-        logger.error(f"Unexpected error in Pydantic parsing: {e}")
-        return data, False
+        if not isinstance(text, str):
+            raise ValueError("Expected model text")
+        text = _without_reasoning(text)
+        preamble = _PREAMBLE.match(text)
+        if preamble:
+            # Even a later line of introductory text can be a separate answer.
+            if _JSON_SCALAR.search(preamble[0]):
+                raise ValueError("Ambiguous model response")
+            text = text[preamble.end():]
+        if text.startswith("```") and text.endswith("```"):
+            text = re.sub(r"^```(?:json)?", "", text[:-3], flags=re.IGNORECASE)
+        return model_class.model_validate(_json_object(text), strict=True)
+    except (ValueError, RecursionError) as exc:
+        logger.warning("AI response %s: %s", model_class.__name__, type(exc).__name__)
+        return None
+
+
+def _validate_tool_calls(calls: List[Dict], tools: Optional[List[Dict]]) -> None:
+    """Check the entire batch against the definitions sent with this request."""
+    schemas = {tool["function"]["name"]: tool["function"]["parameters"]
+               for tool in tools or [] if tool["type"] == "function"}
+    seen = set()
+    for call in calls:
+        if not isinstance(call, dict) or call.get("type") != "function":
+            raise ValueError("Invalid tool call")
+        call_id = call.get("id")
+        if not isinstance(call_id, str) or not call_id.strip() or call_id in seen:
+            raise ValueError("Invalid tool id")
+        seen.add(call_id)
+        function = call.get("function")
+        if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+            raise ValueError("Invalid tool function")
+        schema = schemas.get(function["name"])
+        if not schema:
+            raise ValueError("Undeclared tool")
+        arguments = _json_object(function.get("arguments"))
+        # Draft 4 distinguishes JSON integers from floating-point values like 1.0.
+        validator = Draft4Validator({**schema, "additionalProperties": False})
+        if not validator.is_valid(arguments):
+            raise ValueError("Invalid tool arguments")
+        for key in schema.get("required", []):
+            if isinstance(arguments[key], str) and not arguments[key].strip():
+                raise ValueError("Blank tool argument")
+
+
+def _response_message(data: dict, tools: Optional[List[Dict]]) -> Dict:
+    choices = data.get("choices") if isinstance(data, dict) else None
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        raise ValueError("Invalid choices")
+    choice = choices[0]
+    message = choice.get("message")
+    if not isinstance(message, dict) or message.get("role", "assistant") != "assistant":
+        raise ValueError("Invalid assistant message")
+    if message.get("function_call") is not None:
+        raise ValueError("Unexpected legacy function call")
+    calls = message.get("tool_calls")
+    if calls is not None and not isinstance(calls, list):
+        raise ValueError("Invalid tool calls")
+    expected = "tool_calls" if calls else "stop"
+    if choice.get("finish_reason", expected) != expected:
+        raise ValueError("Incomplete response")
+    content = message.get("content")
+    if calls:
+        if content is not None and not isinstance(content, str):
+            raise ValueError("Invalid tool message content")
+        _validate_tool_calls(calls, tools)
+        return {"role": "assistant", **message}
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("Missing assistant content")
+    return message
+
+
+def _retry_delay(value, fallback: float = 0.0) -> float:
+    try:
+        # float() also accepts Python digit separators, unlike an HTTP number.
+        if isinstance(value, str) and (not value.isascii() or "_" in value):
+            return fallback
+        seconds = float(value)
+    except (ValueError, TypeError, OverflowError):
+        return fallback
+    return min(seconds, 30.0) if math.isfinite(seconds) and seconds >= 0 else fallback
+
+
+def _retryable_exception(exc: Exception) -> bool:
+    # TLS and fingerprint failures also belong to aiohttp's connection family.
+    if isinstance(exc, (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch,
+                        aiohttp.InvalidURL, ssl.SSLError)):
+        return False
+    if isinstance(exc, aiohttp.ClientConnectorError) and isinstance(exc.os_error, ssl.SSLError):
+        return False
+    return isinstance(exc, (aiohttp.ClientConnectionError, asyncio.TimeoutError))
 
 
 class AIAnalyzer:
@@ -135,6 +254,7 @@ class AIAnalyzer:
             return True
         active_key = getattr(self.config, "active_api_key", "")
         if not active_key or active_key.strip().lower() in (
+            "",
             "your_groq_api_key_here",
             "your_cerebras_api_key_here",
             "your_api_key_here",
@@ -535,44 +655,29 @@ class AIAnalyzer:
         repo_index = get_repo_index(repo_path) if repo_path else None
         tools = TOOL_DEFINITIONS if repo_index else None
 
+        max_rounds = min(max_rounds, 5)
         for round_num in range(max_rounds + 1):
             response_msg = await self._raw_api_call(messages, tools=tools)
 
-            tool_calls = response_msg.get("tool_calls") or []
-            content = response_msg.get("content") or ""
-
-            if not tool_calls or not repo_index or round_num >= max_rounds:
-                # Final answer — append and return
-                if content:
-                    content = re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
-                messages.append({"role": "assistant", "content": content})
+            tool_calls = response_msg.get("tool_calls")
+            if not tool_calls or round_num == max_rounds:
+                # A request for another tool is never a final answer, even
+                # when it includes plausible-looking content.
+                content = "{}" if tool_calls else response_msg["content"]
+                messages.append({"role": "assistant", "content": _without_reasoning(content)})
                 return content
 
             # Append the assistant's tool-calling message (preserves tool_calls field)
             messages.append(response_msg)
 
-            # Execute each requested tool
+            # _raw_api_call has validated every call in this message.
             for tc in tool_calls:
-                func_name = tc["function"]["name"]
-                try:
-                    func_args = json.loads(tc["function"]["arguments"])
-                except (json.JSONDecodeError, KeyError):
-                    func_args = {}
-
-                result = execute_tool(repo_index, func_name, func_args)
-                # Cap tool output to control token usage
-                result = result[:4000]
-
-                logger.info(
-                    f"Tool [{round_num+1}] {func_name}"
-                    f"({', '.join(f'{k}={v!r}' for k, v in func_args.items())}) "
-                    f"→ {len(result)} chars"
-                )
-
+                function = tc["function"]
+                result = execute_tool(repo_index, function["name"], _json_object(function["arguments"]))
                 messages.append({
                     "role": "tool",
                     "tool_call_id": tc["id"],
-                    "content": result,
+                    "content": result[:4000],
                 })
 
         return "{}"
@@ -635,43 +740,38 @@ class AIAnalyzer:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
 
-        delay = self.base_delay
-
-        for attempt in range(self.max_retries):
+        delay = _retry_delay(self.base_delay)
+        for attempt in range(1, self.max_retries + 1):
+            wait = delay
             try:
-                async with aiohttp.ClientSession() as session:
+                async with aiohttp.ClientSession(trust_env=False) as session:
                     async with session.post(
                         url,
                         headers=headers,
                         json=payload,
                         timeout=aiohttp.ClientTimeout(total=120),
+                        allow_redirects=False,
                     ) as response:
-                        if response.status == 200:
-                            data = await response.json()
-                            return data["choices"][0]["message"]
+                        status = response.status
+                        if status == 200:
+                            return _response_message(await response.json(loads=_json_object), tools)
 
-                        elif response.status == 429:
-                            retry_after = response.headers.get("Retry-After")
-                            wait = float(retry_after) if retry_after else delay
-                            logger.warning(f"Rate limited (429), waiting {wait:.1f}s (attempt {attempt+1})")
-                            await asyncio.sleep(wait)
-                            delay = min(delay * 2, 30)
-                            continue
+                        logger.warning("AI HTTP %d (attempt %d/%d)", status, attempt, self.max_retries)
+                        if status == 429:
+                            wait = _retry_delay(response.headers.get("Retry-After"), delay)
+                        elif status != 408 and not 500 <= status < 600:
+                            break
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("AI %s (attempt %d/%d)", type(exc).__name__, attempt, self.max_retries)
+                if not _retryable_exception(exc):
+                    break
 
-                        else:
-                            error_text = await response.text()
-                            logger.error(f"AI API error {response.status}: {error_text[:300]}")
-
-            except asyncio.TimeoutError:
-                logger.warning(f"AI API timeout (attempt {attempt+1})")
-            except Exception as e:
-                logger.error(f"AI API call failed (attempt {attempt+1}): {e}")
-
-            if attempt < self.max_retries - 1:
-                await asyncio.sleep(delay)
+            if attempt < self.max_retries:
+                await asyncio.sleep(wait)
                 delay = min(delay * 2, 30)
 
-        logger.error("All AI API retries exhausted")
         return {"content": "{}"}
 
     # ──────────────────────────────────────────────────────────
@@ -685,103 +785,30 @@ class AIAnalyzer:
             messages.append({"role": "system", "content": system_prompt})
         messages.append({"role": "user", "content": prompt})
         msg = await self._raw_api_call(messages)
-        content = msg.get("content", "")
-        return re.sub(r'<think>.*?</think>', '', content, flags=re.DOTALL).strip()
+        return msg["content"]
 
     # ══════════════════════════════════════════════════════════
     #  Response Parsers
     # ══════════════════════════════════════════════════════════
 
     def _parse_analysis_response(self, response: str, error: DetectedError) -> RootCauseAnalysis:
-        """Parse AI analysis response into RootCauseAnalysis object with Pydantic validation."""
-        # Try Pydantic validation first
-        parsed_data, validation_success = _parse_with_pydantic(response, AIAnalysisResponse)
-        
-        if validation_success and isinstance(parsed_data, AIAnalysisResponse):
-            # Use validated Pydantic model
-            return RootCauseAnalysis(
-                error=error,
-                root_cause=parsed_data.root_cause,
-                error_category=parsed_data.error_category,
-                severity=parsed_data.severity,
-                confidence=parsed_data.confidence,
-                additional_context=parsed_data.additional_context,
-                affected_components=parsed_data.affected_components or [],
-                error_pin_file=parsed_data.error_pin.file if parsed_data.error_pin else "",
-                error_pin_line=parsed_data.error_pin.line if parsed_data.error_pin else 0,
-                error_pin_reason=parsed_data.error_pin.reason if parsed_data.error_pin else "",
-            )
-        
-        # Fallback to manual dict parsing
-        data = parsed_data if isinstance(parsed_data, dict) else {}
-        logger.warning(f"Using fallback parsing for analysis response (validation failed)")
-        
+        analysis = _parse_with_pydantic(response, _Analysis)
+        if analysis is None:
+            return RootCauseAnalysis(error=error, confidence=0)
+        pin = analysis.error_pin
         return RootCauseAnalysis(
             error=error,
-            root_cause=data.get("root_cause", "Unable to determine root cause"),
-            error_category=data.get("error_category", "unknown"),
-            severity=data.get("severity", "medium"),
-            confidence=float(data.get("confidence", 0.5)),
-            additional_context=data.get("additional_context", ""),
-            affected_components=data.get("affected_components", []),
-            error_pin_file=data.get("error_pin_file", ""),
-            error_pin_line=int(data.get("error_pin_line", 0)) if data.get("error_pin_line") else 0,
-            error_pin_reason=data.get("error_pin_reason", ""),
+            **analysis.model_dump(exclude={"error_pin"}),
+            error_pin_file=pin.file if pin else "",
+            error_pin_line=pin.line if pin else 0,
+            error_pin_reason=pin.reason if pin else "",
         )
 
     def _parse_fix_response(self, response: str, error: DetectedError) -> List[FixProposal]:
-        """Parse AI fix response into FixProposal objects with Pydantic validation."""
-        # Try Pydantic validation first
-        parsed_data, validation_success = _parse_with_pydantic(response, AIFixResponse)
-        
-        if validation_success and isinstance(parsed_data, AIFixResponse):
-            # Use validated Pydantic model
-            proposals = []
-            for p in parsed_data.proposals:
-                proposals.append(FixProposal(
-                    target_file=p.target_file,
-                    line_number=p.line_number,
-                    original_code=p.original_code,
-                    suggested_code=p.suggested_code,
-                    explanation=p.explanation,
-                    risk_level=p.risk_level,
-                    confidence=p.confidence,
-                    side_effects=p.side_effects or [],
-                ))
-            return proposals
-        
-        # Fallback to manual dict parsing
-        data = parsed_data if isinstance(parsed_data, dict) else {}
-        logger.warning(f"Using fallback parsing for fix response (validation failed)")
-        raw_proposals = data.get("proposals", [])
-
-        proposals = []
-        for p in raw_proposals:
-            proposals.append(FixProposal(
-                target_file=p.get("target_file", str(error.source_file or "unknown")),
-                line_number=int(p.get("line_number", error.line_number or 0)),
-                original_code=p.get("original_code", ""),
-                suggested_code=p.get("suggested_code", p.get("code_suggestion", "")),
-                explanation=p.get("explanation", p.get("description", "No explanation")),
-                risk_level=p.get("risk_level", "medium"),
-                confidence=float(p.get("confidence", 0.5)),
-                side_effects=p.get("side_effects", p.get("potential_side_effects", [])),
-            ))
-
-        if not proposals and data:
-            if "suggested_code" in data or "original_code" in data:
-                proposals.append(FixProposal(
-                    target_file=data.get("target_file", str(error.source_file or "unknown")),
-                    line_number=int(data.get("line_number", error.line_number or 0)),
-                    original_code=data.get("original_code", ""),
-                    suggested_code=data.get("suggested_code", ""),
-                    explanation=data.get("explanation", ""),
-                    risk_level=data.get("risk_level", "medium"),
-                    confidence=float(data.get("confidence", 0.5)),
-                    side_effects=data.get("side_effects", []),
-                ))
-
-        return proposals
+        fixes = _parse_with_pydantic(response, _Fixes)
+        if fixes is None:
+            return []
+        return [FixProposal(**proposal.model_dump()) for proposal in fixes.proposals]
 
     def _parse_review_response(
         self,
@@ -789,66 +816,18 @@ class AIAnalyzer:
         pr_info: PRInfo,
         ast_review: Optional[Dict[str, Any]] = None,
     ) -> CodeReviewResult:
-        """Parse AI code review response into CodeReviewResult with Pydantic validation."""
-        # Try Pydantic validation first
-        parsed_data, validation_success = _parse_with_pydantic(response, AICodeReviewResponse)
-        
-        if validation_success and isinstance(parsed_data, AICodeReviewResponse):
-            # Use validated Pydantic model
-            comments = []
-            for c in parsed_data.comments:
-                comments.append(CodeReviewComment(
-                    file_path=c.file_path,
-                    line_number=c.line_number,
-                    severity=c.severity,
-                    comment_type=c.comment_type,
-                    message=c.message,
-                    suggested_fix=c.suggested_fix,
-                ))
-            
-            return CodeReviewResult(
-                pr_info=pr_info,
-                overall_score=parsed_data.overall_score,
-                overall_assessment=parsed_data.overall_assessment,
-                summary=parsed_data.summary,
-                comments=comments,
-                highlights=parsed_data.highlights or [],
-                approved=parsed_data.overall_assessment == "approve",
-                ast_insights=parsed_data.ast_insights or (ast_review or {}).get("summary", ""),
-                ast_diffs=(ast_review or {}).get("ast_diffs", []),
-                reference_traces=(ast_review or {}).get("reference_traces", []),
-                manual_flags=(ast_review or {}).get("manual_flags", []),
-                reviewed_at=datetime.now(timezone.utc),
-            )
-        
-        # Fallback to manual dict parsing
-        data = parsed_data if isinstance(parsed_data, dict) else {}
-        logger.warning(f"Using fallback parsing for review response (validation failed)")
-
-        comments = []
-        for c in data.get("comments", []):
-            raw_line = c.get("line_number", c.get("line", 0))
-            comments.append(CodeReviewComment(
-                file_path=c.get("file_path", c.get("file", "")),
-                line_number=int(raw_line) if raw_line is not None else 0,
-                severity=c.get("severity", "info"),
-                comment_type=c.get("comment_type", c.get("category", "suggestion")),
-                message=c.get("message", c.get("comment", "")),
-                suggested_fix=c.get("suggested_fix", c.get("suggestion")),
-            ))
-
+        review = _parse_with_pydantic(response, _Review)
+        if review is None:
+            review = _Review(overall_assessment="comment", overall_score=0, summary="Review unavailable")
+        ast_review = ast_review or {}
         return CodeReviewResult(
             pr_info=pr_info,
-            overall_score=float(data.get("overall_score", 0.0)),
-            overall_assessment=data.get("overall_assessment", "comment"),
-            summary=data.get("summary", "Review completed"),
-            comments=comments,
-            highlights=data.get("highlights", []),
-            approved=data.get("overall_assessment", "comment") == "approve",
-            ast_insights=data.get("ast_insights", (ast_review or {}).get("summary", "")),
-            ast_diffs=(ast_review or {}).get("ast_diffs", []),
-            reference_traces=(ast_review or {}).get("reference_traces", []),
-            manual_flags=(ast_review or {}).get("manual_flags", []),
+            **review.model_dump(exclude={"ast_insights"}),
+            approved=review.overall_assessment == "approve",
+            ast_insights=review.ast_insights or ast_review.get("summary", ""),
+            ast_diffs=ast_review.get("ast_diffs", []),
+            reference_traces=ast_review.get("reference_traces", []),
+            manual_flags=ast_review.get("manual_flags", []),
             reviewed_at=datetime.now(timezone.utc),
         )
 

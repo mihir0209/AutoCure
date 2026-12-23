@@ -1,8 +1,10 @@
 """Run one scenario inside the verification runner's owned process tree."""
 
+import asyncio
 import inspect
 from importlib.util import find_spec
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -15,6 +17,9 @@ if __name__ == '__main__':
 
 from integration.support import Blocked, Context
 from scripts.verify import _write_report
+
+
+PEER_LANES = ('providers', 'smtp')
 
 
 def _run(scenario, ctx):
@@ -42,7 +47,9 @@ def _dispatch(ctx):
     if not shutil.which('git'):
         raise Blocked('Git is required on PATH')
     required = ('httpx', 'fastapi', 'uvicorn', 'websockets', 'multipart', 'jinja2', 'pydantic',
-                'dotenv', 'aiohttp', 'tree_sitter', 'tree_sitter_languages', 'redis')
+                'dotenv', 'aiohttp', 'jsonschema', 'tree_sitter', 'tree_sitter_languages', 'redis')
+    if ctx.lane == 'smtp':
+        required += ('cryptography',)
     missing = [name for name in required if find_spec(name) is None]
     if missing:
         raise Blocked(f"Install the full Python requirements; missing: {', '.join(missing)}")
@@ -67,6 +74,12 @@ def _dispatch(ctx):
             raise Blocked('Supply --browser-path with the installed Playwright browser cache')
         from integration import browser
         _run(browser.run, ctx)
+    elif ctx.lane == 'providers':
+        from integration import providers
+        _run(providers.run, ctx)
+    elif ctx.lane == 'smtp':
+        from integration import smtp
+        _run(smtp.run, ctx)
     else:
         raise ValueError(f'Unknown integration lane {ctx.lane}')
 
@@ -96,11 +109,20 @@ def main(lane, artifacts, options):
                 GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME='Integration', GIT_COMMITTER_NAME='Integration',
                 GIT_AUTHOR_EMAIL='integration@example.invalid', GIT_COMMITTER_EMAIL='integration@example.invalid',
             )
+            # Only explicit case summaries belong in the peer logs. Even a
+            # library's error handler can include a request or server reply.
+            if lane in PEER_LANES:
+                logging.disable(logging.CRITICAL)
             _dispatch(ctx)
     except Blocked as exc:
         ctx.note(f'Blocked: {exc}')
         _write_report(completion, {'lane': lane, 'status': 'blocked', 'error': str(exc)})
         return 2
+    except (Exception, asyncio.CancelledError) as exc:
+        if lane not in PEER_LANES:
+            raise
+        ctx.note(f'Local peer check failed: {type(exc).__name__}')
+        return 1
     _write_report(completion, {'lane': lane, 'status': 'passed'})
     return 0
 

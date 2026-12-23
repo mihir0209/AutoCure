@@ -14,13 +14,13 @@ At startup, [validate_production_config](../src/utils/validators.py) logs warnin
 
 ## Model responses
 
-[AIAnalyzer](../src/services/ai_analyzer.py) extracts JSON from provider output, including fenced JSON and objects surrounded by explanatory text. It tries a Pydantic response model first. If validation fails, the parser can use the extracted dictionary with defaults. For example, a missing diagnosis defaults to `Unable to determine root cause` with confidence `0.5` when neither value is present. Invalid conversions or model values can still fail the analysis and produce `analysis_failed`.
+[AIAnalyzer](../src/services/ai_analyzer.py) expects one complete JSON object. It accepts a Markdown code fence, a leading reasoning block and simple introductory prose. Duplicate keys, multiple answers, incomplete documents and nonfinite numbers fail validation. It checks the provider envelope and each complete batch of tool requests before executing any tool. At most five batches can run, followed by one opportunity to return a final answer.
 
 | Response model | Checks and limits |
 | --- | --- |
-| `AIAnalysisResponse` | Requires a root cause. An optional `error_pin` specifies a file, line and reason. Category and severity are strings. |
-| `AIFixResponse` | Accepts an empty proposal list. Each `AIFixProposalResponse` requires a target file, line number, original code, suggested code and explanation. Risk is a string. |
-| `AICodeReviewResponse` | Accepts an assessment, numeric score and comments. The model does not constrain the assessment to an enum or the score to a fixed range. |
+| Analysis | Requires a nonblank cause and numeric confidence from 0 to 1. An optional `error_pin` requires a file and positive line. Invalid analysis yields `Unable to determine root cause` with confidence 0. |
+| Fix proposals | Each proposal needs a target, positive line number, original and changed code, explanation and confidence from 0 to 1. An invalid batch yields no proposals. |
+| Review | Requires `approve`, `request_changes` or `comment`, a score from 0 to 100 and a summary. Each inline comment requires a file, positive line and message. Invalid reviews yield `comment`, score 0 and `Review unavailable`, with local AST findings preserved. |
 
 The final `RootCauseAnalysis` and `FixProposal` models constrain confidence to the range 0–1. Mock mode uses a fixed initial confidence of `0.95`. A mock proposal requires a supported single-line Python change found by [ASTPatcher](../src/healing/ast_patcher.py) in the checkout. Mock reviews state that no AI assessment or test results are available.
 
@@ -79,7 +79,9 @@ The stabilization checks covered the application on Windows with Python 3.12, th
 
 The [native integration runner](DEVELOPMENT.md#opt-in-integration-checks)
 separately exercises both application databases, Redis 7.4, seven senders,
-Chromium and review-branch creation on local file remotes. The [Compose
+Chromium and review-branch creation on local file remotes. The [provider and
+mail checks](DEVELOPMENT.md#local-provider-and-mail-checks) use synthetic
+responses and verify delivery to an isolated STARTTLS sink. The [Compose
 verifier](DEVELOPMENT.md#opt-in-container-checks) builds the image in a
 disposable Linux project, checks expected startup failures, and verifies
 report bytes, PostgreSQL rows, Redis state and checkout data across container

@@ -121,7 +121,8 @@ class ASTTraceService:
         Returns:
             ASTTraceContext with full trace information
         """
-        logger.info(f"Tracing error at {error_file}:{error_line}")
+        # The location may come directly from a provider response.
+        logger.info("Tracing error location")
         
         # Initialize context
         context = ASTTraceContext(
@@ -138,7 +139,7 @@ class ASTTraceService:
                 with open(full_path, 'r', encoding='utf-8') as f:
                     context.source_code = f.read()
             except Exception as e:
-                logger.error(f"Failed to read file {full_path}: {e}")
+                logger.error("Could not read trace source: %s", type(e).__name__)
         
         # Extract context around error line
         if context.source_code:

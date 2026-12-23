@@ -3,6 +3,7 @@
 import io
 import json
 from pathlib import Path
+import socket
 import sys
 from types import SimpleNamespace
 
@@ -268,3 +269,145 @@ sys.exit(worker.main('sqlite', {str(tmp_path)!r}, '{{}}'))
 '''
     result = runner.run_tests([sys.executable, '-I', '-B', '-c', code], str(scratch), timeout=30)
     assert runner._classify(result, tmp_path, 'sqlite') == ('passed', None), result
+
+
+@pytest.mark.parametrize('lane,dependency', [('providers', 'aiohttp'), ('smtp', 'cryptography'),
+                                             *((lane, 'jsonschema') for lane in (
+                                                 'sqlite', 'postgres', 'redis', 'clients', 'browser',
+                                                 'providers', 'smtp'))])
+def test_missing_dependency_blocks_before_import(runner, tmp_path, monkeypatch, lane, dependency):
+    from integration import worker
+    from integration.support import Blocked, Context
+
+    monkeypatch.setitem(sys.modules, dependency, None)
+    with pytest.raises(Blocked, match=dependency):
+        worker._dispatch(Context(tmp_path, tmp_path, lane))
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('event,args', [
+    ('socket.getaddrinfo', ('private.invalid',)),
+    ('socket.gethostbyname', ('private.invalid',)),
+    ('socket.gethostbyaddr', ('127.0.0.1',)),
+    ('socket.getnameinfo', (('127.0.0.1', 1234),)),
+    ('socket.connect', (SimpleNamespace(family=socket.AF_INET6), ('127.0.0.1', 1234))),
+    ('socket.connect', (SimpleNamespace(family=socket.AF_INET), ('127.0.0.1', 1235))),
+    ('socket.connect', (SimpleNamespace(family=socket.AF_INET), ('private.invalid', 1234))),
+    ('socket.sendto', (None, ('private.invalid', 1234))),
+])
+def test_swallowed_peer_violation_still_fails(runner, monkeypatch, event, args):
+    from integration.peers import restrict_to
+
+    hooks = []  # Never attach an irreversible hook to the test process.
+    monkeypatch.setattr(sys, 'addaudithook', hooks.append)
+    with pytest.raises(AssertionError, match='restriction violated') as failure:
+        with restrict_to(1234) as connections:
+            audit, = hooks
+            audit('socket.getaddrinfo', ('127.0.0.1', 1234, 0, 1, 0))
+            audit('socket.connect', (SimpleNamespace(family=socket.AF_INET), ('127.0.0.1', 1234)))
+            assert connections == [True]
+            with pytest.raises(PermissionError) as denied:
+                audit(event, args)
+            assert 'private.invalid' not in str(denied.value)
+    assert 'private.invalid' not in str(failure.value)
+
+
+def test_hook_requires_observed_connections_and_closes_with_scenario(runner, monkeypatch):
+    from integration.peers import restrict_to
+
+    hooks = []
+    monkeypatch.setattr(sys, 'addaudithook', hooks.append)
+    with pytest.raises(AssertionError, match='No audited connection'):
+        with restrict_to(1234):
+            pass
+    args = (SimpleNamespace(family=socket.AF_INET), ('127.0.0.1', 1234))
+    with restrict_to(1234) as connections:
+        hooks[-1]('socket.connect', args)
+        hooks[-1]('socket.connect', args)
+    assert connections == [True, True]
+    with pytest.raises(PermissionError):
+        hooks[-1]('socket.connect', args)
+
+
+@pytest.mark.parametrize('case', ['client', 'server', 'wrong-port', 'external', 'address', 'datagram', 'closed'])
+def test_sendmsg_only_on_connected_peer_stream(runner, monkeypatch, case):
+    from integration.peers import restrict_to
+
+    hooks = []
+    monkeypatch.setattr(sys, 'addaudithook', hooks.append)
+    endpoint = ('127.0.0.1', 1234)
+    local, remote = ('127.0.0.1', 1235), endpoint
+    if case == 'server':
+        local, remote = remote, local
+    if case == 'external':
+        local = ('192.0.2.1', 1235)
+    if case == 'wrong-port':
+        remote = ('127.0.0.1', 1236)
+
+    def peer():
+        if case == 'closed':
+            raise OSError('not connected')
+        return remote
+
+    sock = SimpleNamespace(family=socket.AF_INET, getsockname=lambda: local, getpeername=peer,
+                           type=socket.SOCK_DGRAM if case == 'datagram' else socket.SOCK_STREAM)
+    args = (sock, endpoint if case == 'address' else None)
+    if case in ('client', 'server'):
+        with restrict_to(1234) as connections:
+            hooks[-1]('socket.connect', (sock, endpoint))
+            hooks[-1]('socket.sendmsg', args)
+            assert connections == [True]
+        with pytest.raises(PermissionError):
+            hooks[-1]('socket.sendmsg', args)
+    else:
+        with pytest.raises(AssertionError, match='restriction violated'), restrict_to(1234):
+            with pytest.raises(PermissionError):
+                hooks[-1]('socket.sendmsg', args)
+
+
+@pytest.mark.parametrize('lane', ['providers', 'smtp'])
+@pytest.mark.parametrize('fault', ['handler', 'cleanup', 'network'])
+def test_peer_failure_leaves_only_sanitized_evidence(runner, tmp_path, monkeypatch, lane, fault):
+    supervise = runner.run_tests
+
+    def failing_scenario(command, cwd, timeout):
+        code = f'''
+import logging, socket, sys
+sys.path[:0] = [{str(runner.ROOT)!r}, {str(runner.ROOT / 'src')!r}]
+from integration import worker, peers
+def scenario(ctx):
+    logging.error('private.invalid')
+    if {fault!r} == 'network':
+        with peers.restrict_to(1234):
+            try:
+                sys.audit('socket.gethostbyname', 'private.invalid')
+            except PermissionError:
+                pass
+    elif {fault!r} == 'cleanup':
+        try:
+            return
+        finally:
+            raise OSError('private.invalid')
+    else:
+        raise AssertionError('private.invalid')
+worker._dispatch = scenario
+sys.exit(worker.main(*sys.argv[1:]))
+'''
+        return supervise([sys.executable, '-I', '-B', '-c', code, *command[-3:]], cwd, timeout)
+
+    monkeypatch.setattr(runner, 'run_tests', failing_scenario)
+    assert runner.main([lane, '--artifacts', str(tmp_path)]) == 1
+    step, = _summary(tmp_path)['steps']
+    assert step['status'] == 'failed' and step['tree_stopped'] and step['exit_code'] == 1
+    assert 'scratch' not in step and not list(tmp_path.rglob('completion.json'))
+    error = 'OSError' if fault == 'cleanup' else 'AssertionError'
+    assert Path(step['log']).read_text().strip() == f'[{lane}] Local peer check failed: {error}'
+
+
+def test_provider_handler_errors_cannot_look_like_expected_rejections(runner):
+    from integration.providers import _check_peer
+
+    _check_peer([])
+    with pytest.raises(AssertionError) as rejected:
+        _check_peer([RuntimeError('private.invalid')])
+    assert 'private.invalid' not in str(rejected.value)

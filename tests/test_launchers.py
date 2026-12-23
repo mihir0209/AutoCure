@@ -15,6 +15,15 @@ from demo_services import start_all
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_quickstart_requires_jsonschema_even_for_mock(monkeypatch, capsys):
+    import quickstart
+
+    monkeypatch.setenv('AI_PROVIDER', 'mock')
+    monkeypatch.setattr(quickstart, 'find_spec', lambda name: None if name == 'jsonschema' else True)
+    assert not quickstart.check_prerequisites()
+    assert 'Missing modules: jsonschema' in capsys.readouterr().err
+
+
 def test_quickstart_defaults_overrides_and_bad_configuration(tmp_path):
     env = dict(os.environ, AUTOCURE_DATA_ROOT=str(tmp_path), PYTHON_DOTENV_DISABLED='1')
     for key in ('SERVER_PORT', 'SERVER_HOST', 'DB_TYPE', 'AI_PROVIDER'):

@@ -19,7 +19,7 @@ if __name__ == '__main__':
 from healing.test_runner import run_tests
 from scripts.verify import _write_report, _utc_now
 
-LANES = ('sqlite', 'postgres', 'redis', 'clients', 'browser')
+LANES = ('sqlite', 'postgres', 'redis', 'clients', 'browser', 'providers', 'smtp')
 
 
 def _classify(result, directory, lane):

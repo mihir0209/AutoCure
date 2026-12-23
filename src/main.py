@@ -556,7 +556,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
 
         # If AI pinpointed a different root-cause location, trace AST for that file too
         if analysis.error_pin_file and analysis.error_pin_line:
-            logger.info(f"AI error_pin: {analysis.error_pin_file}:{analysis.error_pin_line} — {analysis.error_pin_reason}")
+            logger.info("AI suggested a source location")
             if (get_ast_trace_service and ast_trace and _is_repo_relative_file(analysis.error_pin_file, repo_path)
                     and analysis.error_pin_file != detected_error.source_file):
                 try:
@@ -573,7 +573,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
                         ast_trace.pin_line = analysis.error_pin_line
                         ast_trace.pin_reason = analysis.error_pin_reason
                 except Exception as e:
-                    logger.warning(f"Pin file AST trace failed: {e}")
+                    logger.warning("Pin file AST trace failed: %s", type(e).__name__)
 
         # Broadcast analysis progress to dashboard
         manager.schedule(manager.broadcast_dashboard({
@@ -638,11 +638,6 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
         report_id = email_result.get("report_id", "")
         report_url = email_result.get("report_url", "")
         email_sent = email_result.get("email_sent", False)
-
-        if email_sent:
-            logger.info(f"Email sent to {to_email}")
-        else:
-            logger.info(f"Report saved (email {'disabled' if not config.email.enable_notifications else 'skipped'})")
 
         ws_payload = {
             "error_type": detected_error.error_type,
@@ -1776,7 +1771,7 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
                             """,
                         )
                     except Exception as e:
-                        logger.warning(f"Failed to send fix notification email: {e}")
+                        logger.warning("Fix notification failed: %s", type(e).__name__)
             else:
                 record_status('failed')
                 logger.error(f"Push failed for {user_id} branch {branch_name}")
@@ -1846,6 +1841,19 @@ def _save_review(user_id, title, repository, review, email_service):
     )
 
 
+async def _notify_review(registration: UserRegistration, review, email_service):
+    config = get_config().email
+    recipient = registration.notification_email or registration.email or config.admin_email
+    if not config.enable_notifications or not recipient:
+        return
+    try:
+        if not await email_service.send_code_review_email(to_email=recipient, review=review):
+            logger.warning("Review notification was not sent")
+    except Exception as exc:
+        # The saved review is still available through the dashboard and WS.
+        logger.warning("Review notification failed: %s", type(exc).__name__)
+
+
 @_jobs.post("/api/v1/review/{user_id}/branch")
 async def review_branch(user_id: str, request: Request, background_tasks: BackgroundTasks):
     """Trigger a code review for a specific branch (compared against base branch)."""
@@ -1899,11 +1907,7 @@ async def review_branch(user_id: str, request: Request, background_tasks: Backgr
             # Save report
             report_id = _save_review(user_id, pr_info.title, f'{owner}/{repo_name}', review_result, email_service)
 
-            # Send email
-            cfg = get_config()
-            to_email = registration.notification_email or registration.email or cfg.email.admin_email
-            if cfg.email.enable_notifications and to_email:
-                await email_service.send_code_review_email(to_email=to_email, review=review_result)
+            await _notify_review(registration, review_result, email_service)
 
             # Notify dashboard
             if user_registrations.get(user_id) is not registration:
@@ -1988,15 +1992,7 @@ def _queue_pr_review(registration: UserRegistration, pr_info: PRInfo, background
                 return
             report_id = _save_review(user_id, f'PR Review: #{pr_info.pr_number}', registration.repo_url,
                                      review_result, email_service)
-            # Send review email
-            cfg = get_config()
-            to_email = registration.notification_email or registration.email or cfg.email.admin_email
-            if cfg.email.enable_notifications and to_email:
-                await email_service.send_code_review_email(
-                    to_email=to_email,
-                    review=review_result,
-                )
-                logger.info(f"Review email sent to {to_email}")
+            await _notify_review(registration, review_result, email_service)
 
             # Notify via WebSocket
             if user_registrations.get(user_id) is not registration:
@@ -2258,15 +2254,7 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
                     report_id = _save_review(target_user, f'Code Review: {commit_msg[:60]}',
                                              f'{owner}/{repo_name}', review_result, email_service)
 
-                    # Send review email
-                    cfg = get_config()
-                    to_email = registration.notification_email or registration.email or cfg.email.admin_email
-                    if cfg.email.enable_notifications and to_email:
-                        await email_service.send_code_review_email(
-                            to_email=to_email,
-                            review=review_result,
-                        )
-                        logger.info(f"Webhook: commit review email sent to {to_email}")
+                    await _notify_review(registration, review_result, email_service)
 
                     if user_registrations.get(target_user) is not registration:
                         return
