@@ -10,7 +10,7 @@ Owner approval: full roadmap, phase by phase, 2026-12-22. No-push hold remains.
 | 3 | Complete locally | [Container evidence](PHASE_3.md#post-review-gate): 61 Compose steps on Ubuntu, including image inputs, readiness termination, persistence and cleanup. Full Python: Windows 574 passed/4 Linux-only skips, Ubuntu 578 passed; Node 3 passed on each. |
 | 4 | Complete locally | [Provider and mail evidence](PHASE_4.md#post-review-gate): all seven integration lanes passed on both hosts. Full Python: Windows 890 passed/4 Linux-only skips, Ubuntu 894 passed; Node 3 passed on each. |
 | 5 | Complete locally | [Operations results](PHASE_5.md#object-verification-results--2026-12-23) and [runbook](../OPERATIONS.md): 466 focused passes/1 Linux-only skip on Windows, 467 passes on Ubuntu. Recovery, reconciliation, workload and Redis passed on both. |
-| 6 | Awaiting candidate validation | [Independent candidate validation](ROADMAP.md#gates) |
+| 6 | Complete locally | [Independent candidate validation](PHASE_6.md): candidate `5682d54` on Windows and Ubuntu; full 1190 passed/4 Linux-only skips + 6 known warnings and 1194 passed; healing 165 passed/1 skip and 166 passed; Node 3 each; all ten integration lanes, 61 Compose steps, cleanup and 12-mutation checker challenge passed. |
 
 Starting code revision: `738b03f7390e1eea606ce19492a00f826f8744c6`.
 Phase 0 documentation commit: `9ae2170`.
@@ -18,6 +18,8 @@ Phase 1 dependency and verification commits: `f82d0a3`, `6fb4715`.
 Phase 2 integration commit: `d9e7faa`.
 Phase 3 container commit: `3a9d850`.
 Phase 4 provider and mail commit: `39bed81`.
+Phase 5 implementation commit: `f8ae070`.
+Phase 6 candidate commit: `5682d54` (tree `c05b57162a9ea083575e68054b8028375a33afdf`).
 No hosted CI run or hosted publication is authorized or claimed.
 Node `ws` was updated to 8.23.0 after fresh installation exposed advisories in
 the former lock. All service data and Git remotes for these checks were local
