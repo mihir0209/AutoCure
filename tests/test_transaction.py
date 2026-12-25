@@ -21,6 +21,61 @@ from healing.test_runner import TestRun, run_tests
 ORIGINAL = b'def lookup(d, k):\n    return d[k]\n'
 
 
+def _windows_dacl(path):
+    """Read the DACL directly so the check does not depend on PowerShell modules."""
+    import ctypes
+    from ctypes import wintypes
+    advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+    get_security = advapi.GetFileSecurityW
+    get_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p,
+                             wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    get_security.restype = wintypes.BOOL
+    required = wintypes.DWORD()
+    if not get_security(str(path), 4, None, 0, ctypes.byref(required)):
+        if ctypes.get_last_error() != 122:
+            raise ctypes.WinError(ctypes.get_last_error())
+    buffer = ctypes.create_string_buffer(required.value)
+    if not get_security(str(path), 4, buffer, required.value, ctypes.byref(required)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    get_control = advapi.GetSecurityDescriptorControl
+    get_control.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.WORD), ctypes.POINTER(wintypes.DWORD)]
+    get_control.restype = wintypes.BOOL
+    control = wintypes.WORD()
+    revision = wintypes.DWORD()
+    assert get_control(buffer, ctypes.byref(control), ctypes.byref(revision))
+    get_dacl = advapi.GetSecurityDescriptorDacl
+    get_dacl.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+                         ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL)]
+    get_dacl.restype = wintypes.BOOL
+    present = wintypes.BOOL()
+    defaulted = wintypes.BOOL()
+    dacl = ctypes.c_void_p()
+    assert get_dacl(buffer, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted))
+    if not present.value or not dacl.value:
+        return control.value, []
+
+    class AclSizeInformation(ctypes.Structure):
+        _fields_ = [('AceCount', wintypes.DWORD), ('AclBytesInUse', wintypes.DWORD),
+                    ('AclBytesFree', wintypes.DWORD)]
+    info = AclSizeInformation()
+    get_info = advapi.GetAclInformation
+    get_info.argtypes = [ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD, ctypes.c_int]
+    get_info.restype = wintypes.BOOL
+    assert get_info(dacl, ctypes.byref(info), ctypes.sizeof(info), 2)
+    get_ace = advapi.GetAce
+    get_ace.argtypes = [ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)]
+    get_ace.restype = wintypes.BOOL
+    aces = []
+    for index in range(info.AceCount):
+        ace = ctypes.c_void_p()
+        assert get_ace(dacl, index, ctypes.byref(ace))
+        header = ctypes.string_at(ace, 8)
+        size = int.from_bytes(header[2:4], 'little')
+        aces.append((header[0], header[1], int.from_bytes(header[4:8], 'little'),
+                     ctypes.string_at(ace, size)[8:]))
+    return control.value, aces
+
+
 @pytest.fixture(autouse=True)
 def clean_fault_evidence(tmp_path):
     directory = _recovery_directory(tmp_path / 'repo')
@@ -105,11 +160,11 @@ def test_direct_api_scoped_recovery_and_preexisting_backup(tmp_path, backup_kind
         recovery = Path(transaction.recovery_path)
         assert repo not in recovery.parents
         if os.name == 'nt':
-            # Windows stat exposes only the read-only flag. Check the actual ACL.
-            subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command',
-                '$a = Get-Acl -LiteralPath $env:RECOVERY; '
-                'if (-not $a.AreAccessRulesProtected -or $a.Access.Count -ne 1) { exit 1 }'],
-                env={**os.environ, 'RECOVERY': str(recovery.parent)}, check=True, timeout=15)
+            # Check the actual protected DACL: only OWNER RIGHTS (S-1-3-4) gets
+            # inherited object/container full control, with no inherited ACEs.
+            control, aces = _windows_dacl(recovery.parent)
+            assert control & 0x1000, control
+            assert aces == [(0, 3, 0x1f01ff, bytes.fromhex('010100000000000304000000'))], aces
         else:
             assert stat.S_IMODE(recovery.parent.stat().st_mode) == 0o700
             assert stat.S_IMODE(recovery.stat().st_mode) == 0o600

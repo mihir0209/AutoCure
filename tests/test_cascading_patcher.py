@@ -25,7 +25,9 @@ from healing import (
 def temp_project():
     """Sets up an isolated multi-file Python project fixture."""
     with tempfile.TemporaryDirectory() as tmpdir:
-        root = Path(tmpdir)
+        # Resolve Windows short names (for example RUNNER~1) before exercising
+        # the deliberate alias-rejecting source resolver.
+        root = Path(tmpdir).resolve()
 
         # File 1: Service definition (callee)
         service_file = root / "service.py"

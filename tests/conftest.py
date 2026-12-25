@@ -15,7 +15,8 @@ from httpx import AsyncClient
 
 
 _root = tempfile.TemporaryDirectory(prefix='autocure-tests-')
-os.environ.update(AUTOCURE_DATA_ROOT=_root.name, DB_TYPE='sqlite', AI_PROVIDER='mock',
+_root_path = Path(_root.name).resolve()
+os.environ.update(AUTOCURE_DATA_ROOT=str(_root_path), DB_TYPE='sqlite', AI_PROVIDER='mock',
                   ENABLE_EMAIL_NOTIFICATIONS='false', GIT_PULL_INTERVAL='0', GITHUB_TOKEN='',
                   GITHUB_WEBHOOK_SECRET='', PYTHON_DOTENV_DISABLED='1')
 
@@ -25,7 +26,7 @@ def pytest_unconfigure(config):
     for logger in list(logging.Logger.manager.loggerDict.values()):
         if isinstance(logger, logging.Logger):
             for handler in logger.handlers[:]:
-                if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename).is_relative_to(_root.name):
+                if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename).resolve().is_relative_to(_root_path):
                     logger.removeHandler(handler)
                     handler.close()
     _root.cleanup()
