@@ -373,7 +373,8 @@ CREATE TABLE IF NOT EXISTS auth_users (
     password_hash TEXT NOT NULL,
     salt TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'admin',
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    disabled BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 -- Token registrations (mirrors tokens.db/registrations)

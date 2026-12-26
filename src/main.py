@@ -37,7 +37,14 @@ import uvicorn
 # Add src to path
 sys.path.insert(0, str(Path(__file__).parent))
 
-from config import load_config, get_config
+try:
+    from config import load_config, get_config, validate_profile_settings
+    from runtime_profile import StartupConfigurationError
+    config = get_config()
+    runtime = validate_profile_settings(config)
+except Exception as exc:
+    raise SystemExit(f"AutoCure configuration error: {exc}") from None
+
 from utils.logger import setup_colored_logger, get_ws_log_buffer
 from utils.models import (
     LogEntry, DetectedError, WebSocketMessage, WebSocketConnection,
@@ -52,6 +59,18 @@ from database.token_store import get_token_store
 from auth import SESSION_TTL_SECONDS, get_auth_manager
 
 logger = setup_colored_logger("server")
+config.profile = runtime.profile
+config.server.host = runtime.host
+PROFILE = runtime.profile
+
+try:
+    _auth = get_auth_manager(profile=runtime.profile)
+    if runtime.profile == "production":
+        _auth.ensure_production_bootstrap(
+            runtime.bootstrap_admin_username, runtime.bootstrap_admin_password
+        )
+except Exception as exc:
+    raise SystemExit(f"AutoCure bootstrap error: {type(exc).__name__}") from None
 
 
 # ============================================================================
@@ -868,7 +887,6 @@ app.add_middleware(
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
 _STATIC_DIR = Path(__file__).parent / "static"
 _tpl = Jinja2Templates(directory=str(_TEMPLATE_DIR))
-_auth = get_auth_manager()
 
 
 def _render_template(name: str, context: dict, status_code: int = 200):
@@ -929,6 +947,8 @@ async def page_logout(request: Request):
 
 @app.get("/signup", include_in_schema=False)
 async def page_signup(request: Request):
+    if PROFILE == "production":
+        raise HTTPException(status_code=404, detail="Not Found")
     if _get_user(request):
         return RedirectResponse("/")
     return _render_template("signup.html", {"request": request})
@@ -936,6 +956,8 @@ async def page_signup(request: Request):
 
 @app.post("/signup", include_in_schema=False)
 async def page_signup_submit(request: Request, username: str = Form(...), password: str = Form(...)):
+    if PROFILE == "production":
+        raise HTTPException(status_code=404, detail="Not Found")
     username = username.strip()
     if not username or not password:
         return _render_template("signup.html", {"request": request, "error": "Username and password are required"})
@@ -1213,13 +1235,14 @@ async def register_user(registration: UserRegistration, request: Request, backgr
 
     user_registrations[user_id] = registration
     
-    # Create a viewer account in auth DB so the user appears in the logs filter
-    try:
-        _auth.create_user(user_id, user_id, role="viewer")
-        logger.info(f"Auth account created for {user_id}")
-    except Exception:
-        # May already exist
-        pass
+    # Trusted-local creates a viewer account so the user appears in the logs filter.
+    if PROFILE == "trusted-local":
+        try:
+            _auth.create_user(user_id, user_id, role="viewer")
+            logger.info(f"Auth account created for {user_id}")
+        except Exception:
+            # May already exist
+            pass
     
     # Clone the repository in the background
     async def _clone():

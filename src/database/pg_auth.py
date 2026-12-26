@@ -11,8 +11,9 @@ from typing import Callable, Dict, Optional
 import psycopg2
 import psycopg2.extras
 
-from auth import SESSION_TTL_SECONDS, hash_password, new_session_token, verify_password
+from auth import SESSION_TTL_SECONDS, hash_password, new_session_token, row_disabled, verify_password
 from config import get_config
+from runtime_profile import PROFILES, validate_bootstrap_credentials
 from utils.logger import setup_colored_logger
 
 logger = setup_colored_logger("pg_auth")
@@ -24,12 +25,17 @@ class User:
     username: str
     role: str
     created_at: str
+    disabled: bool = False
 
 
 class PgAuthManager:
     """Cookie/session based auth backed by PostgreSQL."""
 
-    def __init__(self, *, now: Callable[[], float] = time.time):
+    def __init__(self, *, now: Callable[[], float] = time.time, profile: Optional[str] = None):
+        resolved_profile = profile if profile is not None else getattr(get_config(), "profile", "trusted-local")
+        if not isinstance(resolved_profile, str) or resolved_profile.strip() not in PROFILES:
+            raise ValueError("Invalid auth profile")
+        self.profile = resolved_profile.strip()
         cfg = get_config().database
         self._connection = dict(host=cfg.host, port=cfg.port, dbname=cfg.database,
                                 user=cfg.user, password=cfg.password)
@@ -56,9 +62,14 @@ class PgAuthManager:
                         created_at TEXT NOT NULL
                     )
                 """)
+                cur.execute(
+                    "ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS disabled BOOLEAN NOT NULL DEFAULT FALSE"
+                )
         logger.info("PG auth schema ready")
 
     def _seed_admin(self):
+        if self.profile != "trusted-local":
+            return
         with self._conn() as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT COUNT(*) FROM auth_users")
@@ -84,7 +95,7 @@ class PgAuthManager:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute("SELECT * FROM auth_users WHERE username = %s", (username,))
                 row = cur.fetchone()
-        if not row:
+        if not row or row_disabled(row):
             return None
         valid, needs_rehash = verify_password(password, row["password_hash"], row["salt"])
         if not valid:
@@ -97,14 +108,16 @@ class PgAuthManager:
                         "UPDATE auth_users SET password_hash=%s, salt=%s WHERE id=%s",
                         (h, salt, row["id"]),
                     )
-        return User(id=row["id"], username=row["username"], role=row["role"], created_at=row["created_at"])
+        return User(id=row["id"], username=row["username"], role=row["role"],
+                    created_at=row["created_at"], disabled=row_disabled(row))
 
     def list_users(self) -> list[User]:
         with self._conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
                 cur.execute("SELECT * FROM auth_users ORDER BY id")
                 rows = cur.fetchall()
-        return [User(id=r["id"], username=r["username"], role=r["role"], created_at=r["created_at"]) for r in rows]
+        return [User(id=r["id"], username=r["username"], role=r["role"], created_at=r["created_at"],
+                     disabled=row_disabled(r)) for r in rows]
 
     def delete_user(self, user_id: int) -> bool:
         with self._conn() as conn:
@@ -133,7 +146,8 @@ class PgAuthManager:
                 row = cur.fetchone()
         if not row:
             return None
-        return User(id=row["id"], username=row["username"], role=row["role"], created_at=row["created_at"])
+        return User(id=row["id"], username=row["username"], role=row["role"],
+                    created_at=row["created_at"], disabled=row_disabled(row))
 
     def user_exists(self, username: str) -> bool:
         with self._conn() as conn:
@@ -189,3 +203,32 @@ class PgAuthManager:
 
     def close_all_sessions(self):
         self._sessions.clear()
+
+    def ensure_production_bootstrap(self, username: str, password: str) -> None:
+        username, password = validate_bootstrap_credentials(username, password)
+        h, salt = hash_password(password)
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT id FROM auth_users WHERE username = %s", (username,))
+                row = cur.fetchone()
+                if row:
+                    cur.execute(
+                        "UPDATE auth_users SET password_hash=%s, salt=%s, role='admin', disabled=FALSE "
+                        "WHERE username=%s",
+                        (h, salt, username),
+                    )
+                else:
+                    cur.execute(
+                        "INSERT INTO auth_users (username, password_hash, salt, role, disabled, created_at) "
+                        "VALUES (%s, %s, %s, 'admin', FALSE, %s)",
+                        (username, h, salt, datetime.now(timezone.utc).isoformat()),
+                    )
+                cur.execute(
+                    "SELECT id, username, password_hash, salt FROM auth_users WHERE username != %s",
+                    (username,),
+                )
+                rows = cur.fetchall()
+                for item in rows:
+                    if verify_password(item[1], item[2], item[3])[0]:
+                        cur.execute("UPDATE auth_users SET disabled=TRUE WHERE id=%s", (item[0],))
+        self.close_all_sessions()

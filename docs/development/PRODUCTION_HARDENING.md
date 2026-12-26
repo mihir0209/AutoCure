@@ -1,9 +1,11 @@
 # Production hardening roadmap
 
-Status: Phase H1 specification proposed for independent review. The completed
-trusted-local roadmap is in [ROADMAP](ROADMAP.md). H1 is a bounded security
-checkpoint, not a production-readiness claim; H2–H5 remain separately
-unauthorized until specified, reviewed and verified.
+Phase H1 is committed locally as `ec8e1d0847e422587e4d5e157c857b719f89d36d`
+(tree `a58fc448ade7b48abd6e41ccb0f39b71cd381da1`) and verified locally; H2a is
+proposed in [H2A_PROFILE](H2A_PROFILE.md) pending independent review. The
+completed trusted-local roadmap is in [ROADMAP](ROADMAP.md). These phases are
+bounded security checkpoints, not production-readiness claims; H2b–H5 remain
+separately unauthorized until specified, reviewed and verified.
 
 ## Why this smaller first slice
 
@@ -16,15 +18,14 @@ touching integration fixtures or container staging.
 
 Deferred to later separately reviewed phases:
 
-- **H2:** runtime profiles, startup guards, production bootstrap/legacy
-  accounts, centralized authorization/ownership matrix, CSRF/CORS, remaining
-  cookie policy (`Secure`, domain, CSRF interaction) and dashboard WebSocket
-  authorization; sender credentials and webhook policy are separate reviewed
-  phases. H1 owns only cookie lifetime (`Max-Age=28800`), `HttpOnly`,
-  `SameSite=lax`, `Path=/` and logout cookie clearing specified below.
+- **H2a:** runtime profiles, startup guards, production bootstrap and legacy
+  account disabling — [H2A_PROFILE](H2A_PROFILE.md).
+- **H2b:** remaining production authorization/ownership matrix, CSRF/CORS,
+  remaining cookie policy (`Secure`, domain, CSRF interaction), dashboard
+  WebSocket authorization, viewer provisioning and login-template cleanup.
 - **H3:** encrypted repository-token storage and key management.
-- **H4:** request/upload/ZIP/log/WebSocket bounds, fail-closed rate limiting and
-  deployment/container hardening.
+- **H4:** request/upload/ZIP/log/WebSocket bounds, fail-closed rate limiting,
+  webhook policy and deployment/container hardening.
 - **H5:** distributed sessions/jobs/sockets, authenticated Redis and
   multi-worker operation.
 

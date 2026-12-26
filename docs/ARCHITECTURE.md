@@ -43,6 +43,16 @@ Both publication routes reserve a stored `report_id` on the application event lo
 
 Configuration loads once per process. Set `AUTOCURE_DATA_ROOT` before importing the app. It defaults to the project root. Templates and static assets come from `src/` even with a separate data root.
 
+### Runtime profiles and H2a startup guard
+
+`AUTOCURE_PROFILE` is `production` by default and accepts only `production` or `trusted-local`. Quickstart sets `trusted-local` if unset; explicit production is preserved. `runtime_profile.validate_profile_settings` runs before logger/services/database/auth/template imports: invalid profile, host/truth flags, non-loopback production bind without `AUTOCURE_BIND_NON_LOOPBACK=1`, or missing/weak bootstrap credentials fail with `AutoCure configuration error:` before log/data/report/auth files or listeners are created. `trusted-local` requires a loopback host (`127.0.0.1`, `::1`, `localhost`) except exact `SERVER_HOST=0.0.0.0` with `AUTOCURE_TRUSTED_LOCAL_CONTAINER=1` for Compose.
+
+Production requires `AUTOCURE_BOOTSTRAP_ADMIN_USERNAME` (default `admin`, 3–64 `[A-Za-z0-9_.-]`) and `AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD` (12–256 chars, case-insensitive different from username). After validation, auth-manager construction and `ensure_production_bootstrap` run in one guarded block before app/listener creation; DB/connection/bootstrap errors produce `AutoCure bootstrap error: <ClassName>` exit 1 with no exception detail or credentials. Bootstrap creates/rotates the named admin (H1 formatted hash), clears sessions and disables other rows whose password verifies as their username; other rows remain. Production registrations and `/signup` do not create viewer accounts (public signup returns 404); viewer provisioning and all API/WebSocket authorization/CSRF/CORS remain H2b work. Trusted-local keeps admin/admin seeding, signup and automatic viewer creation.
+
+The `users`/`auth_users` schema gains additive `disabled` (`0`/`false` default); legacy rows migrate active, disabled rows cannot log in, `list_users`/`get_user_by_username` expose `disabled`, and missing-column fake rows are treated active. Changing bootstrap username leaves the previous admin row active with its prior password and role until manually removed; partial bootstrap failure may leave the admin rotated while legacy rows remain active. Back up `auth.db`/`auth_users` before upgrades; rolling back H2a to H1 requires restoring a pre-H2a backup because H1 ignores `disabled` and bootstrap enforcement.
+
+Known H2a limits: `login.html` still shows the trusted-local admin/signup hint, validators still warn for default JWT/DB-encryption secrets/wildcard CORS/missing provider keys, and Compose is explicitly trusted-local rather than production.
+
 | Data | SQLite under `data/` | PostgreSQL table |
 | --- | --- | --- |
 | Dashboard accounts | `auth.db` | `auth_users` |

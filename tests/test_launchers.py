@@ -26,6 +26,12 @@ def test_quickstart_requires_jsonschema_even_for_mock(monkeypatch, capsys):
 
 def test_quickstart_defaults_overrides_and_bad_configuration(tmp_path):
     env = dict(os.environ, AUTOCURE_DATA_ROOT=str(tmp_path), PYTHON_DOTENV_DISABLED='1')
+    for key in list(env):
+        if key.upper() in {'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK',
+                           'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
+                           'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
+                           'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD'}:
+            env.pop(key)
     for key in ('SERVER_PORT', 'SERVER_HOST', 'DB_TYPE', 'AI_PROVIDER'):
         env.pop(key, None)
 

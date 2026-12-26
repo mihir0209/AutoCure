@@ -1,10 +1,42 @@
 # Operating AutoCure locally
 
 Use one application process on a trusted machine. Keep the listener on
-loopback. Development accounts, incomplete API access controls and reversibly
-encoded repository tokens make this configuration unsuitable for a shared or
-public service. Treat backups, logs, reports, error payloads and source as
-private. Keep access to their directories restricted to the operator.
+loopback for the trusted-local profile. Development accounts, incomplete API
+access controls and reversibly encoded repository tokens make trusted-local
+unsuitable for a shared or public service. Production profile requires explicit
+bootstrap credentials and loopback (or `AUTOCURE_BIND_NON_LOOPBACK=1`), disables
+public signup and automatic viewer creation, but API/WebSocket authorization,
+CSRF/CORS, input limits and token encryption are still deferred; do not expose
+production publicly yet. Treat backups, logs, reports, error payloads and source
+as private. Keep access to their directories restricted to the operator.
+
+## Runtime profile and H2a bootstrap operations
+
+- `AUTOCURE_PROFILE` defaults to `production` for direct `python src/main.py`;
+  `quickstart.py` sets `trusted-local` unless explicitly set. `trusted-local`
+  requires `SERVER_HOST` loopback (`127.0.0.1`, `::1`, `localhost`); Compose
+  uses explicit `AUTOCURE_PROFILE=trusted-local`,
+  `AUTOCURE_TRUSTED_LOCAL_CONTAINER=1`, `AUTOCURE_BIND_NON_LOOPBACK=0` and
+  remains a trusted-local deployment, not production.
+- Production requires `AUTOCURE_BOOTSTRAP_ADMIN_USERNAME` (default `admin`) and
+  `AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD` (12–256, different from username). Each
+  start creates/rotates that admin, clears sessions and disables other accounts
+  whose password equals their username; startup errors print only
+  `AutoCure configuration error:` or `AutoCure bootstrap error: <ClassName>` and
+  never serve a listener.
+- Keep the bootstrap username stable or manually remove/disable the old admin
+  row after changing it (back up auth first; no admin UI until H2b). A partial
+  bootstrap failure can leave the bootstrap admin rotated while legacy accounts
+  are still active; fix the environment, restart, then inspect auth rows.
+- H2a disables production `/signup` and automatic registration viewer creation;
+  viewer provisioning is deferred to H2b. `login.html` still contains stale
+  trusted-local hint/signup markup; validators still warn rather than fail for
+  default JWT/DB-encryption secrets, wildcard CORS and missing provider keys.
+- Before upgrading, back up SQLite `auth.db` or PostgreSQL `auth_users`. Rolling
+  back H2a code to H1 requires restoring a pre-H2a backup: H1 ignores the
+  `disabled` column (disabled accounts would authenticate again) and does not
+  enforce production bootstrap. H1's PBKDF2 formatted-hash backup/restore rule
+  also applies.
 
 ## Start, check and stop
 

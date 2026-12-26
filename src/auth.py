@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Callable, Dict, Optional
 
 from config import get_config
+from runtime_profile import PROFILES, validate_bootstrap_credentials
 from utils.logger import setup_colored_logger
 
 logger = setup_colored_logger("auth")
@@ -81,16 +82,29 @@ class User:
     username: str
     role: str
     created_at: str
+    disabled: bool = False
+
+
+def row_disabled(row) -> bool:
+    try:
+        return bool(row["disabled"])
+    except (KeyError, IndexError, TypeError):
+        return False
 
 
 class AuthManager:
     """Cookie/session based auth backed by SQLite."""
 
-    def __init__(self, db_path: Path = _AUTH_DB, *, now: Callable[[], float] = time.time):
+    def __init__(self, db_path: Path = _AUTH_DB, *, now: Callable[[], float] = time.time,
+                 profile: Optional[str] = None):
+        resolved_profile = profile if profile is not None else getattr(get_config(), "profile", "trusted-local")
+        if not isinstance(resolved_profile, str) or resolved_profile.strip() not in PROFILES:
+            raise ValueError("Invalid auth profile")
+        self.profile = resolved_profile.strip()
         self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._now = now
         self._sessions: Dict[str, tuple[User, float]] = {}
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
     # ── database ──────────────────────────────────────────
@@ -113,9 +127,12 @@ class AuthManager:
             );
         """)
         conn.commit()
+        if "disabled" not in {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}:
+            conn.execute("ALTER TABLE users ADD COLUMN disabled INTEGER NOT NULL DEFAULT 0")
+            conn.commit()
         count = conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()["c"]
         conn.close()
-        if count == 0:
+        if count == 0 and self.profile == "trusted-local":
             self.create_user("admin", "admin", role="admin")
             logger.info("Default admin user created")
 
@@ -142,7 +159,7 @@ class AuthManager:
         conn = self._conn()
         try:
             row = conn.execute("SELECT * FROM users WHERE username = ?", (username,)).fetchone()
-            if not row:
+            if not row or row_disabled(row):
                 return None
             valid, needs_rehash = verify_password(password, row["password_hash"], row["salt"])
             if not valid:
@@ -154,7 +171,8 @@ class AuthManager:
                     (h, salt, row["id"]),
                 )
                 conn.commit()
-            return User(id=row["id"], username=row["username"], role=row["role"], created_at=row["created_at"])
+            return User(id=row["id"], username=row["username"], role=row["role"],
+                        created_at=row["created_at"], disabled=row_disabled(row))
         finally:
             conn.close()
 
@@ -162,7 +180,8 @@ class AuthManager:
         conn = self._conn()
         rows = conn.execute("SELECT * FROM users ORDER BY id").fetchall()
         conn.close()
-        return [User(id=r["id"], username=r["username"], role=r["role"], created_at=r["created_at"]) for r in rows]
+        return [User(id=r["id"], username=r["username"], role=r["role"], created_at=r["created_at"],
+                     disabled=row_disabled(r)) for r in rows]
 
     def delete_user(self, user_id: int) -> bool:
         conn = self._conn()
@@ -190,7 +209,8 @@ class AuthManager:
         conn.close()
         if not row:
             return None
-        return User(id=row["id"], username=row["username"], role=row["role"], created_at=row["created_at"])
+        return User(id=row["id"], username=row["username"], role=row["role"],
+                    created_at=row["created_at"], disabled=row_disabled(row))
 
     def user_exists(self, username: str) -> bool:
         conn = self._conn()
@@ -247,19 +267,54 @@ class AuthManager:
     def close_all_sessions(self):
         self._sessions.clear()
 
+    def ensure_production_bootstrap(self, username: str, password: str) -> None:
+        username, password = validate_bootstrap_credentials(username, password)
+        h, salt = hash_password(password)
+        conn = self._conn()
+        try:
+            row = conn.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE users SET password_hash=?, salt=?, role='admin', disabled=0 WHERE username=?",
+                    (h, salt, username),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO users (username, password_hash, salt, role, disabled, created_at) "
+                    "VALUES (?, ?, ?, 'admin', 0, ?)",
+                    (username, h, salt, datetime.now(timezone.utc).isoformat()),
+                )
+            conn.commit()
+            rows = conn.execute(
+                "SELECT id, username, password_hash, salt FROM users WHERE username != ?", (username,)
+            ).fetchall()
+            for item in rows:
+                if verify_password(item[1], item[2], item[3])[0]:
+                    conn.execute("UPDATE users SET disabled=1 WHERE id=?", (item[0],))
+            conn.commit()
+        finally:
+            conn.close()
+        self.close_all_sessions()
+
 
 # ── singleton ─────────────────────────────────────────────
 
 _mgr: Optional[AuthManager] = None
 
 
-def get_auth_manager() -> AuthManager:
+def get_auth_manager(profile: Optional[str] = None) -> AuthManager:
     global _mgr
+    requested = profile if profile is not None else getattr(get_config(), "profile", "trusted-local")
+    if not isinstance(requested, str) or requested.strip() not in PROFILES:
+        raise ValueError("Invalid auth profile")
+    requested = requested.strip()
     if _mgr is None:
         cfg = get_config()
         if cfg.database.type == "postgres":
             from database.pg_auth import PgAuthManager
-            _mgr = PgAuthManager()
+            _mgr = PgAuthManager(profile=requested)
         else:
-            _mgr = AuthManager()
+            _mgr = AuthManager(profile=requested)
+    elif getattr(_mgr, "profile", None) != requested:
+        raise ValueError("Auth manager profile mismatch")
     return _mgr

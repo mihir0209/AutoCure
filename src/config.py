@@ -8,6 +8,13 @@ from pathlib import Path
 from typing import Optional, Dict, List
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
+from runtime_profile import (
+    PROFILES,
+    StartupConfigurationError,
+    validate_bootstrap_credentials,
+    validate_profile_env,
+    validate_profile_settings,
+)
 
 # Load environment variables
 load_dotenv()
@@ -109,7 +116,7 @@ class GitHubConfig(BaseModel):
 
 class ServerConfig(BaseModel):
     """Server Configuration"""
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = 9292
     websocket_path: str = "/ws/logs"
     api_prefix: str = "/api/v1"
@@ -146,6 +153,11 @@ class SystemConfig(BaseModel):
     base_path: Path = Field(default_factory=lambda: Path(__file__).parent.parent)
     logs_path: Path = Field(default_factory=lambda: Path("logs"))
     temp_path: Path = Field(default_factory=lambda: Path("temp"))
+    profile: str = "production"
+    bind_non_loopback: str = ""
+    trusted_local_container: str = ""
+    bootstrap_admin_username: str = "admin"
+    bootstrap_admin_password: str = ""
     
     model_config = {'arbitrary_types_allowed': True}
 
@@ -208,7 +220,7 @@ def load_config() -> SystemConfig:
     )
     
     server_config = ServerConfig(
-        host=os.getenv("SERVER_HOST", "0.0.0.0"),
+        host=os.getenv("SERVER_HOST", "127.0.0.1"),
         port=int(os.getenv("SERVER_PORT", "9292")),
         websocket_path=os.getenv("WEBSOCKET_PATH", "/ws/logs"),
         api_prefix=os.getenv("API_PREFIX", "/api/v1"),
@@ -241,6 +253,11 @@ def load_config() -> SystemConfig:
         base_path=base_path,
         logs_path=base_path / "logs",
         temp_path=base_path / "temp",
+        profile=os.getenv("AUTOCURE_PROFILE", "production"),
+        bind_non_loopback=os.getenv("AUTOCURE_BIND_NON_LOOPBACK", ""),
+        trusted_local_container=os.getenv("AUTOCURE_TRUSTED_LOCAL_CONTAINER", ""),
+        bootstrap_admin_username=os.getenv("AUTOCURE_BOOTSTRAP_ADMIN_USERNAME", "admin"),
+        bootstrap_admin_password=os.getenv("AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD", ""),
     )
 
 

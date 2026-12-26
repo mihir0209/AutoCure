@@ -16,7 +16,14 @@ from httpx import AsyncClient
 
 _root = tempfile.TemporaryDirectory(prefix='autocure-tests-')
 _root_path = Path(_root.name).resolve()
-os.environ.update(AUTOCURE_DATA_ROOT=str(_root_path), DB_TYPE='sqlite', AI_PROVIDER='mock',
+_H2A_KEYS = {
+    'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK', 'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
+    'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME', 'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
+}
+for _key in list(os.environ):
+    if _key.upper() in _H2A_KEYS:
+        del os.environ[_key]
+os.environ.update(AUTOCURE_PROFILE='trusted-local', AUTOCURE_DATA_ROOT=str(_root_path), DB_TYPE='sqlite', AI_PROVIDER='mock',
                   ENABLE_EMAIL_NOTIFICATIONS='false', GIT_PULL_INTERVAL='0', GITHUB_TOKEN='',
                   GITHUB_WEBHOOK_SECRET='', PYTHON_DOTENV_DISABLED='1')
 

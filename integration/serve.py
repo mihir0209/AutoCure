@@ -83,6 +83,9 @@ def serve(control, *, fixture=False):
             or os.environ.get('PYTHON_DOTENV_DISABLED') != '1'
             or Path(os.environ['AUTOCURE_DATA_ROOT']).resolve() != control.parent / 'app'):
         raise RuntimeError('Run the server through the integration worker')
+    os.environ.setdefault('AUTOCURE_PROFILE', 'trusted-local')
+    if os.environ['AUTOCURE_PROFILE'] != 'trusted-local':
+        raise RuntimeError('Integration server requires trusted-local profile')
     sys.path.insert(0, str(ROOT / 'src'))
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))

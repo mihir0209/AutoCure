@@ -157,8 +157,15 @@ def test_default_suite_and_every_atomic_transition(execution, monkeypatch):
 
 
 def test_environment_contamination_is_removed_without_leaking_secrets(execution, monkeypatch, capsys):
+    mixed_secret = 'mixed-bootstrap-secret-sentinel'
     inherited = {
         'AUTOCURE_DATA_ROOT': 'untrusted-data', 'DB_TYPE': 'postgres', 'AI_PROVIDER': 'real',
+        'AUTOCURE_PROFILE': 'production', 'AUTOCURE_BIND_NON_LOOPBACK': '1',
+        'AUTOCURE_TRUSTED_LOCAL_CONTAINER': '1', 'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME': 'bad',
+        'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD': 'bootstrap-secret-sentinel',
+        'aUtOcUrE_PrOfIlE': 'production', 'Autocure_Bind_Non_Loopback': '1',
+        'aUtOcUrE_TrUsTeD_LoCaL_CoNtAiNeR': '1',
+        'AUTOCURE_bootstrap_admin_username': 'bad', 'AuToCuRe_BoOtStRaP_AdMiN_PaSsWoRd': mixed_secret,
         'ENABLE_EMAIL_NOTIFICATIONS': 'true', 'GIT_PULL_INTERVAL': '25',
         'PYTHON_DOTENV_DISABLED': '0', 'PYTHONDONTWRITEBYTECODE': '0',
         'GITHUB_TOKEN': 'secret-token-sentinel', 'GITHUB_WEBHOOK_SECRET': 'secret-hook-sentinel',
@@ -186,7 +193,7 @@ def test_environment_contamination_is_removed_without_leaking_secrets(execution,
     assert env['AUTOCURE_DATA_ROOT'] != inherited['AUTOCURE_DATA_ROOT']
     assert not Path(env['AUTOCURE_DATA_ROOT']).exists()
     expected = {
-        'DB_TYPE': 'sqlite', 'AI_PROVIDER': 'mock', 'ENABLE_EMAIL_NOTIFICATIONS': 'false',
+        'AUTOCURE_PROFILE': 'trusted-local', 'DB_TYPE': 'sqlite', 'AI_PROVIDER': 'mock', 'ENABLE_EMAIL_NOTIFICATIONS': 'false',
         'GIT_PULL_INTERVAL': '0', 'PYTHON_DOTENV_DISABLED': '1', 'PYTHONDONTWRITEBYTECODE': '1',
         'GITHUB_TOKEN': '', 'GITHUB_WEBHOOK_SECRET': '', 'SERVER_HOST': '127.0.0.1',
         'SERVER_PORT': '9292', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1',
@@ -195,6 +202,16 @@ def test_environment_contamination_is_removed_without_leaking_secrets(execution,
         'NODE_OPTIONS': '', 'npm_config_node_options': '',
     }
     assert {key: env[key] for key in expected} == expected
+    assert not {key.upper() for key in env} & {
+        'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK',
+        'AUTOCURE_TRUSTED_LOCAL_CONTAINER', 'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
+        'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
+    } - {'AUTOCURE_PROFILE'}
+    assert [key for key in env if key.upper() == 'AUTOCURE_PROFILE'] == ['AUTOCURE_PROFILE']
+    assert all(key.upper() not in {
+        'AUTOCURE_BIND_NON_LOOPBACK', 'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
+        'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME', 'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
+    } for key in env)
     assert {key for key in env if key.upper().startswith('PYTEST_')} == {
         'PYTEST_DISABLE_PLUGIN_AUTOLOAD', 'PYTEST_ADDOPTS', 'PYTEST_PLUGINS',
     }
@@ -209,6 +226,7 @@ def test_environment_contamination_is_removed_without_leaking_secrets(execution,
     console = capsys.readouterr()
     evidence = path.read_text(encoding='utf-8') + console.out + console.err
     assert 'secret-token-sentinel' not in evidence and 'secret-hook-sentinel' not in evidence
+    assert mixed_secret not in evidence
     assert 'KEEP_THIS' not in evidence and 'environment' not in read_report(path)
 
 

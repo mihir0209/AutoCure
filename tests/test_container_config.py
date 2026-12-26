@@ -97,8 +97,25 @@ def test_app_overrides_local_settings_and_defaults_to_offline():
         assert APP['environment'][key] == f'${{{key}:-{default}}}'
     assert {
         'SERVER_HOST': '0.0.0.0', 'SERVER_PORT': '9292', 'AUTOCURE_DATA_ROOT': '/app',
+        'AUTOCURE_PROFILE': 'trusted-local', 'AUTOCURE_TRUSTED_LOCAL_CONTAINER': '1',
+        'AUTOCURE_BIND_NON_LOOPBACK': '0',
         'WEB_CONCURRENCY': '1', 'UVICORN_RELOAD': 'false', 'PYTHON_DOTENV_DISABLED': '1',
         'DB_TYPE': 'postgres', 'DB_HOST': 'postgres', 'DB_PORT': '5432',
         'REDIS_HOST': 'redis', 'REDIS_PORT': '6379', 'REDIS_DB': '0', 'REDIS_PASSWORD': '',
         'WAIT_FOR_SERVICES_TIMEOUT': '${WAIT_FOR_SERVICES_TIMEOUT:-120}',
     }.items() <= APP['environment'].items()
+    example_text = (ROOT / '.env.example').read_text(encoding='utf-8').splitlines()
+    required_example = [
+        '# H2a runtime profile (commented: quickstart keeps trusted-local)',
+        '# AUTOCURE_PROFILE=production',
+        '# AUTOCURE_BIND_NON_LOOPBACK=0',
+        '# AUTOCURE_TRUSTED_LOCAL_CONTAINER=0',
+        '# AUTOCURE_BOOTSTRAP_ADMIN_USERNAME=admin',
+        '# AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD=',
+    ]
+    assert all(line in example_text for line in required_example)
+    assert not any(line.startswith(('AUTOCURE_PROFILE=', 'AUTOCURE_BIND_NON_LOOPBACK=',
+                                    'AUTOCURE_TRUSTED_LOCAL_CONTAINER=',
+                                    'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME=',
+                                    'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD='))
+                   for line in example_text)

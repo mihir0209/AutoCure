@@ -96,14 +96,18 @@ def isolated_environment(root):
     # default Redis port reserved and non-listening so it cannot select a host DB.
     prefixes = ('GIT_', 'GITHUB_', 'DB_', 'REDIS_', 'NODE_', 'NPM_', 'PYTEST_',
                 'AI_', 'AZURE_', 'GROQ_', 'CEREBRAS_', 'SMTP_', 'SENDER_')
+    exact = {'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK',
+             'AUTOCURE_TRUSTED_LOCAL_CONTAINER', 'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
+             'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD'}
     for name in list(os.environ):
-        if name.upper().startswith(prefixes) or name.lower().endswith('_proxy'):
+        if name.upper().startswith(prefixes) or name.upper() in exact or name.lower().endswith('_proxy'):
             del os.environ[name]
     with socket.socket() as unused:
         unused.bind(('127.0.0.1', 0))
         os.environ.update(
-            PYTHON_DOTENV_DISABLED='1', AI_PROVIDER='mock', ENABLE_EMAIL_NOTIFICATIONS='false',
-            GIT_PULL_INTERVAL='0', DB_TYPE='sqlite', AUTOCURE_DATA_ROOT=str(root / 'app'),
+            AUTOCURE_PROFILE='trusted-local', PYTHON_DOTENV_DISABLED='1', AI_PROVIDER='mock',
+            ENABLE_EMAIL_NOTIFICATIONS='false', GIT_PULL_INTERVAL='0', DB_TYPE='sqlite',
+            AUTOCURE_DATA_ROOT=str(root / 'app'),
             REDIS_HOST='127.0.0.1', REDIS_PORT=str(unused.getsockname()[1]), NO_PROXY='*',
             GIT_ALLOW_PROTOCOL='file', GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1',
             GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME='Integration', GIT_COMMITTER_NAME='Integration',

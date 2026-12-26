@@ -9,6 +9,8 @@ import sys
 
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "src"))
+from runtime_profile import validate_profile_env
 
 
 def check_prerequisites():
@@ -22,6 +24,7 @@ def check_prerequisites():
     for key, value in {'DB_TYPE': 'sqlite', 'AI_PROVIDER': 'mock', 'SERVER_HOST': '127.0.0.1',
                        'ENABLE_EMAIL_NOTIFICATIONS': 'false', 'GIT_PULL_INTERVAL': '0'}.items():
         os.environ.setdefault(key, value)
+    os.environ.setdefault('AUTOCURE_PROFILE', 'trusted-local')
 
     issues = []
     modules = ['fastapi', 'uvicorn', 'websockets', 'multipart', 'jinja2', 'pydantic',
@@ -47,6 +50,8 @@ def check_prerequisites():
         from uvicorn import Config
         if not hasattr(Config, 'get_loop_factory'):
             issues.append('Windows requires Uvicorn 0.36 or newer. Run python -m pip install -r requirements.txt')
+    _settings, profile_issues = validate_profile_env(os.environ)
+    issues.extend(profile_issues)
     for issue in issues:
         print(issue, file=sys.stderr)
     return not issues
@@ -62,9 +67,13 @@ def main(argv=None):
         return 1
     sys.path.insert(0, str(ROOT / 'src'))
     try:
-        from config import get_config
+        from runtime_profile import StartupConfigurationError
+        from config import get_config, validate_profile_settings
         config = get_config()
-    except (ValueError, ImportError) as exc:
+        runtime = validate_profile_settings(config)
+        config.profile = runtime.profile
+        config.server.host = runtime.host
+    except (ValueError, ImportError, StartupConfigurationError) as exc:
         print(f'Cannot load configuration: {exc}', file=sys.stderr)
         return 1
     print(f'AutoCure on http://{config.server.host}:{config.server.port} '

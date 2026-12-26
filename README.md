@@ -16,11 +16,11 @@ python quickstart.py --check
 python quickstart.py --yes
 ```
 
-Open [the dashboard](http://127.0.0.1:9292/) and sign in with `admin` / `admin` on a fresh database. The [health endpoint](http://127.0.0.1:9292/health) reports server liveness. [Interactive API docs](http://127.0.0.1:9292/docs) list the HTTP routes.
+Open [the dashboard](http://127.0.0.1:9292/) and, in the trusted-local quickstart used by `quickstart.py`, sign in with `admin` / `admin` on a fresh database. The [health endpoint](http://127.0.0.1:9292/health) reports server liveness. [Interactive API docs](http://127.0.0.1:9292/docs) list the HTTP routes; H2a does not yet disable them in production, and production route authorization remains deferred to H2b.
 
-Quickstart defaults to SQLite, mock analysis and a loopback listener. Email and scheduled pulls are off. No `.env` file, model key or running Redis instance is required. `--check` checks local prerequisites and configuration without starting the server. Omit `--yes` for an interactive prompt.
+Quickstart defaults to SQLite, mock analysis, the explicit `trusted-local` profile and a loopback listener. Email and scheduled pulls are off. No `.env` file, model key or running Redis instance is required. `--check` checks local prerequisites and configuration without starting the server. Omit `--yes` for an interactive prompt.
 
-Use a trusted local environment. The dashboard uses cookie sessions and seeds development accounts. The HTTP and WebSocket APIs do not enforce dashboard access controls throughout. Registration tokens are stored with reversible Base64 encoding. Leave the token blank for the local walkthrough.
+Use a trusted local environment for the trusted-local profile. The dashboard uses cookie sessions and seeds development accounts; the HTTP and WebSocket APIs do not enforce dashboard access controls throughout, and registration tokens are stored with reversible Base64 encoding. Leave the token blank for the local walkthrough. Direct `python src/main.py` defaults to the `production` profile: it refuses startup without a strong `AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD` and a loopback listener unless `AUTOCURE_BIND_NON_LOOPBACK=1` explicitly permits non-loopback, disables production `/signup` and automatic viewer creation, and disables legacy `password == username` accounts on bootstrap. Production API/WebSocket authorization, CSRF/CORS, input limits and token encryption remain deferred hardening work; do not expose production profile publicly yet. Known H2a deferred limits: `login.html` still shows the trusted-local admin/signup hint, and validators still warn rather than fail on default JWT/DB-encryption secrets, wildcard CORS or missing provider keys. See [production hardening](docs/development/PRODUCTION_HARDENING.md) and [H2a profile](docs/development/H2A_PROFILE.md).
 
 ## See a report
 
@@ -63,12 +63,14 @@ In Bash, use `AUTOCURE_ENABLED=1 AUTOCURE_INJECT_ERRORS=1 python demo_services/s
 
 ## Configure the server
 
-Copy [.env.example](.env.example) to `.env` to customize startup. Environment variables take precedence over `.env`, then the launcher supplies its defaults. Restart after changes. `python src/main.py` uses [the server defaults](src/config.py) directly.
+Copy [.env.example](.env.example) to `.env` to customize startup. Environment variables take precedence over `.env`, then the launcher supplies its defaults. Restart after changes. `python src/main.py` uses [the server defaults](src/config.py) directly; its default profile is `production`, requiring `AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD` (12–256 characters, distinct from username) and a loopback `SERVER_HOST` unless `AUTOCURE_BIND_NON_LOOPBACK=1` is explicitly set. Quickstart selects `trusted-local` only when `AUTOCURE_PROFILE` is unset. H2a profile/bootstrap keys in `.env.example` are commented so the example never overrides quickstart or supplies secrets.
 
-| Setting | Quickstart | Direct server |
+| Setting | Quickstart (`trusted-local`) | Direct server (`production`) |
 | --- | --- | --- |
-| `SERVER_HOST` | `127.0.0.1` | `0.0.0.0` |
+| `SERVER_HOST` | `127.0.0.1` | `127.0.0.1` (loopback required unless `AUTOCURE_BIND_NON_LOOPBACK=1`) |
 | `SERVER_PORT` | `9292` | `9292` |
+| `AUTOCURE_PROFILE` | `trusted-local` (default when unset) | `production` (default) |
+| `AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD` | unused | required strong password |
 | `DB_TYPE` | `sqlite` | `postgres` |
 | `AI_PROVIDER` | `mock` | `groq` |
 | `ENABLE_EMAIL_NOTIFICATIONS` | `false` | `true` |
