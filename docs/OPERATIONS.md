@@ -43,6 +43,23 @@ Connections, log buffers, active jobs and publication reservations are local
 to one process. Reconnect clients after a restart. Check for lost work before
 resubmitting. There is no durable job queue or automatic delivery guarantee.
 
+## Authentication data and H1 upgrade rollback
+
+Passwords use the versioned PBKDF2-HMAC-SHA256 format
+(`pbkdf2_sha256$600000$salt$digest`); successful login upgrades legacy
+120,000-iteration bare-hex passwords in place. Before upgrading code, back up
+SQLite `auth.db` or PostgreSQL `auth_users`. Old pre-H1 code cannot verify the
+new formatted hashes, so downgrading code requires restoring that backup; there
+is no in-place downgrade path.
+
+Sessions are in process memory and expire after eight hours; restart logs out
+all sessions. Successful login/signup invalidates previous sessions for that
+account; logout, password change and user deletion invalidate affected
+sessions. H1 does not add API access controls, login throttling/rate limiting
+or token encryption; the trusted-local limitations above still apply, and
+login has a higher PBKDF2 CPU cost (600,000 iterations) until throttling is
+implemented in a later hardening phase.
+
 ## Offline backup and restore
 
 1. Stop all writers as above. Record the exact root, service IDs, expected

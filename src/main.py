@@ -49,7 +49,7 @@ from services import (
 )
 from database.report_store import get_report_store, REPORTS_DIR, save_html_report
 from database.token_store import get_token_store
-from auth import get_auth_manager
+from auth import SESSION_TTL_SECONDS, get_auth_manager
 
 logger = setup_colored_logger("server")
 
@@ -910,9 +910,10 @@ async def page_login_submit(request: Request, username: str = Form(...), passwor
     user = _auth.verify_user(username, password)
     if not user:
         return _render_template("login.html", {"request": request, "error": "Invalid username or password"})
+    _auth.delete_user_sessions(user.username)
     token = _auth.create_session(user)
     resp = RedirectResponse("/", status_code=302)
-    resp.set_cookie("session_token", token, httponly=True, samesite="lax", max_age=86400 * 7)
+    resp.set_cookie("session_token", token, httponly=True, samesite="lax", max_age=SESSION_TTL_SECONDS, path="/")
     return resp
 
 
@@ -922,7 +923,7 @@ async def page_logout(request: Request):
     if token:
         _auth.delete_session(token)
     resp = RedirectResponse("/login", status_code=302)
-    resp.delete_cookie("session_token")
+    resp.delete_cookie("session_token", path="/")
     return resp
 
 
@@ -951,9 +952,10 @@ async def page_signup_submit(request: Request, username: str = Form(...), passwo
     user = _auth.verify_user(username, password)
     if not user:
         return _render_template("signup.html", {"request": request, "error": "Account created but login failed"})
+    _auth.delete_user_sessions(user.username)
     token = _auth.create_session(user)
     resp = RedirectResponse("/", status_code=302)
-    resp.set_cookie("session_token", token, httponly=True, samesite="lax", max_age=86400 * 7)
+    resp.set_cookie("session_token", token, httponly=True, samesite="lax", max_age=SESSION_TTL_SECONDS, path="/")
     return resp
 
 

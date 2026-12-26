@@ -49,6 +49,21 @@ Configuration loads once per process. Set `AUTOCURE_DATA_ROOT` before importing 
 | Service registrations, owners and repository tokens | `tokens.db` | `token_registrations` |
 | Report metadata, proposals and publication outcomes | `reports.db` | `store_reports` |
 
+### Dashboard authentication and sessions
+
+Dashboard accounts use PBKDF2-HMAC-SHA256 password hashes in the versioned
+format `pbkdf2_sha256$600000$salt$digest`. Successful login transparently
+upgrades legacy 120,000-iteration bare-hex rows to the formatted hash and salt;
+malformed or unsupported hash formats are rejected. Sessions are random opaque
+tokens held only in process memory with an absolute eight-hour TTL (`28800`
+seconds), so a server restart logs all dashboard users out. Successful
+login/signup invalidates all prior sessions for that account, and logout,
+password change and user deletion also invalidate affected sessions.
+
+Old pre-H1 code cannot verify formatted hashes. There is no in-place downgrade;
+back up `auth.db` or `auth_users` before upgrading and restore that backup if
+code must be rolled back.
+
 Both backends use the filesystem for `reports/` HTML, `repos/` checkouts, `logs/` and `temp/`. Back up the report files along with the database. The report index stores absolute paths. Registration removal drops the mapping and disconnects the active client. It does not erase past reports or the checkout.
 
 For PostgreSQL, create a database, select `DB_TYPE=postgres` and set `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` and `DB_NAME`. The three stores initialize their own tables. [schema.sql](../src/database/schema.sql) also defines tables for the wider data model. Compose runs that script when creating a fresh PostgreSQL volume. It is not a migration to rerun on an existing database.
