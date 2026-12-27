@@ -34,8 +34,15 @@ from fastapi.templating import Jinja2Templates
 from pydantic import ValidationError
 import uvicorn
 
-# Add src to path
+# Add src to path before importing local modules (supports `python -m src.main`).
 sys.path.insert(0, str(Path(__file__).parent))
+
+from access_control import (
+    SAFE_METHODS, csrf_fetch_script, csrf_matches, generate_csrf_token,
+    is_admin_only, is_api_path, is_docs_path, is_public_path,
+    report_id_from_path, service_id_from_path, valid_service_id,
+    valid_websocket_origin, validate_account_credentials,
+)
 
 try:
     from config import load_config, get_config, validate_profile_settings
@@ -62,6 +69,7 @@ logger = setup_colored_logger("server")
 config.profile = runtime.profile
 config.server.host = runtime.host
 PROFILE = runtime.profile
+COOKIE_SECURE = config.cookie_secure
 
 try:
     _auth = get_auth_manager(profile=runtime.profile)
@@ -90,6 +98,8 @@ class ConnectionManager:
         # Track whether each user buffer contains errors (prevents auto-flush)
         self._has_errors: Dict[str, bool] = {}
         self.dashboard_sockets: list[WebSocket] = []
+        self.dashboard_users: Dict[WebSocket, str] = {}
+        self.dashboard_tokens: Dict[WebSocket, str] = {}
         self.tasks: set[asyncio.Task] = set()
 
     def schedule(self, coroutine):
@@ -152,13 +162,38 @@ class ConnectionManager:
         await self.broadcast_dashboard(message.model_dump(mode='json'))
 
     # ──── Dashboard watchers ────
-    async def add_dashboard(self, ws: WebSocket):
+    async def add_dashboard(self, ws: WebSocket, username: Optional[str] = None,
+                            token: Optional[str] = None):
         await ws.accept()
         self.dashboard_sockets.append(ws)
+        if username:
+            self.dashboard_users[ws] = username
+        if token:
+            self.dashboard_tokens[ws] = token
 
     def remove_dashboard(self, ws: WebSocket):
         if ws in self.dashboard_sockets:
             self.dashboard_sockets.remove(ws)
+        self.dashboard_users.pop(ws, None)
+        self.dashboard_tokens.pop(ws, None)
+
+    async def close_dashboard_for(self, username: str):
+        for ws in list(self.dashboard_sockets):
+            if self.dashboard_users.get(ws) == username:
+                try:
+                    await ws.close(code=1008)
+                except Exception:
+                    pass
+                self.remove_dashboard(ws)
+
+    async def close_dashboard_for_token(self, token: str):
+        for ws in list(self.dashboard_sockets):
+            if self.dashboard_tokens.get(ws) == token:
+                try:
+                    await ws.close(code=1008)
+                except Exception:
+                    pass
+                self.remove_dashboard(ws)
 
     async def broadcast_dashboard(self, data: dict):
         """Send an event to all dashboard UI watchers."""
@@ -844,6 +879,8 @@ async def lifespan(app: FastAPI):
         manager.active_connections.clear()
         manager.websockets.clear()
         manager.dashboard_sockets.clear()
+        manager.dashboard_users.clear()
+        manager.dashboard_tokens.clear()
         manager.log_buffers.clear()
         manager._has_errors.clear()
         _publishing_reports.clear()
@@ -871,9 +908,87 @@ app = FastAPI(
     description="WebSocket-based error detection and fix proposal system",
     version="2.0.0",
     lifespan=lifespan,
+    docs_url=None if PROFILE == "production" else "/docs",
+    redoc_url=None if PROFILE == "production" else "/redoc",
+    openapi_url=None if PROFILE == "production" else "/openapi.json",
 )
 
-# Add CORS middleware
+
+class SecurityMiddleware:
+    """Pure ASGI production auth, ownership, CSRF and CORS-safe boundary."""
+
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    def _csrf_cookie(token: str) -> str:
+        header = f"csrf_token={token}; Path=/; SameSite=lax; Max-Age={SESSION_TTL_SECONDS}"
+        if COOKIE_SECURE:
+            header += "; Secure"
+        return header
+
+    async def __call__(self, scope, receive, send):
+        if PROFILE != "production" or scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope, receive)
+        path = request.url.path
+        method = request.method.upper()
+        csrf_token = request.cookies.get("csrf_token") or generate_csrf_token()
+        request.state.csrf_token = csrf_token
+        cookie_header = self._csrf_cookie(csrf_token).encode("latin-1")
+
+        async def send_with_cookie(message):
+            if message.get("type") == "http.response.start":
+                headers = list(message.get("headers", []))
+                headers.append((b"set-cookie", cookie_header))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        async def respond(response):
+            await response(scope, receive, send_with_cookie)
+
+        if is_docs_path(path):
+            await respond(JSONResponse({"detail": "Not Found"}, status_code=404))
+            return
+        if path == "/signup":
+            await respond(JSONResponse({"detail": "Not Found"}, status_code=404))
+            return
+        if (method not in SAFE_METHODS and path != "/api/v1/webhook/github"
+                and path not in ("/login", "/signup")):
+            supplied = request.headers.get("X-CSRF-Token", "")
+            if not csrf_matches(request.cookies.get("csrf_token", ""), supplied):
+                await respond(JSONResponse({"detail": "CSRF token missing or invalid"}, status_code=403))
+                return
+        if not is_public_path(path):
+            session_token = request.cookies.get("session_token")
+            user = _auth.get_session(session_token) if session_token else None
+            if user is None:
+                if is_api_path(path):
+                    await respond(JSONResponse({"detail": "Authentication required"}, status_code=401))
+                else:
+                    await respond(RedirectResponse("/login", status_code=302))
+                return
+            request.state.user = user
+            if is_admin_only(method, path) and user.role != "admin":
+                await respond(JSONResponse({"detail": "Admin role required"}, status_code=403))
+                return
+            uid = service_id_from_path(path)
+            if user.role != "admin" and uid and uid not in _visible_user_ids(user):
+                await respond(JSONResponse({"detail": "User not found"}, status_code=404))
+                return
+            rid = report_id_from_path(path)
+            if user.role != "admin" and rid:
+                record = get_report_store().get(rid)
+                if not record or record.user_id not in _visible_user_ids(user):
+                    await respond(JSONResponse({"detail": "Report not found"}, status_code=404))
+                    return
+        await self.app(scope, receive, send_with_cookie)
+
+
+app.add_middleware(SecurityMiddleware)
+
+# Add CORS middleware (outermost: last added wraps earlier middleware)
 config = get_config()
 app.add_middleware(
     CORSMiddleware,
@@ -896,6 +1011,10 @@ def _render_template(name: str, context: dict, status_code: int = 200):
     while older versions accept TemplateResponse(name, context, ...).
     """
     request = context.get("request")
+    if isinstance(request, Request):
+        context.setdefault("csrf_token", getattr(request.state, "csrf_token", ""))
+        context.setdefault("show_signup", PROFILE != "production")
+        context.setdefault("production_ui", PROFILE == "production")
     try:
         if isinstance(request, Request):
             return _tpl.TemplateResponse(request, name, context=context, status_code=status_code)
@@ -905,11 +1024,61 @@ def _render_template(name: str, context: dict, status_code: int = 200):
 
 
 def _get_user(request: Request):
-    """Return the authenticated User or None."""
+    """Return the authenticated User or None (production uses middleware state)."""
+    if PROFILE == "production":
+        return getattr(request.state, "user", None)
     token = request.cookies.get("session_token")
     if token:
         return _auth.get_session(token)
     return None
+
+
+def _is_admin_caller(caller) -> bool:
+    if PROFILE == "production":
+        return caller is not None and caller.role == "admin"
+    return caller is None or caller.role == "admin"
+
+
+def _visible_user_ids(user) -> set[str]:
+    """Production viewer visibility: non-empty owner and uid/owner match."""
+    if user is None:
+        return set()
+    if user.role == "admin":
+        return set(user_registrations.keys())
+    visible = set()
+    for uid in user_registrations:
+        owner = _registration_owners.get(uid, "")
+        if owner and (uid == user.username or owner == user.username):
+            visible.add(uid)
+    return visible
+
+
+def _check_body_service(request: Request, body) -> None:
+    if PROFILE != "production" or not isinstance(body, dict):
+        return
+    if 'user_id' not in body:
+        return
+    user_id = body.get('user_id')
+    if not isinstance(user_id, str):
+        raise HTTPException(status_code=400, detail="Invalid user_id")
+    caller = _get_user(request)
+    if caller is None or caller.role != "admin":
+        if user_id and user_id not in _visible_user_ids(caller):
+            raise HTTPException(status_code=404, detail="User not found")
+
+
+def _set_session_cookie(response, token: str) -> None:
+    response.set_cookie(
+        "session_token", token, httponly=True, samesite="lax",
+        max_age=SESSION_TTL_SECONDS, path="/", secure=COOKIE_SECURE,
+    )
+
+
+def _clear_session_cookie(response) -> None:
+    response.delete_cookie(
+        "session_token", path="/", secure=COOKIE_SECURE,
+        httponly=True, samesite="lax",
+    )
 
 
 # ============================================================================
@@ -924,14 +1093,18 @@ async def page_login(request: Request):
 
 
 @app.post("/login", include_in_schema=False)
-async def page_login_submit(request: Request, username: str = Form(...), password: str = Form(...)):
+async def page_login_submit(request: Request, username: str = Form(...), password: str = Form(...),
+                            csrf_token: str = Form("")):
+    if PROFILE == "production" and not csrf_matches(request.cookies.get("csrf_token", ""), csrf_token):
+        return _render_template("login.html", {"request": request, "error": "Invalid CSRF token"}, status_code=403)
     user = _auth.verify_user(username, password)
     if not user:
         return _render_template("login.html", {"request": request, "error": "Invalid username or password"})
     _auth.delete_user_sessions(user.username)
+    await manager.close_dashboard_for(user.username)
     token = _auth.create_session(user)
     resp = RedirectResponse("/", status_code=302)
-    resp.set_cookie("session_token", token, httponly=True, samesite="lax", max_age=SESSION_TTL_SECONDS, path="/")
+    _set_session_cookie(resp, token)
     return resp
 
 
@@ -940,8 +1113,9 @@ async def page_logout(request: Request):
     token = request.cookies.get("session_token")
     if token:
         _auth.delete_session(token)
+        await manager.close_dashboard_for_token(token)
     resp = RedirectResponse("/login", status_code=302)
-    resp.delete_cookie("session_token", path="/")
+    _clear_session_cookie(resp)
     return resp
 
 
@@ -955,7 +1129,8 @@ async def page_signup(request: Request):
 
 
 @app.post("/signup", include_in_schema=False)
-async def page_signup_submit(request: Request, username: str = Form(...), password: str = Form(...)):
+async def page_signup_submit(request: Request, username: str = Form(...), password: str = Form(...),
+                             csrf_token: str = Form("")):
     if PROFILE == "production":
         raise HTTPException(status_code=404, detail="Not Found")
     username = username.strip()
@@ -975,9 +1150,10 @@ async def page_signup_submit(request: Request, username: str = Form(...), passwo
     if not user:
         return _render_template("signup.html", {"request": request, "error": "Account created but login failed"})
     _auth.delete_user_sessions(user.username)
+    await manager.close_dashboard_for(user.username)
     token = _auth.create_session(user)
     resp = RedirectResponse("/", status_code=302)
-    resp.set_cookie("session_token", token, httponly=True, samesite="lax", max_age=SESSION_TTL_SECONDS, path="/")
+    _set_session_cookie(resp, token)
     return resp
 
 
@@ -1041,6 +1217,11 @@ async def page_visualizer(request: Request, repo: Optional[str] = Query(None)):
     user = _get_user(request)
     if not user:
         return RedirectResponse("/login")
+    if repo:
+        if not valid_service_id(repo):
+            raise HTTPException(status_code=400, detail="Invalid repo identifier")
+        if PROFILE == "production" and user.role != "admin" and repo not in _visible_user_ids(user):
+            raise HTTPException(status_code=404, detail="User not found")
 
     # Locate the compiled React SPA's index.html
     static_index = _STATIC_DIR / "visualizer" / "index.html"
@@ -1059,12 +1240,13 @@ async def page_visualizer(request: Request, repo: Optional[str] = Query(None)):
         })
 
     html = index_path.read_text(encoding="utf-8")
+    injected = csrf_fetch_script() if PROFILE == "production" else ""
 
     if repo:
-        # Inject auto-load script before the React bundle
+        repo_js = json.dumps(repo).replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
         _AUTOLOAD_SCRIPT = """<script>
 (function(){
-  var REPO_ID = '%s';
+  var REPO_ID = %s;
   var _origFetch = window.fetch;
   window.fetch = function(url, opts) {
     if (typeof url === 'string' && url.indexOf('/upload/zip') !== -1 && opts && opts.method === 'POST') {
@@ -1082,7 +1264,7 @@ async def page_visualizer(request: Request, repo: Optional[str] = Query(None)):
     var dt = new DataTransfer();
     dt.items.add(new File([''], 'repo.zip', {type:'application/zip'}));
     input.files = dt.files;
-    input.dispatchEvent(new Event('change', {bubbles: true}));
+    input.dispatchEvent(new Event('change', {bubbles:true}));
     return true;
   }
   var _obs = new MutationObserver(function() {
@@ -1093,8 +1275,18 @@ async def page_visualizer(request: Request, repo: Optional[str] = Query(None)):
     setTimeout(function(){ _obs.disconnect(); }, 15000);
   });
 })();
-</script>""" % repo.replace("'", "\\'")
-        html = html.replace("</head>", _AUTOLOAD_SCRIPT + "\n</head>")
+</script>""" % repo_js
+        injected = injected + "\n" + _AUTOLOAD_SCRIPT if injected else _AUTOLOAD_SCRIPT
+
+    if injected:
+        marker = '<script type="module"'
+        position = html.find(marker)
+        if position == -1:
+            position = html.find("</head>")
+        if position == -1:
+            html = injected + "\n" + html
+        else:
+            html = html[:position] + injected + "\n" + html[position:]
 
     return HTMLResponse(content=html)
 
@@ -1186,7 +1378,20 @@ async def websocket_dashboard(websocket: WebSocket):
     WebSocket endpoint for the dashboard UI.
     Receives broadcast events about errors, analyses, fixes, and PRs.
     """
-    await manager.add_dashboard(websocket)
+    session_token = websocket.cookies.get("session_token")
+    session_user = _auth.get_session(session_token) if session_token else None
+    if PROFILE == "production":
+        origin = websocket.headers.get("origin")
+        host = websocket.headers.get("host", "")
+        if (session_user is None or session_user.role != "admin"
+                or not valid_websocket_origin(origin, host)):
+            await websocket.close(code=1008)
+            return
+    await manager.add_dashboard(
+        websocket,
+        username=session_user.username if session_user else None,
+        token=session_token if session_user else None,
+    )
     logger.info("Dashboard watcher connected")
     try:
         while True:
@@ -1484,8 +1689,11 @@ async def list_registered_repos(request: Request):
     repos = []
     logger.debug(f"list_registered_repos: {len(user_registrations)} registrations, caller={caller.username if caller else 'anon'}")
     for uid, reg in user_registrations.items():
-        # Viewers only see registrations they own or that match their username
-        if caller and caller.role != "admin":
+        if PROFILE == "production":
+            if not _is_admin_caller(caller) and uid not in _visible_user_ids(caller):
+                continue
+        elif caller and caller.role != "admin":
+            # Trusted-local viewers keep existing permissive owner/username filter
             owner = _registration_owners.get(uid, '')
             if owner and owner != caller.username and uid != caller.username:
                 continue
@@ -1557,10 +1765,16 @@ async def get_server_logs(limit: int = 200, level: Optional[str] = None):
 
 
 @app.get("/api/v1/logs")
-async def get_all_logs(limit: int = 200):
-    """Get recent logs from ALL connected users."""
+async def get_all_logs(request: Request, limit: int = 200):
+    """Get recent logs from all visible users."""
+    caller = _get_user(request)
+    visible = _visible_user_ids(caller) if PROFILE == "production" else None
     all_logs = []
     for uid, logs in manager.log_buffers.items():
+        if visible is not None and caller is not None and caller.role != "admin" and uid not in visible:
+            continue
+        if visible is not None and caller is None:
+            continue
         for log in logs[-limit:]:
             d = log.model_dump(mode="json")
             d["user_id"] = uid
@@ -2345,8 +2559,18 @@ async def health_check():
 
 
 @app.get("/api/v1/status")
-async def system_status():
-    """Get system status and statistics."""
+async def system_status(request: Request):
+    """Get system status and statistics (production viewers see visible counts)."""
+    if PROFILE == "production" and not _is_admin_caller(_get_user(request)):
+        visible = _visible_user_ids(_get_user(request))
+        return {
+            "status": "running",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "active_connections": sum(1 for uid in manager.active_connections if uid in visible),
+            "registered_users": len(visible),
+            "repositories_synced": sum(1 for uid in user_repos if uid in visible),
+            "ai_provider": config.ai.provider,
+        }
     return {
         "status": "running",
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -2492,8 +2716,9 @@ async def get_languages_visualizer():
 
 # Upload a repo directory for visualization (bonus - for registered repos)
 @app.post("/api/v1/visualize/repo")
-async def visualize_repo_post(body: dict):
+async def visualize_repo_post(body: dict, request: Request):
     """Parse all files in a user's registered repo for project visualization (cached)."""
+    _check_body_service(request, body)
     user_id = body.get("user_id", "")
     if not user_id:
         raise HTTPException(status_code=400, detail="user_id required")
@@ -2544,8 +2769,9 @@ async def parse_code_snippet(body: dict):
 
 
 @app.post("/api/v1/parse/file")
-async def parse_file_endpoint(body: dict):
+async def parse_file_endpoint(body: dict, request: Request):
     """Parse a file from a user's repo and return its AST."""
+    _check_body_service(request, body)
     user_id = body.get("user_id", "")
     file_path = body.get("file_path", "")
     if not user_id or not file_path:
@@ -2589,7 +2815,10 @@ async def list_dashboard_users(request: Request):
     """List dashboard users. Admins see all; viewers see only themselves."""
     caller = _get_user(request)
     users = _auth.list_users()
-    if caller and caller.role != "admin":
+    if PROFILE == "production":
+        if not _is_admin_caller(caller):
+            users = [u for u in users if caller is not None and u.username == caller.username]
+    elif caller and caller.role != "admin":
         users = [u for u in users if u.username == caller.username]
     return {
         "users": [
@@ -2599,20 +2828,71 @@ async def list_dashboard_users(request: Request):
     }
 
 
+@app.post("/api/v1/users")
+async def create_dashboard_user(request: Request):
+    """Admin-only viewer provisioning."""
+    caller = _get_user(request)
+    if caller is None or caller.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin role required")
+    try:
+        body = await request.json()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid username or password policy") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Invalid username or password policy")
+    try:
+        username, password = validate_account_credentials(body.get("username"), body.get("password"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid username or password policy")
+    if _auth.user_exists(username):
+        raise HTTPException(status_code=409, detail="User already exists")
+    try:
+        _auth.create_user(username, password, role="viewer")
+    except ValueError:
+        raise HTTPException(status_code=409, detail="User already exists")
+    user = _auth.get_user_by_username(username)
+    if user is None:
+        raise HTTPException(status_code=503, detail="User could not be created")
+    return JSONResponse(
+        {"username": user.username, "role": user.role, "created_at": user.created_at},
+        status_code=201,
+    )
+
+
+@app.delete("/api/v1/users/{username}")
+async def delete_dashboard_user(username: str, request: Request):
+    """Admin-only viewer deletion and session revocation."""
+    caller = _get_user(request)
+    if caller is None or caller.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin role required")
+    user = _auth.get_user_by_username(username)
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if user.role == "admin":
+        raise HTTPException(status_code=400, detail="Admin accounts cannot be deleted")
+    if not _auth.delete_user(user.id):
+        raise HTTPException(status_code=409, detail="User could not be deleted")
+    await manager.close_dashboard_for(username)
+    return {"status": "deleted", "username": username}
+
+
 @app.get("/api/v1/connections")
 async def get_connections(request: Request):
     """Get connection history for all registered services (scoped by role)."""
     caller = _get_user(request)
-    is_admin = not caller or caller.role == "admin"
+    is_admin = _is_admin_caller(caller)
 
-    visible_uids = set(user_registrations.keys())
-    if not is_admin:
-        caller_username = caller.username if caller else ""
-        visible_uids = set()
-        for uid, reg in user_registrations.items():
-            owner = _registration_owners.get(uid, '')
-            if (owner and owner == caller_username) or uid == caller_username:
-                visible_uids.add(uid)
+    if PROFILE == "production":
+        visible_uids = set(user_registrations.keys()) if is_admin else _visible_user_ids(caller)
+    else:
+        visible_uids = set(user_registrations.keys())
+        if not is_admin:
+            caller_username = caller.username if caller else ""
+            visible_uids = set()
+            for uid, reg in user_registrations.items():
+                owner = _registration_owners.get(uid, '')
+                if (owner and owner == caller_username) or uid == caller_username:
+                    visible_uids.add(uid)
 
     store = get_report_store()
     services = []
@@ -2652,10 +2932,12 @@ async def get_connections(request: Request):
 async def dashboard_summary(request: Request):
     """Get a summary of the system state for the dashboard (scoped by role)."""
     caller = _get_user(request)
-    is_admin = not caller or caller.role == "admin"
+    is_admin = _is_admin_caller(caller)
 
     if is_admin:
         visible_uids = set(user_registrations.keys())
+    elif PROFILE == "production":
+        visible_uids = _visible_user_ids(caller)
     else:
         caller_username = caller.username if caller else ""
         visible_uids = set()
@@ -2676,7 +2958,10 @@ async def dashboard_summary(request: Request):
     repos_synced = len(user_repos) if is_admin else sum(1 for uid in user_repos if uid in visible_uids)
 
     store = get_report_store()
-    report_stats = store.stats()
+    if PROFILE == "production" and not is_admin:
+        total_reports = sum(store.count_for_user(uid) for uid in visible_uids)
+    else:
+        total_reports = store.stats().get("total", 0)
     return {
         "registered_services": reg_count,
         "active_connections": active_conns,
@@ -2684,7 +2969,7 @@ async def dashboard_summary(request: Request):
         "repositories_synced": repos_synced,
         "total_logs": total_logs,
         "total_errors": total_errors,
-        "total_reports": report_stats.get("total", 0),
+        "total_reports": total_reports,
         "ai_provider": config.ai.provider,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
@@ -2694,24 +2979,69 @@ async def dashboard_summary(request: Request):
 # REST API Endpoints - Reports
 # ============================================================================
 
+def _viewer_report_stats(store, visible_ids) -> dict:
+    reports = []
+    for uid in sorted(visible_ids):
+        reports.extend(store.list_reports(user_id=uid, limit=10**9, offset=0))
+    total = len(reports)
+    by_type = {}
+    by_severity = {}
+    for report in reports:
+        by_type[report.report_type] = by_type.get(report.report_type, 0) + 1
+        by_severity[report.severity] = by_severity.get(report.severity, 0) + 1
+    average = min(100.0, 100.0 * sum(float(r.confidence) for r in reports) / total) if total else 0.0
+    latest = max((r.created_at for r in reports if r.created_at), default=None)
+    return {
+        "total": total,
+        "total_reports": total,
+        "by_type": by_type,
+        "by_severity": by_severity,
+        "avg_confidence": average,
+        "unique_error_types": len({r.error_type for r in reports if r.error_type is not None}),
+        "total_proposals": sum((r.proposals_count or 0) for r in reports),
+        "latest_report_at": latest,
+    }
+
+
 @app.get("/api/v1/reports")
 async def list_reports(
+    request: Request,
     user_id: Optional[str] = Query(None),
     report_type: Optional[str] = Query(None),
     error_type: Optional[str] = Query(None),
     limit: int = Query(50, ge=1, le=500),
     offset: int = Query(0, ge=0),
 ):
-    """List reports with optional filtering."""
+    """List reports with optional filtering (production viewers scoped)."""
     store = get_report_store()
-    reports = store.list_reports(
-        user_id=user_id,
-        report_type=report_type,
-        error_type=error_type,
-        limit=limit,
-        offset=offset,
-    )
-    total = store.count(user_id=user_id, report_type=report_type, error_type=error_type)
+    caller = _get_user(request)
+    if PROFILE == "production" and not _is_admin_caller(caller):
+        visible = _visible_user_ids(caller)
+        if user_id:
+            if user_id not in visible:
+                raise HTTPException(status_code=404, detail="User not found")
+            ids = {user_id}
+        else:
+            ids = set(visible)
+        combined = []
+        for uid in sorted(ids):
+            combined.extend(store.list_reports(
+                user_id=uid, report_type=report_type, error_type=error_type,
+                limit=10**9, offset=0,
+            ))
+        combined.sort(key=lambda r: r.created_at or "", reverse=True)
+        total = sum(store.count(user_id=uid, report_type=report_type, error_type=error_type)
+                    for uid in ids)
+        reports = combined[offset:offset + limit]
+    else:
+        reports = store.list_reports(
+            user_id=user_id,
+            report_type=report_type,
+            error_type=error_type,
+            limit=limit,
+            offset=offset,
+        )
+        total = store.count(user_id=user_id, report_type=report_type, error_type=error_type)
     return {
         "reports": [
             {
@@ -2742,9 +3072,12 @@ async def list_reports(
 
 
 @app.get("/api/v1/reports/stats")
-async def report_stats():
-    """Get report statistics."""
+async def report_stats(request: Request):
+    """Get report statistics (production viewers scoped to visible services)."""
     store = get_report_store()
+    caller = _get_user(request)
+    if PROFILE == "production" and not _is_admin_caller(caller):
+        return _viewer_report_stats(store, _visible_user_ids(caller))
     return store.stats()
 
 

@@ -41,7 +41,8 @@ def _child_environment(data_root):
            and key.upper() not in {'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK',
                                    'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
                                    'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
-                                   'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD'}}
+                                   'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
+                                   'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE'}}
     env.update(
         AUTOCURE_PROFILE='trusted-local', AUTOCURE_DATA_ROOT=data_root, DB_TYPE='sqlite', AI_PROVIDER='mock',
         ENABLE_EMAIL_NOTIFICATIONS='false', GIT_PULL_INTERVAL='0',

@@ -19,6 +19,7 @@ _root_path = Path(_root.name).resolve()
 _H2A_KEYS = {
     'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK', 'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
     'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME', 'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
+    'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
 }
 for _key in list(os.environ):
     if _key.upper() in _H2A_KEYS:

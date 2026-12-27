@@ -98,7 +98,8 @@ def isolated_environment(root):
                 'AI_', 'AZURE_', 'GROQ_', 'CEREBRAS_', 'SMTP_', 'SENDER_')
     exact = {'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK',
              'AUTOCURE_TRUSTED_LOCAL_CONTAINER', 'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
-             'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD'}
+             'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD', 'CORS_ORIGINS',
+             'AUTOCURE_COOKIE_SECURE'}
     for name in list(os.environ):
         if name.upper().startswith(prefixes) or name.upper() in exact or name.lower().endswith('_proxy'):
             del os.environ[name]

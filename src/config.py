@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional, Dict, List
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
+from access_control import parse_cors_origins, parse_cookie_secure
 from runtime_profile import (
     PROFILES,
     StartupConfigurationError,
@@ -120,7 +121,7 @@ class ServerConfig(BaseModel):
     port: int = 9292
     websocket_path: str = "/ws/logs"
     api_prefix: str = "/api/v1"
-    cors_origins: List[str] = Field(default_factory=lambda: ["*"])
+    cors_origins: List[str] = Field(default_factory=list)
     jwt_secret: str = "change-this-jwt-secret-in-production"
     jwt_expiry_hours: int = 24
 
@@ -158,6 +159,7 @@ class SystemConfig(BaseModel):
     trusted_local_container: str = ""
     bootstrap_admin_username: str = "admin"
     bootstrap_admin_password: str = ""
+    cookie_secure: bool = True
     
     model_config = {'arbitrary_types_allowed': True}
 
@@ -166,6 +168,9 @@ def load_config() -> SystemConfig:
     """Load configuration from environment variables"""
     
     base_path = Path(os.getenv('AUTOCURE_DATA_ROOT') or Path(__file__).parent.parent).resolve()
+    profile = os.getenv("AUTOCURE_PROFILE", "production")
+    cors_origins = parse_cors_origins(os.getenv("CORS_ORIGINS"), profile)
+    cookie_secure = parse_cookie_secure(os.getenv("AUTOCURE_COOKIE_SECURE"), profile)
     
     ai_config = AIConfig(
         provider=os.getenv("AI_PROVIDER", "groq"),
@@ -224,6 +229,7 @@ def load_config() -> SystemConfig:
         port=int(os.getenv("SERVER_PORT", "9292")),
         websocket_path=os.getenv("WEBSOCKET_PATH", "/ws/logs"),
         api_prefix=os.getenv("API_PREFIX", "/api/v1"),
+        cors_origins=cors_origins,
         jwt_secret=os.getenv("JWT_SECRET", "change-this-jwt-secret-in-production"),
         jwt_expiry_hours=int(os.getenv("JWT_EXPIRY_HOURS", "24")),
     )
@@ -253,11 +259,12 @@ def load_config() -> SystemConfig:
         base_path=base_path,
         logs_path=base_path / "logs",
         temp_path=base_path / "temp",
-        profile=os.getenv("AUTOCURE_PROFILE", "production"),
+        profile=profile,
         bind_non_loopback=os.getenv("AUTOCURE_BIND_NON_LOOPBACK", ""),
         trusted_local_container=os.getenv("AUTOCURE_TRUSTED_LOCAL_CONTAINER", ""),
         bootstrap_admin_username=os.getenv("AUTOCURE_BOOTSTRAP_ADMIN_USERNAME", "admin"),
         bootstrap_admin_password=os.getenv("AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD", ""),
+        cookie_secure=cookie_secure,
     )
 
 

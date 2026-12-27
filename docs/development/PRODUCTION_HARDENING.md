@@ -1,11 +1,13 @@
 # Production hardening roadmap
 
 Phase H1 is committed locally as `ec8e1d0847e422587e4d5e157c857b719f89d36d`
-(tree `a58fc448ade7b48abd6e41ccb0f39b71cd381da1`) and verified locally; H2a is
-proposed in [H2A_PROFILE](H2A_PROFILE.md) pending independent review. The
-completed trusted-local roadmap is in [ROADMAP](ROADMAP.md). These phases are
-bounded security checkpoints, not production-readiness claims; H2b–H5 remain
-separately unauthorized until specified, reviewed and verified.
+(tree `a58fc448ade7b48abd6e41ccb0f39b71cd381da1`), H2a as
+`8428d96e7da702d478f5d0e557876ecfa35e6764` (tree
+`e81f3b10914678f6c9734a65b1d9dba7a70f7f64`), and H2b is specified in
+[H2B_ACCESS](H2B_ACCESS.md). The completed trusted-local roadmap is in
+[ROADMAP](ROADMAP.md). These phases are bounded security checkpoints, not
+production-readiness claims; H3–H5 remain separately unauthorized until
+specified, reviewed and verified.
 
 ## Why this smaller first slice
 

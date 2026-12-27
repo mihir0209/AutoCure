@@ -5,6 +5,7 @@
 !requirements/py312.txt
 !docker/entrypoint.py
 !src/__init__.py
+!src/access_control.py
 !src/auth.py
 !src/config.py
 !src/database/__init__.py

@@ -24,6 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 H2A_KEYS = {
     'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK', 'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
     'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME', 'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
+    'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
 }
 
 
@@ -544,17 +545,28 @@ def test_registration_auto_viewer_and_signup_profile_behavior(offline_server, mo
     from database import token_store
     monkeypatch.setattr(token_store, '_token_store', token_store.TokenStore(repo.parent / 'tokens-h2a.db'))
     monkeypatch.setattr(main, 'PROFILE', 'production')
+    monkeypatch.setattr(main, 'COOKIE_SECURE', False)
     call = main._auth
     with TestClient(main.app) as client:
-        assert client.get('/signup').status_code == 404
+        signup_page = client.get('/signup')
+        assert signup_page.status_code == 404 and client.cookies.get('csrf_token')
         assert client.post('/signup', data={'username': 'someone', 'password': 'password'}).status_code == 404
-        response = client.post('/api/v1/register', json={
+        login_page = client.get('/login')
+        assert login_page.status_code == 200
+        csrf = client.cookies.get('csrf_token')
+        assert csrf and 'name="csrf_token"' in login_page.text
+        logged_in = client.post('/login', data={
+            'username': 'admin', 'password': 'admin', 'csrf_token': csrf,
+        }, follow_redirects=False)
+        assert logged_in.status_code == 302, logged_in.text
+        response = client.post('/api/v1/register', headers={'X-CSRF-Token': csrf}, json={
             'user_id': 'prod-svc', 'repo_url': 'https://github.com/test/repo',
             'repo_token': '', 'base_branch': 'main',
         })
         assert response.status_code == 200, response.text
     assert call.get_user_by_username('prod-svc') is None
     monkeypatch.setattr(main, 'PROFILE', 'trusted-local')
+    monkeypatch.setattr(main, 'COOKIE_SECURE', False)
     main.user_registrations.pop('prod-svc', None)
     main._registration_owners.pop('prod-svc', None)
     with TestClient(main.app) as client:

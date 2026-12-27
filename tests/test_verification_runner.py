@@ -166,6 +166,8 @@ def test_environment_contamination_is_removed_without_leaking_secrets(execution,
         'aUtOcUrE_PrOfIlE': 'production', 'Autocure_Bind_Non_Loopback': '1',
         'aUtOcUrE_TrUsTeD_LoCaL_CoNtAiNeR': '1',
         'AUTOCURE_bootstrap_admin_username': 'bad', 'AuToCuRe_BoOtStRaP_AdMiN_PaSsWoRd': mixed_secret,
+        'CORS_ORIGINS': 'https://evil.example', 'cOrS_oRiGiNs': 'https://evil.example',
+        'AUTOCURE_COOKIE_SECURE': '0', 'aUtOcUrE_CoOkIe_SeCuRe': '0',
         'ENABLE_EMAIL_NOTIFICATIONS': 'true', 'GIT_PULL_INTERVAL': '25',
         'PYTHON_DOTENV_DISABLED': '0', 'PYTHONDONTWRITEBYTECODE': '0',
         'GITHUB_TOKEN': 'secret-token-sentinel', 'GITHUB_WEBHOOK_SECRET': 'secret-hook-sentinel',
@@ -205,12 +207,13 @@ def test_environment_contamination_is_removed_without_leaking_secrets(execution,
     assert not {key.upper() for key in env} & {
         'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK',
         'AUTOCURE_TRUSTED_LOCAL_CONTAINER', 'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
-        'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
+        'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD', 'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
     } - {'AUTOCURE_PROFILE'}
     assert [key for key in env if key.upper() == 'AUTOCURE_PROFILE'] == ['AUTOCURE_PROFILE']
     assert all(key.upper() not in {
         'AUTOCURE_BIND_NON_LOOPBACK', 'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
         'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME', 'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
+        'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
     } for key in env)
     assert {key for key in env if key.upper().startswith('PYTEST_')} == {
         'PYTEST_DISABLE_PLUGIN_AUTOLOAD', 'PYTEST_ADDOPTS', 'PYTEST_PLUGINS',

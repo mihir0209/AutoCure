@@ -46,6 +46,7 @@
 var logStream = document.getElementById('logStream');
 var USER_ROLE = '{{ user.role }}';
 var USER_NAME = '{{ user.username }}';
+var PRODUCTION_UI = {{ 'true' if production_ui else 'false' }};
 
 function appendLog(log) {
   var empty = document.getElementById('logEmpty');
@@ -114,10 +115,22 @@ async function loadLogs() {
 async function loadUserOptions() {
   try {
     var select = document.getElementById('logUserFilter');
-    // Viewers can only see their own logs
-    if (USER_ROLE !== 'admin') {
+    // Trusted-local viewers keep their username-only filter; production uses visible services
+    if (USER_ROLE !== 'admin' && !PRODUCTION_UI) {
       select.innerHTML = '<option value="' + escapeHtml(USER_NAME) + '">' + escapeHtml(USER_NAME) + '</option>';
       select.value = USER_NAME;
+      loadLogs();
+      return;
+    }
+    if (USER_ROLE !== 'admin' && PRODUCTION_UI) {
+      select.innerHTML = '<option value="">All visible services</option>';
+      var visibleData = await api('/api/v1/connections');
+      (visibleData.services || []).forEach(function(c) {
+        var o = document.createElement('option');
+        o.value = c.user_id; o.textContent = c.user_id;
+        select.appendChild(o);
+      });
+      select.value = '';
       loadLogs();
       return;
     }

@@ -1,14 +1,44 @@
 # Operating AutoCure locally
 
 Use one application process on a trusted machine. Keep the listener on
-loopback for the trusted-local profile. Development accounts, incomplete API
-access controls and reversibly encoded repository tokens make trusted-local
+loopback for the trusted-local profile. Development accounts, permissive local
+API access and reversibly encoded repository tokens make trusted-local
 unsuitable for a shared or public service. Production profile requires explicit
 bootstrap credentials and loopback (or `AUTOCURE_BIND_NON_LOOPBACK=1`), disables
-public signup and automatic viewer creation, but API/WebSocket authorization,
-CSRF/CORS, input limits and token encryption are still deferred; do not expose
-production publicly yet. Treat backups, logs, reports, error payloads and source
-as private. Keep access to their directories restricted to the operator.
+public signup and automatic viewer creation, enforces authenticated/ownership
+scoped routes, admin-only viewer provisioning and dashboard WebSockets, CSRF
+double-submit protection, explicit CORS origins and Secure host-only cookies.
+Input/rate-limit/webhook bounds (H4), token encryption (H3) and distributed
+operation (H5) remain deferred; do not expose production publicly until those
+separately reviewed phases are complete. Treat backups, logs, reports, error
+payloads and source as private. Keep access to their directories restricted to
+the operator.
+
+## Production access-control operations (H2b)
+
+- Serve production behind an HTTPS reverse proxy so `Secure` cookies work;
+  set `CORS_ORIGINS` to explicit comma-separated origins (for example
+  `https://autocure.example.com`) when a separate browser origin is needed.
+  `CORS_ORIGINS=*` fails production startup. `AUTOCURE_COOKIE_SECURE=0` may be
+  used only for local HTTP production testing; default is `1` in production.
+- Sign in at `/login`; `GET /login` sets the `csrf_token` cookie and renders a
+  hidden form token. Browser API mutations send matching `X-CSRF-Token`
+  headers. Production disables `/signup`, `/docs`, `/redoc` and
+  `/api/v1/openapi.json`. Admin creates viewers with
+  `POST /api/v1/users` `{username, password}` (12–256 characters; reserved
+  username `admin`) and removes them with `DELETE /api/v1/users/{username}`
+  (admin rows cannot be deleted; deletion revokes sessions). Remove and
+  recreate a viewer to reset a forgotten password.
+- Production viewers see only services with non-empty owner matching their
+  username or service id; legacy empty-owner registrations are hidden and
+  return 404. Viewers are read-only except allowed parse/visualize computation
+  calls; reports/logs list pages rely on backend scoping. Admin dashboard
+  WebSocket sessions close on logout and login rotation. The service
+  ingestion WebSocket `/ws/logs/{user_id}` still has no session auth and must
+  stay on a trusted service network; `GET /logout` can be forced cross-site
+  but only clears the session. Repository tokens remain reversibly encoded
+  until H3; request/upload/rate/webhook bounds remain H4; distributed
+  sessions/Redis/multi-worker operation remains H5.
 
 ## Runtime profile and H2a bootstrap operations
 
@@ -25,13 +55,16 @@ as private. Keep access to their directories restricted to the operator.
   `AutoCure configuration error:` or `AutoCure bootstrap error: <ClassName>` and
   never serve a listener.
 - Keep the bootstrap username stable or manually remove/disable the old admin
-  row after changing it (back up auth first; no admin UI until H2b). A partial
-  bootstrap failure can leave the bootstrap admin rotated while legacy accounts
-  are still active; fix the environment, restart, then inspect auth rows.
+  row after changing it (back up auth first; H2b provides admin-only viewer
+  provisioning APIs, not bootstrap-admin renaming UI). A partial bootstrap
+  failure can leave the bootstrap admin rotated while legacy accounts are
+  still active; fix the environment, restart, then inspect auth rows.
 - H2a disables production `/signup` and automatic registration viewer creation;
-  viewer provisioning is deferred to H2b. `login.html` still contains stale
-  trusted-local hint/signup markup; validators still warn rather than fail for
-  default JWT/DB-encryption secrets, wildcard CORS and missing provider keys.
+  H2b adds admin-only viewer provisioning via `POST/DELETE /api/v1/users`,
+  removes the stale login admin hint/signup markup in production, and rejects
+  production wildcard CORS. Validators still warn rather than fail for default
+  JWT/DB-encryption secrets and missing provider keys; Compose remains an
+  explicitly trusted-local deployment.
 - Before upgrading, back up SQLite `auth.db` or PostgreSQL `auth_users`. Rolling
   back H2a code to H1 requires restoring a pre-H2a backup: H1 ignores the
   `disabled` column (disabled accounts would authenticate again) and does not
