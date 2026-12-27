@@ -220,10 +220,15 @@ class Project:
             with (self.work / path).open('x', encoding='ascii') as stream:
                 stream.write('synthetic untracked settings\n')
         for directory in BINDS:
-            (self.work / directory).mkdir()
-        (self.work / 'data/.ac-verifier').write_text(self.name, encoding='ascii')
+            bind_path = self.work / directory
+            bind_path.mkdir()
+            os.chmod(bind_path, 0o777)
+        marker = self.work / 'data/.ac-verifier'
+        marker.write_text(self.name, encoding='ascii')
+        os.chmod(marker, 0o644)
         (self.work / '.env').write_text(
             f"DB_PASSWORD='{self.password}'\nDB_NAME=ac_fixture\nDB_USER=ac_local\n"
+            f"REDIS_PASSWORD='{secrets.token_urlsafe(24)}'\n"
             f'AUTOCURE_HOST_PORT=0\nAUTOCURE_VERIFY_PROJECT={self.name}\n'
             'AI_PROVIDER=mock\nENABLE_EMAIL_NOTIFICATIONS=false\nGIT_PULL_INTERVAL=0\n'
             'UVICORN_RELOAD=false\nGIT_ALLOW_PROTOCOL=file\nGIT_TERMINAL_PROMPT=0\n', encoding='ascii')
@@ -279,12 +284,15 @@ class Project:
                     and not state['OOMKilled'] and item['RestartCount'] == 0, 'Unexpected service state')
             mounts = {m['Destination']: (m['Type'], m.get('Name') or m['Source'], m['RW'])
                       for m in item['Mounts']}
+            tmp_mount = mounts.pop('/tmp', None)
             ports = item['NetworkSettings']['Ports']
             if service == 'autocure':
                 expected = {'/app/' + d: ('bind', str(self.work / d), True) for d in BINDS}
+                require(tmp_mount is None or tmp_mount[0] == 'tmpfs', 'Unexpected autocure tmp mount')
                 port = check_port(ports)
                 check_http(port)
             else:
+                require(tmp_mount is None, 'Unexpected dependency tmp mount')
                 require(not any(ports.values()), 'Dependency port exposed')
                 destination = '/data' if service == 'redis' else '/var/lib/postgresql/data'
                 expected = {destination: ('volume', f'{self.name}_{service}_data', True)}
@@ -388,6 +396,7 @@ class Project:
             needed |= any(child.lstat().st_uid != os.getuid() for child in path.rglob('*'))
         if needed:
             self.command('owner', [*self.docker, 'run', '--rm', '--name', self.name + '-owner',
+                                   '--user', '0:0',
                                    '--label', 'autocure.owner=' + self.name, '--network', 'none',
                                    '--pull', 'never', *mounts, '--entrypoint', 'python', self.image,
                                    '-c', _OWN, self.name, str(os.getuid()), str(os.getgid()), *BINDS],

@@ -17,7 +17,12 @@ RUN python -m pip install -r requirements.txt -c requirements/py312.txt \
 
 COPY docker/entrypoint.py ./docker/
 COPY src/ ./src/
-RUN mkdir -p /app/logs /app/temp /app/repos /app/data /app/reports
+RUN groupadd --gid 10001 autocure \
+    && useradd --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin autocure \
+    && mkdir -p /app/logs /app/temp /app/repos /app/data /app/reports \
+    && chown -R autocure:autocure /app
+
+USER 10001:10001
 
 EXPOSE 9292
 

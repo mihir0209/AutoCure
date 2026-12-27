@@ -21,6 +21,10 @@ _H2A_KEYS = {
     'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME', 'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
     'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
     'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS',
+    'AUTOCURE_MAX_REQUEST_BYTES', 'AUTOCURE_MAX_UPLOAD_BYTES',
+    'AUTOCURE_MAX_ZIP_ENTRIES', 'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES',
+    'AUTOCURE_MAX_ZIP_FILE_BYTES', 'AUTOCURE_MAX_WS_MESSAGE_BYTES',
+    'AUTOCURE_MAX_LOG_MESSAGE_BYTES',
 }
 for _key in list(os.environ):
     if _key.upper() in _H2A_KEYS:
@@ -28,6 +32,14 @@ for _key in list(os.environ):
 os.environ.update(AUTOCURE_PROFILE='trusted-local', AUTOCURE_DATA_ROOT=str(_root_path), DB_TYPE='sqlite', AI_PROVIDER='mock',
                   ENABLE_EMAIL_NOTIFICATIONS='false', GIT_PULL_INTERVAL='0', GITHUB_TOKEN='',
                   GITHUB_WEBHOOK_SECRET='', PYTHON_DOTENV_DISABLED='1')
+
+
+@pytest.fixture(autouse=True)
+def _reset_local_rate_limits():
+    from request_limits import reset_local_rate_limiter
+    reset_local_rate_limiter()
+    yield
+    reset_local_rate_limiter()
 
 
 def pytest_unconfigure(config):

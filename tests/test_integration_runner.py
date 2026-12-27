@@ -353,7 +353,8 @@ def test_worker_uses_local_defaults_in_contaminated_environment(runner, tmp_path
     for key in ('GIT_DIR', 'GIT_CONFIG_COUNT', 'GITHUB_TOKEN', 'GROQ_API_KEY', 'HTTP_PROXY',
                 'NODE_OPTIONS', 'PYTHONOPTIMIZE', 'DB_PASSWORD', 'REDIS_PASSWORD',
                 'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS',
-                'aUtOcUrE_ToKeN_KeY', 'Autocure_Token_Key_Previous'):
+                'aUtOcUrE_ToKeN_KeY', 'Autocure_Token_Key_Previous',
+                'AUTOCURE_MAX_REQUEST_BYTES', 'aUtOcUrE_MaX_ReQuEsT_ByTeS'):
         monkeypatch.setenv(key, 'should-not-reach-worker')
     scratch = tmp_path / 'scratch'
     scratch.mkdir()

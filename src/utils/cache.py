@@ -59,14 +59,23 @@ async def delete_cached(*keys: str) -> bool:
 
 
 async def check_rate(user_id: str, limit_type: str, max_req: int, window: int = 60) -> Tuple[bool, int]:
-    """Check rate limit. Returns (is_allowed, current_count). Always allows on Redis failure."""
-    if not _available():
-        return True, 0
+    """Enforce rate limits using Redis when healthy, else the local fail-closed limiter."""
+    from request_limits import local_rate_limiter
     try:
-        return await _redis().check_rate_limit(user_id, limit_type, max_req, window)
-    except Exception as e:
-        logger.debug("Rate check failed: %s", e)
-        return True, 0
+        if _available():
+            try:
+                return await _redis().check_rate_limit(user_id, limit_type, max_req, window)
+            except Exception as exc:
+                logger.warning("Rate limit Redis failure; using local limiter: %s", type(exc).__name__)
+        return local_rate_limiter().check(user_id, limit_type, max_req, window)
+    except Exception as exc:
+        logger.warning("Rate limit limiter failure; denying: %s", type(exc).__name__)
+        return False, 0
+
+
+def reset_local_rate_limiter():
+    from request_limits import reset_local_rate_limiter as reset
+    reset()
 
 
 async def buffer_log(user_id: str, log_entry: dict) -> int:

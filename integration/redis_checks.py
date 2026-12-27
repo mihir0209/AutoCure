@@ -160,14 +160,22 @@ async def _exercise(ctx: Context, snapshot: Path, observer: Redis):
                 ctx.note("Verified buffer, trim, TTL, clear, expiry, WebSocket and 429")
 
             assert await cache.get_cached(SENTINEL) is None
-            assert await cache.check_rate("direct", "persistent", 10, 3600) == (True, 0)
+            assert await cache.check_rate("direct", "persistent", 10, 3600) == (True, 1)
+            assert await cache.check_rate("local-limit", "persistent", 2, 3600) == (True, 1)
+            assert await cache.check_rate("local-limit", "persistent", 2, 3600) == (True, 2)
+            assert await cache.check_rate("local-limit", "persistent", 2, 3600) == (False, 2)
             assert redis_service._initialized and redis_service.redis is client
             live = _no_errors(app, "redis-before")
+            for _ in range(9):
+                _no_errors(app, "redis-before")
+            down_limited = app.http.post("/api/v1/analyze/redis-before", timeout=30)
+            assert down_limited.status_code == 429
+            assert down_limited.headers.get("retry-after") == "60"
 
         with Server(ctx) as app:
             cold = _no_errors(app, "redis-before")
         ctx.note(
-            "Redis down: cache miss, fail-open rate, no_errors from running app "
+            "Redis down: cache miss, local fail-closed rate, analyze 429, no_errors from running app "
             f"({live:.2f}s) and app started during outage ({cold:.2f}s)"
         )
 

@@ -43,6 +43,10 @@ from access_control import (
     report_id_from_path, service_id_from_path, valid_service_id,
     valid_websocket_origin, validate_account_credentials,
 )
+from request_limits import (
+    BodyLimitMiddleware, RequestLimitError, ZipLimits, truncate_text,
+    validate_webhook_signature,
+)
 
 try:
     from config import load_config, get_config, validate_profile_settings
@@ -196,7 +200,10 @@ class ConnectionManager:
                 self.remove_dashboard(ws)
 
     async def broadcast_dashboard(self, data: dict):
-        """Send an event to all dashboard UI watchers."""
+        """Send a bounded event to all dashboard UI watchers."""
+        serialized = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+        if len(serialized) > config.max_ws_message_bytes:
+            data = {"type": "event_truncated", "timestamp": datetime.now(timezone.utc).isoformat()}
         for ws in list(self.dashboard_sockets):
             try:
                 await ws.send_json(data)
@@ -204,7 +211,51 @@ class ConnectionManager:
                 self.remove_dashboard(ws)
 
     def add_log(self, user_id: str, log_entry: LogEntry):
-        """Add a log entry to the user's buffer."""
+        """Add a bounded log entry to the user's buffer (UTF-8 byte limits)."""
+        limit = config.max_log_message_bytes
+        entry_limit = config.max_ws_message_bytes
+        entry = log_entry.model_copy()
+        entry.user_id = truncate_text(user_id, 128)
+        for field in ("message", "source", "source_file", "stack_trace", "raw_line",
+                      "api_endpoint", "http_method"):
+            value = getattr(entry, field, None)
+            setattr(entry, field, truncate_text(value, limit))
+        try:
+            entry.line_number = min(1_000_000_000, max(0, int(entry.line_number or 0)))
+        except (TypeError, ValueError):
+            entry.line_number = 0
+        try:
+            entry.response_status = min(999, max(0, int(entry.response_status or 0)))
+        except (TypeError, ValueError):
+            entry.response_status = 0
+        for field in ("payload", "metadata"):
+            value = getattr(entry, field, None)
+            if value is not None:
+                try:
+                    encoded = json.dumps(value, ensure_ascii=False, default=str,
+                                         separators=(",", ":")).encode("utf-8")
+                    if len(encoded) > limit:
+                        setattr(entry, field, {"truncated": True})
+                except Exception:
+                    setattr(entry, field, {"truncated": True})
+        try:
+            encoded = json.dumps(entry.model_dump(mode="json"), ensure_ascii=False, default=str).encode("utf-8")
+            if len(encoded) > entry_limit:
+                minimal = LogEntry(
+                    level=entry.level,
+                    user_id=truncate_text(entry.user_id, 128),
+                    timestamp=entry.timestamp,
+                    message=truncate_text(entry.message, max(0, entry_limit - 512)),
+                )
+                encoded = json.dumps(minimal.model_dump(mode="json"), ensure_ascii=False,
+                                     default=str).encode("utf-8")
+                if len(encoded) > entry_limit:
+                    minimal.message = truncate_text(minimal.message, max(0, entry_limit // 2))
+                entry = minimal
+        except Exception:
+            entry = LogEntry(level=log_entry.level, user_id=truncate_text(user_id, 128),
+                             message=truncate_text(log_entry.message, min(limit, entry_limit // 2)))
+        log_entry = entry
         if user_id not in self.log_buffers:
             self.log_buffers[user_id] = []
         self.log_buffers[user_id].append(log_entry)
@@ -857,10 +908,13 @@ async def lifespan(app: FastAPI):
                     entries.append(_ws_buf.popleft())
             for entry in entries:
                 try:
-                    await manager.broadcast_dashboard({
-                        "type": "server_log",
-                        **entry,
-                    })
+                    event = {"type": "server_log"}
+                    for key, value in entry.items():
+                        if isinstance(value, str):
+                            event[key] = truncate_text(value, config.max_log_message_bytes)
+                        elif isinstance(value, (int, float, bool)) or value is None:
+                            event[key] = value
+                    await manager.broadcast_dashboard(event)
                 except Exception:
                     pass
 
@@ -960,6 +1014,16 @@ class SecurityMiddleware:
             if not csrf_matches(request.cookies.get("csrf_token", ""), supplied):
                 await respond(JSONResponse({"detail": "CSRF token missing or invalid"}, status_code=403))
                 return
+        if (PROFILE == "production" and method not in SAFE_METHODS
+                and path != "/api/v1/webhook/github" and is_api_path(path)):
+            session_token = request.cookies.get("session_token")
+            caller = _auth.get_session(session_token) if session_token else None
+            rate_key = caller.username if caller is not None else _client_ip(request)
+            allowed, _ = await _rate_check(rate_key, "api_mutation",
+                                           config.rate_limits.api_mutations_per_minute, 60)
+            if not allowed:
+                await respond(_rate_limited_response())
+                return
         if not is_public_path(path):
             session_token = request.cookies.get("session_token")
             user = _auth.get_session(session_token) if session_token else None
@@ -986,10 +1050,15 @@ class SecurityMiddleware:
         await self.app(scope, receive, send_with_cookie)
 
 
+app.add_middleware(
+    BodyLimitMiddleware,
+    max_request_bytes=config.max_request_bytes,
+    max_upload_bytes=config.max_upload_bytes,
+    upload_paths=("/upload/zip", "/upload/file"),
+)
 app.add_middleware(SecurityMiddleware)
 
 # Add CORS middleware (outermost: last added wraps earlier middleware)
-config = get_config()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=config.server.cors_origins,
@@ -1081,6 +1150,22 @@ def _clear_session_cookie(response) -> None:
     )
 
 
+def _client_ip(request) -> str:
+    client = getattr(request, "client", None)
+    host = getattr(client, "host", None) if client is not None else None
+    return host or "unknown"
+
+
+def _rate_limited_response() -> JSONResponse:
+    return JSONResponse({"detail": "Rate limit exceeded"}, status_code=429,
+                        headers={"Retry-After": "60"})
+
+
+async def _rate_check(key: str, limit_type: str, max_requests: int, window: int = 60):
+    from utils import cache
+    return await cache.check_rate(key, limit_type, max_requests, window)
+
+
 # ============================================================================
 # Page Routes (HTML dashboard served by FastAPI)
 # ============================================================================
@@ -1097,6 +1182,10 @@ async def page_login_submit(request: Request, username: str = Form(...), passwor
                             csrf_token: str = Form("")):
     if PROFILE == "production" and not csrf_matches(request.cookies.get("csrf_token", ""), csrf_token):
         return _render_template("login.html", {"request": request, "error": "Invalid CSRF token"}, status_code=403)
+    allowed, _ = await _rate_check(_client_ip(request), "login",
+                                   config.rate_limits.login_attempts_per_minute, 60)
+    if not allowed:
+        return _rate_limited_response()
     user = _auth.verify_user(username, password)
     if not user:
         return _render_template("login.html", {"request": request, "error": "Invalid username or password"})
@@ -1321,7 +1410,15 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
                     break
                 if manager.websockets.get(user_id) is not websocket:
                     break
-                data = json.loads(frame.get('text') or frame.get('bytes') or '')
+                frame_text = frame.get('text')
+                frame_bytes = (frame_text.encode('utf-8', errors='replace')
+                               if isinstance(frame_text, str) else (frame.get('bytes') or b''))
+                if len(frame_bytes) > config.max_ws_message_bytes:
+                    logger.warning("WebSocket log frame too large for %s",
+                                   truncate_text(user_id, 128))
+                    await websocket.close(code=1009)
+                    break
+                data = json.loads(frame_text or frame.get('bytes') or '')
                 log_entry = LogEntry.model_validate(data)
                 log_entry.user_id = user_id
                 manager.add_log(user_id, log_entry)
@@ -1329,11 +1426,11 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
                 # Broadcast ALL logs to dashboard so the Logs page shows live data
                 manager.schedule(manager.broadcast_dashboard({
                     "type": "log",
-                    "user_id": user_id,
+                    "user_id": truncate_text(user_id, 128),
                     "level": log_entry.level,
-                    "message": log_entry.message[:300],
+                    "message": truncate_text(log_entry.message, min(300, config.max_log_message_bytes)),
                     "timestamp": log_entry.timestamp.isoformat(),
-                    "source_file": log_entry.source_file or "",
+                    "source_file": truncate_text(log_entry.source_file, 256),
                 }))
                 
                 # Check if this is an error
@@ -1395,7 +1492,14 @@ async def websocket_dashboard(websocket: WebSocket):
     logger.info("Dashboard watcher connected")
     try:
         while True:
-            if (await websocket.receive())['type'] == 'websocket.disconnect':
+            message = await websocket.receive()
+            if message['type'] == 'websocket.disconnect':
+                break
+            text = message.get('text')
+            raw = (text.encode('utf-8', errors='replace') if isinstance(text, str)
+                   else (message.get('bytes') or b''))
+            if len(raw) > config.max_ws_message_bytes:
+                await websocket.close(code=1009)
                 break
     except WebSocketDisconnect:
         pass
@@ -1417,8 +1521,13 @@ async def register_user(registration: UserRegistration, request: Request, backgr
     Check the repository status for readiness before streaming logs to the returned URL.
     """
     user_id = registration.user_id
-    if not re.fullmatch(r'[\w-][\w.-]*', user_id):
+    if len(user_id) > 128 or not re.fullmatch(r'[\w-][\w.-]*', user_id):
         raise HTTPException(status_code=400, detail='Invalid service identifier')
+    if (len(registration.repo_url) > 2048 or len(registration.base_branch) > 255
+            or len(registration.email or "") > 254 or len(registration.notification_email or "") > 254
+            or len(registration.repo_token or "") > 4096
+            or len(getattr(registration, "access_token", "") or "") > 4096):
+        raise HTTPException(status_code=400, detail='Registration field exceeds limits')
     
     if not registration.repo_url.strip():
         raise HTTPException(status_code=400, detail="repo_url is required. Provide a Git repository URL.")
@@ -1729,12 +1838,15 @@ _SERVER_LOG_RE = _re.compile(
 _APP_LOG_PATH = config.logs_path / 'app.log'
 
 @app.get("/api/v1/logs/server")
-async def get_server_logs(limit: int = 200, level: Optional[str] = None):
+async def get_server_logs(limit: int = Query(200, ge=1, le=1000), level: Optional[str] = None):
     """Read the last N lines from logs/app.log and return parsed entries."""
     if not _APP_LOG_PATH.exists():
         return {"logs": [], "total": 0}
     try:
-        raw = _APP_LOG_PATH.read_text(encoding="utf-8", errors="replace")
+        with _APP_LOG_PATH.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            stream.seek(max(0, size - config.max_request_bytes))
+            raw = stream.read().decode("utf-8", errors="replace")
         lines = raw.strip().splitlines()
     except Exception:
         return {"logs": [], "total": 0}
@@ -1832,12 +1944,12 @@ _jobs = APIRouter(route_class=_RegisteredJobRoute)
 @_jobs.post("/api/v1/analyze/{user_id}")
 async def trigger_analysis(user_id: str, request: Request, background_tasks: BackgroundTasks):
     """Manually trigger error analysis for a user."""
-    # Rate limit: 10 analysis requests per minute per user
-    from utils.cache import check_rate
-    allowed, count = await check_rate(user_id, "analysis", max_req=10, window=60)
+    # Rate limit: configured analysis requests per minute per user (fail-closed)
+    allowed, count = await _rate_check(user_id, "analysis",
+                                       config.rate_limits.analysis_requests_per_minute, 60)
     registration = _job_registration(request)
     if not allowed:
-        raise HTTPException(status_code=429, detail=f"Rate limit exceeded ({count}/10 per min)")
+        return _rate_limited_response()
     
     logs = manager.log_buffers.get(user_id, [])
     errors = [log for log in logs if log.level.upper() in ('ERROR', 'FATAL', 'CRITICAL')
@@ -2367,7 +2479,20 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
     # ── Verify HMAC signature if webhook secret is configured ──
     cfg = get_config()
     webhook_secret = cfg.github.pr_webhook_secret
-    if webhook_secret:
+    if PROFILE == "production":
+        allowed, _ = await _rate_check(_client_ip(request), "webhook",
+                                       config.rate_limits.webhook_requests_per_minute, 60)
+        if not allowed:
+            return _rate_limited_response()
+        if not isinstance(webhook_secret, str) or not webhook_secret.strip():
+            raise HTTPException(status_code=503, detail="Webhook verification is not configured")
+        if not validate_webhook_signature(webhook_secret, body,
+                                          request.headers.get("X-Hub-Signature-256", "")):
+            logger.warning("Webhook rejected: invalid signature")
+            raise HTTPException(status_code=401, detail="Invalid signature")
+        if request.headers.get("X-GitHub-Event", "") not in {"push", "pull_request", "ping"}:
+            raise HTTPException(status_code=400, detail="Unsupported webhook event")
+    elif webhook_secret:
         sig_header = request.headers.get("X-Hub-Signature-256", "")
         if not sig_header:
             logger.warning("Webhook rejected: missing X-Hub-Signature-256 header")
@@ -2594,23 +2719,25 @@ async def get_openapi_specification():
 
 @app.post("/upload/zip")
 async def upload_zip_project(request: Request, file: UploadFile = File(...)):
-    """Upload a ZIP file and get complete project visualization with cross-file references."""
-    # Rate limit: 20 uploads per minute per IP
-    from utils.cache import check_rate
-    client_ip = request.client.host if request.client else "unknown"
-    allowed, count = await check_rate(client_ip, "upload", max_req=20, window=60)
-    if not allowed:
-        raise HTTPException(status_code=429, detail=f"Rate limit exceeded ({count}/20 per min)")
+    """Upload a ZIP file and get complete project visualization (bounded)."""
     from services.ast_visualizer import get_ast_visualizer
+    allowed, _ = await _rate_check(_client_ip(request), "upload",
+                                   config.rate_limits.uploads_per_minute, 60)
+    if not allowed:
+        return _rate_limited_response()
     
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file uploaded")
     
     try:
-        buffer = await file.read()
+        buffer = await file.read(config.max_upload_bytes + 1)
+        if len(buffer) > config.max_upload_bytes:
+            return JSONResponse({"detail": "Request body too large"}, status_code=413)
         visualizer = get_ast_visualizer()
         project_name = file.filename.replace(".zip", "")
-        result = visualizer.parse_zip_project(buffer, project_name)
+        limits = ZipLimits(config.max_zip_entries, config.max_zip_uncompressed_bytes,
+                           config.max_zip_file_bytes)
+        result = visualizer.parse_zip_project(buffer, project_name, limits=limits)
         
         if "error" in result and result["error"]:
             raise HTTPException(status_code=400, detail=result["error"])
@@ -2627,15 +2754,20 @@ async def upload_zip_project(request: Request, file: UploadFile = File(...)):
 
 
 @app.post("/upload/file")
-async def upload_single_file(file: UploadFile = File(...)):
-    """Upload a single file for AST visualization."""
+async def upload_single_file(request: Request, file: UploadFile = File(...)):
+    """Upload a single file for AST visualization (bounded)."""
     from services.ast_visualizer import get_ast_visualizer
-    
+    allowed, _ = await _rate_check(_client_ip(request), "upload",
+                                   config.rate_limits.uploads_per_minute, 60)
+    if not allowed:
+        return _rate_limited_response()
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file uploaded")
-    
     try:
-        content = (await file.read()).decode("utf-8", errors="replace")
+        raw = await file.read(config.max_upload_bytes + 1)
+        if len(raw) > config.max_upload_bytes:
+            return JSONResponse({"detail": "Request body too large"}, status_code=413)
+        content = raw.decode("utf-8", errors="replace")
         visualizer = get_ast_visualizer()
         result = visualizer.parse_single_file(file.filename, content)
         
@@ -2653,24 +2785,27 @@ async def parse_code_visualizer(body: dict):
     """Parse a code snippet for AST visualization (matches Node.js format)."""
     from services.ast_visualizer import get_ast_visualizer
 
-    code = (
-        body.get("code")
-        or body.get("content")
-        or body.get("source")
-        or body.get("snippet")
-        or body.get("text")
-        or ""
-    )
-    if not isinstance(code, str):
-        code = str(code)
-
-    raw_error_line = body.get("errorLine", body.get("error_line"))
+    raw_code = next((body.get(key) for key in ("code", "content", "source", "snippet", "text")
+                     if body.get(key) not in (None, "")), None)
+    if raw_code is None:
+        logger.warning("/parse/code rejected empty payload")
+        raise HTTPException(status_code=400, detail="No code provided")
+    if not isinstance(raw_code, str):
+        raise HTTPException(status_code=400, detail="Invalid code")
+    code = raw_code
     try:
-        error_line = int(raw_error_line) if raw_error_line is not None else None
-    except (TypeError, ValueError):
-        error_line = None
+        code_bytes = code.encode("utf-8")
+    except UnicodeEncodeError:
+        raise HTTPException(status_code=400, detail="Invalid code")
+    if len(code_bytes) > min(config.max_code_bytes, config.max_request_bytes):
+        raise HTTPException(status_code=400, detail="Code snippet too large")
 
-    filename = body.get("filename")
+    filename = body.get("filename") if "filename" in body else body.get("file_name")
+    if filename is not None and filename != "":
+        if not isinstance(filename, str) or len(filename) > 255:
+            raise HTTPException(status_code=400, detail="Invalid filename")
+    else:
+        filename = ""
     if not filename:
         lang = str(body.get("language", "")).lower().strip()
         lang_ext = {
@@ -2685,12 +2820,15 @@ async def parse_code_visualizer(body: dict):
         }
         filename = f"code.{lang_ext.get(lang, 'js')}"
 
+    raw_error_line = body.get("errorLine", body.get("error_line"))
+    try:
+        error_line = int(raw_error_line) if raw_error_line is not None else None
+    except (TypeError, ValueError):
+        error_line = None
+
     if not code.strip():
-        logger.warning(f"/parse/code rejected empty payload, keys={list(body.keys())}")
-        raise HTTPException(
-            status_code=400,
-            detail="Code is required (accepted fields: code, content, source, snippet, text)",
-        )
+        logger.warning("/parse/code rejected empty payload")
+        raise HTTPException(status_code=400, detail="No code provided")
     
     try:
         visualizer = get_ast_visualizer()
@@ -2753,8 +2891,22 @@ async def parse_code_snippet(body: dict):
     """Parse a code snippet and return its AST."""
     code = body.get("code", "")
     language = body.get("language", "javascript")
-    if not code:
+    if code in (None, ""):
         raise HTTPException(status_code=400, detail="No code provided")
+    if not isinstance(code, str):
+        raise HTTPException(status_code=400, detail="Invalid code")
+    filename = body.get("filename") if "filename" in body else body.get("file_name")
+    if filename is not None and filename != "":
+        if not isinstance(filename, str) or len(filename) > 255:
+            raise HTTPException(status_code=400, detail="Invalid filename")
+    if not isinstance(language, str) or len(language) > 64:
+        raise HTTPException(status_code=400, detail="Invalid language")
+    try:
+        code_bytes = code.encode("utf-8")
+    except UnicodeEncodeError:
+        raise HTTPException(status_code=400, detail="Invalid code")
+    if len(code_bytes) > min(config.max_code_bytes, config.max_request_bytes):
+        raise HTTPException(status_code=400, detail="Code snippet too large")
 
     ast_service = get_ast_service()
     root = ast_service.parse_code(code, language)
@@ -2774,8 +2926,12 @@ async def parse_file_endpoint(body: dict, request: Request):
     _check_body_service(request, body)
     user_id = body.get("user_id", "")
     file_path = body.get("file_path", "")
+    if not isinstance(user_id, str) or not isinstance(file_path, str):
+        raise HTTPException(status_code=400, detail="Invalid file path")
     if not user_id or not file_path:
         raise HTTPException(status_code=400, detail="user_id and file_path required")
+    if len(file_path) > 1024:
+        raise HTTPException(status_code=400, detail="Invalid file path")
 
     repo_info = user_repos.get(user_id)
     if not repo_info or not repo_info.local_path:
@@ -3211,6 +3367,7 @@ def main():
         log_level="info",
         access_log=True,
         use_colors=True,
+        ws_max_size=config.max_ws_message_bytes,
     )
 
 

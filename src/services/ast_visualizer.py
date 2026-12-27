@@ -687,43 +687,50 @@ class ASTVisualizer:
     # ZIP project parsing with cross-file references
     # ------------------------------------------------------------------
 
-    def parse_zip_project(self, zip_buffer: bytes, original_name: str = "project") -> Dict[str, Any]:
+    def parse_zip_project(self, zip_buffer: bytes, original_name: str = "project",
+                          *, limits=None) -> Dict[str, Any]:
         """Parse all files in a ZIP archive and build cross-file references."""
+        from request_limits import RequestLimitError, ZipLimits, validate_zip_entries
         files: List[Dict[str, str]] = []
 
         try:
             zf = zipfile.ZipFile(io.BytesIO(zip_buffer))
         except zipfile.BadZipFile as e:
             return {"error": f"Invalid ZIP file: {e}"}
-
-        # Find common root folder
-        entries = [n for n in zf.namelist() if not n.endswith("/")]
-        root_folder = ""
-        if entries:
-            parts = entries[0].replace("\\", "/").split("/")
-            if len(parts) > 1:
-                root_folder = parts[0] + "/"
-
-        for entry in entries:
-            name = entry.replace("\\", "/")
-            if root_folder and name.startswith(root_folder):
-                name = name[len(root_folder):]
-
-            # Skip unwanted dirs/files
-            if any(sd + "/" in name or name.startswith(sd + "/") for sd in SKIP_DIRS):
-                continue
-            if ".DS_Store" in name:
-                continue
-
-            ext = Path(name).suffix.lower()
-            if ext not in EXTENSION_TO_LANGUAGE:
-                continue
-
+        try:
             try:
-                content = zf.read(entry).decode("utf-8", errors="replace")
-                files.append({"name": name, "content": content})
-            except Exception:
-                continue
+                validated = validate_zip_entries(zf, limits or ZipLimits())
+            except RequestLimitError as exc:
+                return {"error": str(exc)}
+
+            entries = [info.filename for info in validated]
+            root_folder = ""
+            if entries:
+                parts = entries[0].replace("\\", "/").split("/")
+                if len(parts) > 1:
+                    root_folder = parts[0] + "/"
+
+            for entry in entries:
+                name = entry.replace("\\", "/")
+                if root_folder and name.startswith(root_folder):
+                    name = name[len(root_folder):]
+
+                if any(sd + "/" in name or name.startswith(sd + "/") for sd in SKIP_DIRS):
+                    continue
+                if ".DS_Store" in name:
+                    continue
+
+                ext = Path(name).suffix.lower()
+                if ext not in EXTENSION_TO_LANGUAGE:
+                    continue
+
+                try:
+                    content = zf.read(entry).decode("utf-8", errors="replace")
+                    files.append({"name": name, "content": content})
+                except Exception:
+                    continue
+        finally:
+            zf.close()
 
         if not files:
             return {

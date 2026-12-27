@@ -40,9 +40,10 @@ def preflight(mode):
         'GIT_ALLOW_PROTOCOL': 'file', 'AI_PROVIDER': 'mock', 'ENABLE_EMAIL_NOTIFICATIONS': 'false',
         'GIT_PULL_INTERVAL': '0', 'AUTOCURE_DATA_ROOT': '/app', 'DB_TYPE': 'postgres',
         'DB_HOST': 'postgres', 'DB_PORT': '5432', 'REDIS_HOST': 'redis', 'REDIS_PORT': '6379',
-        'REDIS_DB': '0', 'REDIS_PASSWORD': '',
+        'REDIS_DB': '0',
     }.items():
         assert os.getenv(key) == expected, f'Unexpected verifier setting: {key}'
+    assert os.getenv('REDIS_PASSWORD'), 'Missing verifier Redis password'
     for path in APP.rglob('*'):
         # The seed creates two Git working trees on the writable binds.
         if mode == 'restore' and path.name == '.git' and (
@@ -220,6 +221,7 @@ if __name__ == '__main__':
         with (
             httpx.Client(base_url='http://127.0.0.1:9292', trust_env=False, follow_redirects=False, timeout=5) as client,
             Redis(host='redis', socket_timeout=3, socket_connect_timeout=3,
+                  password=os.environ['REDIS_PASSWORD'],
                   decode_responses=True, retry=Retry(NoBackoff(), 0)) as redis,
         ):
             result = run(sys.argv[1], client, redis)

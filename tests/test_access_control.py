@@ -29,6 +29,10 @@ H2B_KEYS = {
     'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME', 'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
     'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
     'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS',
+    'AUTOCURE_MAX_REQUEST_BYTES', 'AUTOCURE_MAX_UPLOAD_BYTES',
+    'AUTOCURE_MAX_ZIP_ENTRIES', 'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES',
+    'AUTOCURE_MAX_ZIP_FILE_BYTES', 'AUTOCURE_MAX_WS_MESSAGE_BYTES',
+    'AUTOCURE_MAX_LOG_MESSAGE_BYTES',
 }
 
 
@@ -217,8 +221,8 @@ def test_env_scrub_conformance(tmp_path, monkeypatch):
     env.update({
         'AUTOCURE_PROFILE': 'production', 'CORS_ORIGINS': 'https://evil.example',
         'aUtOcUrE_CoOkIe_SeCuRe': '1', 'AUTOCURE_WS': 'ws://preserved',
-        'AUTOCURE_TOKEN_KEY': 'token-secret-sentinel',
-        'aUtOcUrE_ToKeN_KeY_PrEvIoUs': 'previous-token-sentinel',
+        'AUTOCURE_TOKEN_KEY': 'tok-value-1',
+        'aUtOcUrE_ToKeN_KeY_PrEvIoUs': 'tok-prev-value-2',
     })
     probe = subprocess.run([sys.executable, '-I', '-B', '-c', conftest_probe], cwd=tmp_path,
                            env=env, capture_output=True, text=True, timeout=60)
@@ -231,12 +235,13 @@ def test_env_scrub_conformance(tmp_path, monkeypatch):
         f"sys.path.insert(0, {str(ROOT)!r}); "
         "from integration.worker import isolated_environment; "
         "os.environ.update(CORS_ORIGINS='https://evil.example', AUTOCURE_COOKIE_SECURE='1', "
-        "aUtOcUrE_CoOkIe_SeCuRe='1', AUTOCURE_TOKEN_KEY='token-secret-sentinel', "
-        "aUtOcUrE_ToKeN_KeY_PrEvIoUs='previous-token-sentinel'); "
+        "aUtOcUrE_CoOkIe_SeCuRe='1', AUTOCURE_TOKEN_KEY='tok-value-1', "
+        "aUtOcUrE_ToKeN_KeY_PrEvIoUs='tok-prev-value-2', "
+        "AUTOCURE_MAX_REQUEST_BYTES='999999999', aUtOcUrE_MaX_ZiP_EnTrIeS='1'); "
         f"ctx = isolated_environment(Path({str(tmp_path)!r})); ctx.__enter__(); "
         "assert os.environ['AUTOCURE_PROFILE'] == 'trusted-local'; "
-        "assert not [k for k in os.environ if k.upper() in {'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE'}]; "
-        "assert os.environ['AUTOCURE_TOKEN_KEY'] not in {'token-secret-sentinel', 'previous-token-sentinel'}; "
+        "assert not [k for k in os.environ if k.upper() in {'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE', 'AUTOCURE_MAX_REQUEST_BYTES', 'AUTOCURE_MAX_ZIP_ENTRIES'}]; "
+        "assert os.environ['AUTOCURE_TOKEN_KEY'] not in {'tok-value-1', 'tok-prev-value-2'}; "
         "assert os.environ['AUTOCURE_TOKEN_KEY_PREVIOUS'] == ''; "
         "ctx.__exit__(None, None, None)"
     )
@@ -335,7 +340,7 @@ def test_production_auth_csrf_cookie_and_public_paths(offline_server, monkeypatc
         assert signup.status_code == 404 and 'csrf_token' in signup.cookies
         assert client.post('/signup', data={'username': 'x', 'password': 'y'}).status_code == 404
         webhook = client.post('/api/v1/webhook/github', json={})
-        assert webhook.status_code not in (401, 403)
+        assert webhook.status_code == 503 and webhook.json()['detail'] == 'Webhook verification is not configured'
         login = client.get('/login')
         assert login.status_code == 200
         assert 'Admin: admin / admin' not in login.text and '/signup' not in login.text

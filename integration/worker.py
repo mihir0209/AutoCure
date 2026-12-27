@@ -101,7 +101,10 @@ def isolated_environment(root):
              'AUTOCURE_TRUSTED_LOCAL_CONTAINER', 'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
              'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD', 'CORS_ORIGINS',
              'AUTOCURE_COOKIE_SECURE', 'AUTOCURE_TOKEN_KEY',
-             'AUTOCURE_TOKEN_KEY_PREVIOUS'}
+             'AUTOCURE_TOKEN_KEY_PREVIOUS', 'AUTOCURE_MAX_REQUEST_BYTES',
+             'AUTOCURE_MAX_UPLOAD_BYTES', 'AUTOCURE_MAX_ZIP_ENTRIES',
+             'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES', 'AUTOCURE_MAX_ZIP_FILE_BYTES',
+             'AUTOCURE_MAX_WS_MESSAGE_BYTES', 'AUTOCURE_MAX_LOG_MESSAGE_BYTES'}
     for name in list(os.environ):
         if name.upper().startswith(prefixes) or name.upper() in exact or name.lower().endswith('_proxy'):
             del os.environ[name]

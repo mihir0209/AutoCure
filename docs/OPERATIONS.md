@@ -8,9 +8,9 @@ Production profile requires explicit bootstrap credentials, explicit
 public signup and automatic viewer creation, enforces authenticated/ownership
 scoped routes, admin-only viewer provisioning and dashboard WebSockets, CSRF
 double-submit protection, explicit CORS origins, Secure host-only cookies and
-encrypted token storage. Input/rate-limit/webhook bounds (H4) and distributed
-operation (H5) remain deferred; do not expose production publicly until those
-separately reviewed phases are complete. Treat backups, logs, reports, error
+encrypted token storage, bounded requests/uploads/ZIPs/logs/WebSockets and
+fail-closed rate limiting. Distributed operation (H5) remains deferred; do not
+expose production publicly until that separately reviewed phase is complete. Treat backups, logs, reports, error
 payloads and source as private. Keep access to their directories restricted to
 the operator.
 
@@ -36,8 +36,32 @@ the operator.
   WebSocket sessions close on logout and login rotation. The service
   ingestion WebSocket `/ws/logs/{user_id}` still has no session auth and must
   stay on a trusted service network; `GET /logout` can be forced cross-site
-  but only clears the session. Request/upload/rate/webhook bounds remain H4;
-  distributed sessions/Redis/multi-worker operation remains H5.
+  but only clears the session. Distributed sessions/Redis/multi-worker
+  operation remains H5.
+
+## H4 limits, webhooks and container operations
+
+- Bounds defaults: request 2 MiB, upload 20 MiB, ZIP 1000 entries/50 MiB
+  uncompressed/5 MiB file, WebSocket 256 KiB, log message 8 KiB, code 512 KiB;
+  override with `AUTOCURE_MAX_*` variables from `.env.example` (invalid values
+  fail startup configuration). Oversized bodies return 413
+  `{"detail":"Request body too large"}`; ZIP policy violations return 400.
+- Rate limits are fail-closed: Redis is used when healthy, otherwise a bounded
+  local sliding window still enforces limits and denies on limiter failure.
+  Rate-limited responses return 429 `{"detail":"Rate limit exceeded"}` with
+  `Retry-After: 60`. Production also limits unsafe API/upload/parse mutations.
+- Production GitHub webhooks require `GITHUB_WEBHOOK_SECRET` (503 when unset),
+  a valid `X-Hub-Signature-256` header (401 when missing/invalid) and
+  `X-GitHub-Event` in `push`, `pull_request`, `ping` (400 otherwise); oversized
+  and rate-limited requests return 413/429. Trusted-local keeps optional
+  secret/unsigned webhook behavior.
+- Compose requires `REDIS_PASSWORD` (also used by Redis `--requirepass` and its
+  `REDISCLI_AUTH` healthcheck); the app image runs as UID/GID 10001 with
+  read-only rootfs, cap-drop ALL, no-new-privileges, `/tmp` tmpfs and resource
+  limits. For bind mounts, make directories writable by UID 10001 with
+  `chown -R 10001:10001 data logs repos reports temp`. Compose remains
+  trusted-local, not production; multi-worker/authenticated distributed Redis
+  pub/sub operation is H5.
 
 ## Runtime profile and H2a bootstrap operations
 
@@ -127,7 +151,7 @@ the operator.
 | Observation | Action |
 | --- | --- |
 | Quickstart or application startup fails | Check the selected interpreter, dependencies, free disk space, private directory permissions and occupied port. For PostgreSQL verify the original database, credentials and connectivity before restarting. A new empty database can hide missing data. |
-| Redis is unavailable | The native app may run with cache misses and fail-open rate limits. Pause senders if buffering or rate enforcement matters. Restore the intended instance and verify fresh writes. Previous in-memory logs and counters may be lost. Compose requires both Redis and PostgreSQL for startup and health. |
+| Redis is unavailable | The native app runs with cache misses and enforces rate limits through the fail-closed local sliding-window limiter (never fail-open). Pause senders if distributed buffering/counters matter. Restore the intended instance and verify fresh writes. Previous in-memory logs/counters may be lost; local limiter state resets on restart. Compose requires healthy password-protected Redis and PostgreSQL for startup. |
 | A report is missing or its HTML cannot open | Check the database selection, absolute `file_path`, mounts, access and matching backup. Avoid deleting or recreating rows during diagnosis. |
 | A proposal or notification is missing | Check the selected provider, unavailable or low-confidence result, notification settings, saved report and `email_sent`. A successful report save does not guarantee delivery. Do not disable TLS or repeatedly resubmit errors. |
 | A service is detached after restart | Compare the saved registration and base branch to the actual checkout and original remote. Preserve local edits. Never point an old proposal at a replacement repository. |
@@ -146,12 +170,13 @@ new formatted hashes, so downgrading code requires restoring that backup; there
 is no in-place downgrade path.
 
 Sessions are in process memory and expire after eight hours; restart logs out
-all sessions. Successful login/signup invalidates previous sessions for that
-account; logout, password change and user deletion invalidate affected
-sessions. H1 does not add API access controls, login throttling/rate limiting
-or token encryption; the trusted-local limitations above still apply, and
-login has a higher PBKDF2 CPU cost (600,000 iterations) until throttling is
-implemented in a later hardening phase.
+all sessions (persistent distributed sessions are H5). Successful login/signup
+invalidates previous sessions for that account; logout, password change and
+user deletion invalidate affected sessions. H4 adds login and endpoint rate
+limiting (local fail-closed fallback when Redis is unavailable) and H2b adds
+production API access controls; trusted-local keeps permissive API access and
+token encryption is H3. Login still has a higher PBKDF2 CPU cost (600,000
+iterations); H4 login throttling bounds attempts per client IP.
 
 ## Offline backup and restore
 

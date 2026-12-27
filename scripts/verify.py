@@ -43,7 +43,11 @@ def _child_environment(data_root):
                                    'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
                                    'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
                                    'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
-                                   'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS'}}
+                                   'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS',
+                                   'AUTOCURE_MAX_REQUEST_BYTES', 'AUTOCURE_MAX_UPLOAD_BYTES',
+                                   'AUTOCURE_MAX_ZIP_ENTRIES', 'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES',
+                                   'AUTOCURE_MAX_ZIP_FILE_BYTES', 'AUTOCURE_MAX_WS_MESSAGE_BYTES',
+                                   'AUTOCURE_MAX_LOG_MESSAGE_BYTES'}}
     env.update(
         AUTOCURE_PROFILE='trusted-local', AUTOCURE_DATA_ROOT=data_root, DB_TYPE='sqlite', AI_PROVIDER='mock',
         ENABLE_EMAIL_NOTIFICATIONS='false', GIT_PULL_INTERVAL='0',

@@ -9,6 +9,7 @@ from typing import Optional, Dict, List
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from access_control import parse_cors_origins, parse_cookie_secure
+from request_limits import parse_limit
 from token_crypto import TokenCryptoError, validate_fernet_key
 from runtime_profile import (
     PROFILES,
@@ -140,6 +141,11 @@ class RateLimitConfig(BaseModel):
     logs_per_second: int = 100
     prs_per_hour: int = 10
     api_calls_per_minute: int = 60
+    login_attempts_per_minute: int = 20
+    uploads_per_minute: int = 20
+    webhook_requests_per_minute: int = 120
+    analysis_requests_per_minute: int = 10
+    api_mutations_per_minute: int = 60
 
 
 class SystemConfig(BaseModel):
@@ -163,6 +169,14 @@ class SystemConfig(BaseModel):
     cookie_secure: bool = True
     token_key: str = Field(default="", repr=False)
     token_key_previous: str = Field(default="", repr=False)
+    max_request_bytes: int = 2 * 1024 * 1024
+    max_upload_bytes: int = 20 * 1024 * 1024
+    max_zip_entries: int = 1000
+    max_zip_uncompressed_bytes: int = 50 * 1024 * 1024
+    max_zip_file_bytes: int = 5 * 1024 * 1024
+    max_ws_message_bytes: int = 262144
+    max_log_message_bytes: int = 8192
+    max_code_bytes: int = 512 * 1024
     
     model_config = {'arbitrary_types_allowed': True}
 
@@ -174,6 +188,21 @@ def load_config() -> SystemConfig:
     profile = os.getenv("AUTOCURE_PROFILE", "production")
     cors_origins = parse_cors_origins(os.getenv("CORS_ORIGINS"), profile)
     cookie_secure = parse_cookie_secure(os.getenv("AUTOCURE_COOKIE_SECURE"), profile)
+    max_request_bytes = parse_limit(os.getenv("AUTOCURE_MAX_REQUEST_BYTES"), "AUTOCURE_MAX_REQUEST_BYTES",
+                                    2 * 1024 * 1024, minimum=1024, maximum=50 * 1024 * 1024)
+    max_upload_bytes = parse_limit(os.getenv("AUTOCURE_MAX_UPLOAD_BYTES"), "AUTOCURE_MAX_UPLOAD_BYTES",
+                                   20 * 1024 * 1024, minimum=1024, maximum=100 * 1024 * 1024)
+    max_zip_entries = parse_limit(os.getenv("AUTOCURE_MAX_ZIP_ENTRIES"), "AUTOCURE_MAX_ZIP_ENTRIES",
+                                  1000, minimum=1, maximum=10000)
+    max_zip_uncompressed_bytes = parse_limit(
+        os.getenv("AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES"), "AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES",
+        50 * 1024 * 1024, minimum=1024, maximum=500 * 1024 * 1024)
+    max_zip_file_bytes = parse_limit(os.getenv("AUTOCURE_MAX_ZIP_FILE_BYTES"), "AUTOCURE_MAX_ZIP_FILE_BYTES",
+                                     5 * 1024 * 1024, minimum=1024, maximum=50 * 1024 * 1024)
+    max_ws_message_bytes = parse_limit(os.getenv("AUTOCURE_MAX_WS_MESSAGE_BYTES"), "AUTOCURE_MAX_WS_MESSAGE_BYTES",
+                                       262144, minimum=1024, maximum=10 * 1024 * 1024)
+    max_log_message_bytes = parse_limit(os.getenv("AUTOCURE_MAX_LOG_MESSAGE_BYTES"), "AUTOCURE_MAX_LOG_MESSAGE_BYTES",
+                                        8192, minimum=128, maximum=1024 * 1024)
     raw_token_key = os.getenv("AUTOCURE_TOKEN_KEY")
     raw_previous = os.getenv("AUTOCURE_TOKEN_KEY_PREVIOUS")
     token_key = ""
@@ -296,6 +325,13 @@ def load_config() -> SystemConfig:
         cookie_secure=cookie_secure,
         token_key=token_key,
         token_key_previous=token_key_previous,
+        max_request_bytes=max_request_bytes,
+        max_upload_bytes=max_upload_bytes,
+        max_zip_entries=max_zip_entries,
+        max_zip_uncompressed_bytes=max_zip_uncompressed_bytes,
+        max_zip_file_bytes=max_zip_file_bytes,
+        max_ws_message_bytes=max_ws_message_bytes,
+        max_log_message_bytes=max_log_message_bytes,
     )
 
 

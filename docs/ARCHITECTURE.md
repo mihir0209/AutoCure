@@ -43,6 +43,10 @@ Both publication routes reserve a stored `report_id` on the application event lo
 
 Configuration loads once per process. Set `AUTOCURE_DATA_ROOT` before importing the app. It defaults to the project root. Templates and static assets come from `src/` even with a separate data root.
 
+### H4 bounds, webhooks and deployment hardening
+
+`src/request_limits.py` provides pure ASGI `BodyLimitMiddleware` (request/upload byte limits; independent 413 replacement even when routes catch read errors), UTF-8 byte-limited log sanitization and outgoing dashboard frame bounds, ZIP validation (`orig_filename`+effective names, traversal/drive/UNC/empty segments/trailing-slash rules, duplicates, encrypted/symlink, entry count/file/total/ratio), webhook HMAC helper and a thread-safe local sliding-window limiter. `utils/cache.check_rate` uses Redis when healthy and falls back to the local limiter when Redis is unavailable/errors, denying on limiter failure (never fail-open); 429 responses return `{"detail":"Rate limit exceeded"}` with `Retry-After: 60` across login, uploads, analysis, production API mutations and production webhooks. Production webhooks require `GITHUB_WEBHOOK_SECRET` (503 if unset), valid `sha256=` signature (401) and `push`/`pull_request`/`ping` events (400 otherwise); trusted-local keeps optional secret/unsigned behavior. `/api/v1/logs/server` limits `limit` 1..1000 and reads only the bounded tail. Compose uses a non-root UID 10001 image, read-only rootfs, cap-drop ALL, no-new-privileges, `/tmp` tmpfs, resource limits and required Redis `REDIS_PASSWORD`/`REDISCLI_AUTH`; H4's single-container Redis password plumbing is deployment hardening, while H5 owns distributed authenticated Redis/multi-worker sessions/jobs/sockets. H4 does not distribute sessions/jobs/sockets (H5).
+
 ### H3 encrypted token storage and key management
 
 `src/token_crypto.py` uses Fernet/MultiFernet (`enc:v1:` prefix, randomized authenticated ciphertext) for repository/access tokens in SQLite `registrations.repo_token` and PostgreSQL `token_registrations.repo_token`. Writes encrypt non-empty tokens; empty tokens remain empty and do not resolve a key. Legacy Base64 rows are decoded and re-saved as `enc:v1:` in the same read transaction/cursor before returning; malformed/tampered/wrong-key rows raise generic `TokenCryptoError` and fail closed (startup `_load_registrations()` fails before serving; auth/report files stay intact). Production `AUTOCURE_TOKEN_KEY` is required and validated at config load (startup config error before files); trusted-local uses that env override or lazily creates `data/token.key` (mode 0600 best effort) atomically with cleanup/race handling. `AUTOCURE_TOKEN_KEY_PREVIOUS` (comma-separated) enables rotation: decrypt with primary/previous keys, new writes use primary; validate all keys before key creation. Config secret fields use `repr=False` and errors never echo keys/tokens. Active rows and DB-only dumps are protected without the key; full trusted-local data-root backups include `data/token.key` and must be protected as credentials. Legacy migration bytes can persist in WAL/free pages/dead tuples until offline checkpoint/VACUUM maintenance. H3 does not add H4 bounds/rate limits/webhooks or H5 distributed sessions/sockets.
@@ -88,7 +92,7 @@ Both backends use the filesystem for `reports/` HTML, `repos/` checkouts, `logs/
 
 For PostgreSQL, create a database, select `DB_TYPE=postgres` and set `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD` and `DB_NAME`. The three stores initialize their own tables. [schema.sql](../src/database/schema.sql) also defines tables for the wider data model. Compose runs that script when creating a fresh PostgreSQL volume. It is not a migration to rerun on an existing database.
 
-The server allows two seconds to initialize Redis and can proceed without it. Redis supports cache lookups, recent log copies and rate limits. SQLite or PostgreSQL holds the durable application records. The FastAPI lifespan cancels owned tasks, clears live connection state and closes Redis on shutdown. In-process jobs have no durable queue.
+The server allows two seconds to initialize Redis and can proceed without it; cache lookups miss and rate limiting falls back to a bounded local sliding window. Redis supports cache lookups, recent log copies and distributed rate limits. SQLite or PostgreSQL holds the durable application records. The FastAPI lifespan cancels owned tasks, clears live connection state and closes Redis on shutdown. In-process jobs have no durable queue (H5).
 
 ### Docker Compose
 
@@ -96,12 +100,17 @@ For a **fresh, trusted-local** [Compose project](../docker-compose.yml), copy
 [.env.example](../.env.example) to `.env`, set a nonempty `DB_PASSWORD` and run
 `docker compose up --build --wait`. Keep `.env` private. Shell values take
 precedence over the file. The app and PostgreSQL 16 share `DB_NAME`, `DB_USER`
-and `DB_PASSWORD`. The app uses packaged Redis 7.4 on database 0 without a
-password. Neither dependency publishes a host port. The dashboard listens on
+and `DB_PASSWORD`. The app requires nonempty `REDIS_PASSWORD` and uses the
+packaged Redis 7.4 on database 0 with `--requirepass`/`REDISCLI_AUTH`
+authentication. Neither dependency publishes a host port. The dashboard listens on
 `127.0.0.1:9292` on the host. When changing `AUTOCURE_HOST_PORT`, update
 `PUBLIC_URL` too. Use a current Docker Engine (28 or newer) for loopback port
 isolation. Anyone with access to this host or network of containers must be
-trusted. The image uses the default root user and runs a single Python worker.
+trusted. The image runs as non-root UID/GID 10001, Compose uses a read-only
+root filesystem, drops capabilities, enables `no-new-privileges`, mounts a
+bounded `/tmp` tmpfs and requires `REDIS_PASSWORD` with Redis `--requirepass`
+authentication; it runs a single Python worker (multi-worker is H5). Bind data
+directories must be writable by UID 10001 (`chown -R 10001:10001`).
 
 Compose waits for both services to become healthy. The app entrypoint requires
 a real `SELECT 1` and Redis `PING` before launching. The container health check
