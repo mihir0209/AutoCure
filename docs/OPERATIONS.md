@@ -1,14 +1,14 @@
 # Operating AutoCure locally
 
 Use one application process on a trusted machine. Keep the listener on
-loopback for the trusted-local profile. Development accounts, permissive local
-API access and reversibly encoded repository tokens make trusted-local
-unsuitable for a shared or public service. Production profile requires explicit
-bootstrap credentials and loopback (or `AUTOCURE_BIND_NON_LOOPBACK=1`), disables
+loopback for the trusted-local profile. Development accounts and permissive
+local API access make trusted-local unsuitable for a shared or public service.
+Production profile requires explicit bootstrap credentials, explicit
+`AUTOCURE_TOKEN_KEY`, and loopback (or `AUTOCURE_BIND_NON_LOOPBACK=1`), disables
 public signup and automatic viewer creation, enforces authenticated/ownership
 scoped routes, admin-only viewer provisioning and dashboard WebSockets, CSRF
-double-submit protection, explicit CORS origins and Secure host-only cookies.
-Input/rate-limit/webhook bounds (H4), token encryption (H3) and distributed
+double-submit protection, explicit CORS origins, Secure host-only cookies and
+encrypted token storage. Input/rate-limit/webhook bounds (H4) and distributed
 operation (H5) remain deferred; do not expose production publicly until those
 separately reviewed phases are complete. Treat backups, logs, reports, error
 payloads and source as private. Keep access to their directories restricted to
@@ -36,9 +36,8 @@ the operator.
   WebSocket sessions close on logout and login rotation. The service
   ingestion WebSocket `/ws/logs/{user_id}` still has no session auth and must
   stay on a trusted service network; `GET /logout` can be forced cross-site
-  but only clears the session. Repository tokens remain reversibly encoded
-  until H3; request/upload/rate/webhook bounds remain H4; distributed
-  sessions/Redis/multi-worker operation remains H5.
+  but only clears the session. Request/upload/rate/webhook bounds remain H4;
+  distributed sessions/Redis/multi-worker operation remains H5.
 
 ## Runtime profile and H2a bootstrap operations
 
@@ -70,6 +69,35 @@ the operator.
   `disabled` column (disabled accounts would authenticate again) and does not
   enforce production bootstrap. H1's PBKDF2 formatted-hash backup/restore rule
   also applies.
+
+### H3 token encryption operations
+
+- Production requires `AUTOCURE_TOKEN_KEY`: generate once with
+  `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`,
+  keep it out of source/logs/backups, and restart to apply. Trusted-local
+  without the env key lazily creates `data/token.key` with restrictive
+  permissions; set the env key to override it. Setting a non-empty invalid or
+  whitespace-only key, or invalid `AUTOCURE_TOKEN_KEY_PREVIOUS`, fails
+  configuration guard with a generic error and no secret echo.
+- Rotation: set the new key in `AUTOCURE_TOKEN_KEY` and old key(s) in
+  `AUTOCURE_TOKEN_KEY_PREVIOUS` (comma-separated). Existing `enc:v1:` rows
+  decrypt with the primary or previous keys; reads/restarts only decrypt and do
+  not re-encrypt existing encrypted rows. Every existing H3 token row must be
+  re-saved/re-registered (or explicitly rewritten via a maintenance operation)
+  so it is encrypted with the new primary before you remove the previous key;
+  removing the previous key while old-key ciphertext remains causes fail-closed
+  startup/decrypt errors. Legacy Base64 rows migrate on first read. Corrupt/
+  tampered/wrong-key rows fail closed at startup (`get_all_registrations`)
+  before the app serves; restore the matching key, a pre-H3 backup, or
+  clean/restore affected registration rows. DB files remain intact but
+  token-dependent HTTP data is unavailable until recovery.
+- Backups: a full trusted-local data-root backup includes `data/token.key` and
+  must be protected as credentials; DB-only backups/dumps omit the key and are
+  unreadable for tokens without it. Rolling H3 code back to H2b cannot read
+  `enc:v1:` rows: restore a pre-H3 backup or keep H3 code with the key. Legacy
+  migration bytes may remain in SQLite WAL/free pages or PostgreSQL dead tuples;
+  run offline checkpoint/`VACUUM` (SQLite) or `VACUUM FULL`/secure delete
+  (PostgreSQL) where residual disk hygiene matters. Never log keys/tokens.
 
 ## Start, check and stop
 
@@ -132,8 +160,9 @@ implemented in a later hardening phase.
    absolute paths and bind destinations. Keep credentials and configuration
    privately with the corresponding release. Preserve any pending healing
    evidence separately, including the original temporary directory location.
-2. For SQLite, copy `data/` (including `auth.db`, `tokens.db`, `reports.db`
-   and any journal, WAL or shared-memory sidecars), `reports/`, `repos/`
+2. For SQLite, copy `data/` (including `auth.db`, `tokens.db`, `reports.db`,
+   `token.key` when present, and any journal, WAL or shared-memory sidecars),
+   `reports/`, `repos/`
    (including `.git` and untracked files), `logs/` and `temp/` as a single
    stopped set. Include other application state stored with them. Use an
    independent destination outside the source. Preserve permissions and

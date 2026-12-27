@@ -50,7 +50,8 @@ def _dispatch(ctx):
     if not shutil.which('git'):
         raise Blocked('Git is required on PATH')
     required = ('httpx', 'fastapi', 'uvicorn', 'websockets', 'multipart', 'jinja2', 'pydantic',
-                'dotenv', 'aiohttp', 'jsonschema', 'tree_sitter', 'tree_sitter_languages', 'redis')
+                'dotenv', 'aiohttp', 'jsonschema', 'tree_sitter', 'tree_sitter_languages',
+                'redis', 'cryptography')
     if ctx.lane == 'smtp':
         required += ('cryptography',)
     missing = [name for name in required if find_spec(name) is None]
@@ -99,7 +100,8 @@ def isolated_environment(root):
     exact = {'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK',
              'AUTOCURE_TRUSTED_LOCAL_CONTAINER', 'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
              'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD', 'CORS_ORIGINS',
-             'AUTOCURE_COOKIE_SECURE'}
+             'AUTOCURE_COOKIE_SECURE', 'AUTOCURE_TOKEN_KEY',
+             'AUTOCURE_TOKEN_KEY_PREVIOUS'}
     for name in list(os.environ):
         if name.upper().startswith(prefixes) or name.upper() in exact or name.lower().endswith('_proxy'):
             del os.environ[name]
@@ -109,6 +111,9 @@ def isolated_environment(root):
             AUTOCURE_PROFILE='trusted-local', PYTHON_DOTENV_DISABLED='1', AI_PROVIDER='mock',
             ENABLE_EMAIL_NOTIFICATIONS='false', GIT_PULL_INTERVAL='0', DB_TYPE='sqlite',
             AUTOCURE_DATA_ROOT=str(root / 'app'),
+            # Fixed test-only key for isolated integration lanes; never use in production.
+            AUTOCURE_TOKEN_KEY='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+            AUTOCURE_TOKEN_KEY_PREVIOUS='',
             REDIS_HOST='127.0.0.1', REDIS_PORT=str(unused.getsockname()[1]), NO_PROXY='*',
             GIT_ALLOW_PROTOCOL='file', GIT_TERMINAL_PROMPT='0', GIT_CONFIG_NOSYSTEM='1',
             GIT_CONFIG_GLOBAL=os.devnull, GIT_AUTHOR_NAME='Integration', GIT_COMMITTER_NAME='Integration',

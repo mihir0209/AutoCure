@@ -351,7 +351,9 @@ def test_cleanup_failures_are_recorded_without_masking_interrupt(
 
 def test_worker_uses_local_defaults_in_contaminated_environment(runner, tmp_path, monkeypatch):
     for key in ('GIT_DIR', 'GIT_CONFIG_COUNT', 'GITHUB_TOKEN', 'GROQ_API_KEY', 'HTTP_PROXY',
-                'NODE_OPTIONS', 'PYTHONOPTIMIZE', 'DB_PASSWORD', 'REDIS_PASSWORD'):
+                'NODE_OPTIONS', 'PYTHONOPTIMIZE', 'DB_PASSWORD', 'REDIS_PASSWORD',
+                'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS',
+                'aUtOcUrE_ToKeN_KeY', 'Autocure_Token_Key_Previous'):
         monkeypatch.setenv(key, 'should-not-reach-worker')
     scratch = tmp_path / 'scratch'
     scratch.mkdir()
@@ -368,6 +370,8 @@ def inspect_environment(ctx):
     assert os.environ['GIT_PULL_INTERVAL'] == '0'
     assert os.environ['REDIS_HOST'] == '127.0.0.1'
     assert os.environ['AUTOCURE_DATA_ROOT'] == str(ctx.root / 'app')
+    assert os.environ['AUTOCURE_TOKEN_KEY'] == 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
+    assert os.environ['AUTOCURE_TOKEN_KEY_PREVIOUS'] == ''
 worker._dispatch = inspect_environment
 sys.exit(worker.main('sqlite', {str(tmp_path)!r}, '{{}}'))
 '''

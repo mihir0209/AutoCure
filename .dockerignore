@@ -61,6 +61,7 @@
 !src/main.py
 !src/main_new.py
 !src/runtime_profile.py
+!src/token_crypto.py
 !src/services/__init__.py
 !src/services/ai_analyzer.py
 !src/services/ast_review_service.py

@@ -3,11 +3,13 @@
 Phase H1 is committed locally as `ec8e1d0847e422587e4d5e157c857b719f89d36d`
 (tree `a58fc448ade7b48abd6e41ccb0f39b71cd381da1`), H2a as
 `8428d96e7da702d478f5d0e557876ecfa35e6764` (tree
-`e81f3b10914678f6c9734a65b1d9dba7a70f7f64`), and H2b is specified in
-[H2B_ACCESS](H2B_ACCESS.md). The completed trusted-local roadmap is in
-[ROADMAP](ROADMAP.md). These phases are bounded security checkpoints, not
-production-readiness claims; H3–H5 remain separately unauthorized until
-specified, reviewed and verified.
+`e81f3b10914678f6c9734a65b1d9dba7a70f7f64`), H2b as
+`c3778e9090ca1059db4aff4002509709b604cb24` (tree
+`c76b0593b7294c44addfe937e4b84c39a70ac8de`), and H3 is specified in
+[H3_TOKEN_ENCRYPTION](H3_TOKEN_ENCRYPTION.md). The completed trusted-local
+roadmap is in [ROADMAP](ROADMAP.md). These phases are bounded security
+checkpoints, not production-readiness claims; H4–H5 remain separately
+unauthorized until specified, reviewed and verified.
 
 ## Why this smaller first slice
 
@@ -25,7 +27,7 @@ Deferred to later separately reviewed phases:
 - **H2b:** remaining production authorization/ownership matrix, CSRF/CORS,
   remaining cookie policy (`Secure`, domain, CSRF interaction), dashboard
   WebSocket authorization, viewer provisioning and login-template cleanup.
-- **H3:** encrypted repository-token storage and key management.
+- **H3:** encrypted repository-token storage and key management — [H3_TOKEN_ENCRYPTION](H3_TOKEN_ENCRYPTION.md).
 - **H4:** request/upload/ZIP/log/WebSocket bounds, fail-closed rate limiting,
   webhook policy and deployment/container hardening.
 - **H5:** distributed sessions/jobs/sockets, authenticated Redis and

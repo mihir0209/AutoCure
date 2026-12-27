@@ -9,6 +9,7 @@ from typing import Optional, Dict, List
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
 from access_control import parse_cors_origins, parse_cookie_secure
+from token_crypto import TokenCryptoError, validate_fernet_key
 from runtime_profile import (
     PROFILES,
     StartupConfigurationError,
@@ -160,6 +161,8 @@ class SystemConfig(BaseModel):
     bootstrap_admin_username: str = "admin"
     bootstrap_admin_password: str = ""
     cookie_secure: bool = True
+    token_key: str = Field(default="", repr=False)
+    token_key_previous: str = Field(default="", repr=False)
     
     model_config = {'arbitrary_types_allowed': True}
 
@@ -171,6 +174,32 @@ def load_config() -> SystemConfig:
     profile = os.getenv("AUTOCURE_PROFILE", "production")
     cors_origins = parse_cors_origins(os.getenv("CORS_ORIGINS"), profile)
     cookie_secure = parse_cookie_secure(os.getenv("AUTOCURE_COOKIE_SECURE"), profile)
+    raw_token_key = os.getenv("AUTOCURE_TOKEN_KEY")
+    raw_previous = os.getenv("AUTOCURE_TOKEN_KEY_PREVIOUS")
+    token_key = ""
+    token_key_previous = ""
+    try:
+        if raw_token_key is not None and raw_token_key != "":
+            token_key = validate_fernet_key(raw_token_key)
+        elif raw_token_key is None or raw_token_key == "":
+            if profile.strip() == "production":
+                raise ValueError("AUTOCURE_TOKEN_KEY is required in production")
+        if raw_previous is not None and raw_previous != "":
+            parts = [part.strip() for part in raw_previous.split(",") if part.strip()]
+            if not parts:
+                raise TokenCryptoError("Invalid token encryption key")
+            normalized = []
+            for part in parts:
+                key = validate_fernet_key(part)
+                if key not in normalized:
+                    normalized.append(key)
+            token_key_previous = ",".join(normalized)
+    except ValueError as exc:
+        if str(exc) == "AUTOCURE_TOKEN_KEY is required in production":
+            raise
+        raise ValueError("Invalid token encryption key") from None
+    except TokenCryptoError:
+        raise ValueError("Invalid token encryption key") from None
     
     ai_config = AIConfig(
         provider=os.getenv("AI_PROVIDER", "groq"),
@@ -265,6 +294,8 @@ def load_config() -> SystemConfig:
         bootstrap_admin_username=os.getenv("AUTOCURE_BOOTSTRAP_ADMIN_USERNAME", "admin"),
         bootstrap_admin_password=os.getenv("AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD", ""),
         cookie_secure=cookie_secure,
+        token_key=token_key,
+        token_key_previous=token_key_previous,
     )
 
 

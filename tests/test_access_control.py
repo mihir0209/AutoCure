@@ -1,5 +1,6 @@
 """H2b production access control, CSRF/CORS and viewer provisioning tests."""
 
+import base64
 import os
 import sqlite3
 import subprocess
@@ -22,10 +23,12 @@ from utils.models import LogEntry, UserRegistration
 
 
 ROOT = Path(__file__).resolve().parents[1]
+TEST_TOKEN_KEY = base64.urlsafe_b64encode(b"0" * 32).decode("ascii")
 H2B_KEYS = {
     'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK', 'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
     'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME', 'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
     'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
+    'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS',
 }
 
 
@@ -79,6 +82,7 @@ def test_cors_defaults_and_validation(monkeypatch):
     for key in ('AUTOCURE_PROFILE', 'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE'):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.delenv('AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD', raising=False)
+    monkeypatch.setenv('AUTOCURE_TOKEN_KEY', TEST_TOKEN_KEY)
     default = load_config()
     assert default.profile == 'production' and default.server.cors_origins == []
     assert default.cookie_secure is True
@@ -206,13 +210,15 @@ def test_env_scrub_conformance(tmp_path, monkeypatch):
         "spec.loader.exec_module(module)\n"
         "assert os.environ['AUTOCURE_PROFILE'] == 'trusted-local'\n"
         "assert os.environ['AUTOCURE_WS'] == 'ws://preserved'\n"
-        "assert not [k for k in os.environ if k.upper() in {'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE'}]\n"
+        "assert not [k for k in os.environ if k.upper() in {'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE', 'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS'}]\n"
         "module._root.cleanup()\n"
     )
     env = _clean_env()
     env.update({
         'AUTOCURE_PROFILE': 'production', 'CORS_ORIGINS': 'https://evil.example',
         'aUtOcUrE_CoOkIe_SeCuRe': '1', 'AUTOCURE_WS': 'ws://preserved',
+        'AUTOCURE_TOKEN_KEY': 'token-secret-sentinel',
+        'aUtOcUrE_ToKeN_KeY_PrEvIoUs': 'previous-token-sentinel',
     })
     probe = subprocess.run([sys.executable, '-I', '-B', '-c', conftest_probe], cwd=tmp_path,
                            env=env, capture_output=True, text=True, timeout=60)
@@ -225,10 +231,13 @@ def test_env_scrub_conformance(tmp_path, monkeypatch):
         f"sys.path.insert(0, {str(ROOT)!r}); "
         "from integration.worker import isolated_environment; "
         "os.environ.update(CORS_ORIGINS='https://evil.example', AUTOCURE_COOKIE_SECURE='1', "
-        "aUtOcUrE_CoOkIe_SeCuRe='1'); "
+        "aUtOcUrE_CoOkIe_SeCuRe='1', AUTOCURE_TOKEN_KEY='token-secret-sentinel', "
+        "aUtOcUrE_ToKeN_KeY_PrEvIoUs='previous-token-sentinel'); "
         f"ctx = isolated_environment(Path({str(tmp_path)!r})); ctx.__enter__(); "
         "assert os.environ['AUTOCURE_PROFILE'] == 'trusted-local'; "
         "assert not [k for k in os.environ if k.upper() in {'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE'}]; "
+        "assert os.environ['AUTOCURE_TOKEN_KEY'] not in {'token-secret-sentinel', 'previous-token-sentinel'}; "
+        "assert os.environ['AUTOCURE_TOKEN_KEY_PREVIOUS'] == ''; "
         "ctx.__exit__(None, None, None)"
     )
     worker = subprocess.run([sys.executable, '-I', '-B', '-c', worker_code], cwd=tmp_path,
@@ -249,7 +258,7 @@ def test_production_config_startup_guards(tmp_path):
     ):
         root = tmp_path / ('guard-' + str(len(list(tmp_path.iterdir()))))
         env = _clean_env(AUTOCURE_DATA_ROOT=str(root), DB_TYPE='sqlite', AI_PROVIDER='mock',
-                         AUTOCURE_PROFILE='production',
+                         AUTOCURE_PROFILE='production', AUTOCURE_TOKEN_KEY=TEST_TOKEN_KEY,
                          AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD='Strong bootstrap pass 123!', **env_extra)
         result = subprocess.run([sys.executable, '-I', '-B', '-c', code], cwd=ROOT, env=env,
                                 capture_output=True, text=True, timeout=60)
@@ -283,7 +292,7 @@ def test_production_cors_preflight_subprocess(tmp_path):
         "'denied_status': denied.status_code}))"
     )
     env = _clean_env(AUTOCURE_DATA_ROOT=str(root), DB_TYPE='sqlite', AI_PROVIDER='mock',
-                     AUTOCURE_PROFILE='production',
+                     AUTOCURE_PROFILE='production', AUTOCURE_TOKEN_KEY=TEST_TOKEN_KEY,
                      AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD='Strong bootstrap pass 123!',
                      CORS_ORIGINS='https://allowed.example')
     result = subprocess.run([sys.executable, '-I', '-B', '-c', probe], cwd=ROOT, env=env,
@@ -298,7 +307,7 @@ def test_production_cors_preflight_subprocess(tmp_path):
     # Production default has no wildcard cross-origin access.
     root2 = tmp_path / 'default'
     env2 = _clean_env(AUTOCURE_DATA_ROOT=str(root2), DB_TYPE='sqlite', AI_PROVIDER='mock',
-                      AUTOCURE_PROFILE='production',
+                      AUTOCURE_PROFILE='production', AUTOCURE_TOKEN_KEY=TEST_TOKEN_KEY,
                       AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD='Strong bootstrap pass 123!')
     result2 = subprocess.run([sys.executable, '-I', '-B', '-c', probe], cwd=ROOT, env=env2,
                              capture_output=True, text=True, timeout=60)

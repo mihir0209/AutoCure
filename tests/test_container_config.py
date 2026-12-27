@@ -115,11 +115,15 @@ def test_app_overrides_local_settings_and_defaults_to_offline():
         '# H2b security (commented: production defaults to same-origin and Secure cookies)',
         '# CORS_ORIGINS=https://autocure.example.com',
         '# AUTOCURE_COOKIE_SECURE=1',
+        '# H3 token encryption (generate once and keep secret; production requires it)',
+        '# AUTOCURE_TOKEN_KEY=',
+        '# AUTOCURE_TOKEN_KEY_PREVIOUS=',
     ]
     assert all(line in example_text for line in required_example)
     assert not any(line.startswith(('AUTOCURE_PROFILE=', 'AUTOCURE_BIND_NON_LOOPBACK=',
                                     'AUTOCURE_TRUSTED_LOCAL_CONTAINER=',
                                     'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME=',
                                     'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD=',
-                                    'CORS_ORIGINS=', 'AUTOCURE_COOKIE_SECURE='))
+                                    'CORS_ORIGINS=', 'AUTOCURE_COOKIE_SECURE=',
+                                    'AUTOCURE_TOKEN_KEY=', 'AUTOCURE_TOKEN_KEY_PREVIOUS='))
                    for line in example_text)

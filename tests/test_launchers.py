@@ -31,7 +31,8 @@ def test_quickstart_defaults_overrides_and_bad_configuration(tmp_path):
                            'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
                            'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
                            'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
-                           'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE'}:
+                           'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
+                           'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS'}:
             env.pop(key)
     for key in ('SERVER_PORT', 'SERVER_HOST', 'DB_TYPE', 'AI_PROVIDER'):
         env.pop(key, None)

@@ -42,7 +42,8 @@ def _child_environment(data_root):
                                    'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
                                    'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
                                    'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
-                                   'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE'}}
+                                   'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
+                                   'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS'}}
     env.update(
         AUTOCURE_PROFILE='trusted-local', AUTOCURE_DATA_ROOT=data_root, DB_TYPE='sqlite', AI_PROVIDER='mock',
         ENABLE_EMAIL_NOTIFICATIONS='false', GIT_PULL_INTERVAL='0',

@@ -28,7 +28,8 @@ def check_prerequisites():
 
     issues = []
     modules = ['fastapi', 'uvicorn', 'websockets', 'multipart', 'jinja2', 'pydantic',
-               'dotenv', 'aiohttp', 'jsonschema', 'tree_sitter', 'tree_sitter_languages']
+               'dotenv', 'aiohttp', 'jsonschema', 'tree_sitter', 'tree_sitter_languages',
+               'cryptography']
     backend = os.environ['DB_TYPE'].lower()
     if backend == 'postgres':
         modules.append('psycopg2')

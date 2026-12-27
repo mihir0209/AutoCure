@@ -1,5 +1,6 @@
 """H2a runtime profile, startup guard and production bootstrap tests."""
 
+import base64
 import hashlib
 import os
 from contextlib import closing, contextmanager
@@ -21,10 +22,12 @@ from runtime_profile import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
+TEST_TOKEN_KEY = base64.urlsafe_b64encode(b"0" * 32).decode("ascii")
 H2A_KEYS = {
     'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK', 'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
     'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME', 'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
     'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
+    'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS',
 }
 
 
@@ -97,6 +100,7 @@ def test_bootstrap_credential_validation_and_env_validation(monkeypatch):
     monkeypatch.delenv('AUTOCURE_PROFILE', raising=False)
     monkeypatch.delenv('AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD', raising=False)
     monkeypatch.delenv('SERVER_HOST', raising=False)
+    monkeypatch.setenv('AUTOCURE_TOKEN_KEY', TEST_TOKEN_KEY)
     default_cfg = load_config()
     assert default_cfg.profile == 'production' and default_cfg.server.host == '127.0.0.1'
     assert default_cfg.bootstrap_admin_username == 'admin' and default_cfg.bootstrap_admin_password == ''
@@ -134,9 +138,11 @@ def test_quickstart_check_defaults_production_override_and_errors(tmp_path):
     default = check(_clean_env(AUTOCURE_DATA_ROOT=str(tmp_path)))
     assert default.returncode == 0 and '127.0.0.1:9292 (sqlite, mock)' in default.stdout
     production = check(_clean_env(AUTOCURE_DATA_ROOT=str(tmp_path)), AUTOCURE_PROFILE='production',
-                       AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD='Strong bootstrap pass 123!')
+                       AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD='Strong bootstrap pass 123!',
+                       AUTOCURE_TOKEN_KEY=TEST_TOKEN_KEY)
     assert production.returncode == 0 and '127.0.0.1:9292' in production.stdout
-    missing = check(_clean_env(AUTOCURE_DATA_ROOT=str(tmp_path)), AUTOCURE_PROFILE='production')
+    missing = check(_clean_env(AUTOCURE_DATA_ROOT=str(tmp_path)), AUTOCURE_PROFILE='production',
+                    AUTOCURE_TOKEN_KEY=TEST_TOKEN_KEY)
     assert missing.returncode == 1 and 'Invalid bootstrap credentials' in missing.stderr
     invalid = check(_clean_env(AUTOCURE_DATA_ROOT=str(tmp_path)), SERVER_PORT='65536',
                     DB_TYPE='no-backend', AI_PROVIDER='missing', AUTOCURE_PROFILE='staging')
@@ -202,7 +208,8 @@ def _run_main_import(tmp_path, **env):
         "import main; print('PROFILE=' + main.PROFILE); "
         "print('USERS=' + ','.join(f'{u.username}:{u.role}:{u.disabled}' for u in main._auth.list_users()))"
     )
-    base = _clean_env(AUTOCURE_DATA_ROOT=str(tmp_path), DB_TYPE='sqlite', AI_PROVIDER='mock')
+    base = _clean_env(AUTOCURE_DATA_ROOT=str(tmp_path), DB_TYPE='sqlite', AI_PROVIDER='mock',
+                      AUTOCURE_TOKEN_KEY=TEST_TOKEN_KEY)
     base.update(env)
     return subprocess.run([sys.executable, '-I', '-B', '-c', code], cwd=ROOT, env=base,
                           capture_output=True, text=True, timeout=60)
@@ -218,7 +225,8 @@ def _run_main_entrypoint(tmp_path, root, **env):
         f"uvicorn.run = lambda *a, **k: Path({str(marker)!r}).write_text('started'); "
         "runpy.run_path(str(Path.cwd()/'src'/'main.py'), run_name='__main__')"
     )
-    base = _clean_env(AUTOCURE_DATA_ROOT=str(root), DB_TYPE='sqlite', AI_PROVIDER='mock')
+    base = _clean_env(AUTOCURE_DATA_ROOT=str(root), DB_TYPE='sqlite', AI_PROVIDER='mock',
+                      AUTOCURE_TOKEN_KEY=TEST_TOKEN_KEY)
     base.update(env)
     result = subprocess.run([sys.executable, '-I', '-B', '-c', code], cwd=ROOT, env=base,
                             capture_output=True, text=True, timeout=60)
@@ -609,7 +617,7 @@ def test_partial_bootstrap_failure_during_legacy_scan_leaves_partial_state_and_n
         "runpy.run_path(str(Path.cwd()/'src'/'main.py'), run_name='__main__')"
     )
     env = _clean_env(AUTOCURE_DATA_ROOT=str(root), DB_TYPE='sqlite', AI_PROVIDER='mock',
-                     AUTOCURE_PROFILE='production',
+                     AUTOCURE_PROFILE='production', AUTOCURE_TOKEN_KEY=TEST_TOKEN_KEY,
                      AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD='Strong bootstrap pass 123!')
     result = subprocess.run([sys.executable, '-I', '-B', '-c', code], cwd=ROOT, env=env,
                             capture_output=True, text=True, timeout=60)
