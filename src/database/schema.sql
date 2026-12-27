@@ -376,6 +376,11 @@ CREATE TABLE IF NOT EXISTS auth_users (
     created_at TEXT NOT NULL,
     disabled BOOLEAN NOT NULL DEFAULT FALSE
 );
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash TEXT PRIMARY KEY,
+    username TEXT NOT NULL,
+    expires_at DOUBLE PRECISION NOT NULL
+);
 
 -- Token registrations (mirrors tokens.db/registrations)
 CREATE TABLE IF NOT EXISTS token_registrations (

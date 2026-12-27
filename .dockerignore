@@ -17,6 +17,7 @@
 !src/database/report_store.py
 !src/database/schema.sql
 !src/database/token_store.py
+!src/distributed.py
 !src/healing/__init__.py
 !src/healing/__main__.py
 !src/healing/ast_patcher.py

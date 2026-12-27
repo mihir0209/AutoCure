@@ -41,8 +41,21 @@ class PgAuthManager:
                                 user=cfg.user, password=cfg.password)
         self._now = now
         self._sessions: Dict[str, tuple[User, float]] = {}
-        self._ensure_schema()
-        self._seed_admin()
+        self._initialize_storage()
+
+    def _initialize_storage(self):
+        conn = psycopg2.connect(**self._connection)
+        conn.autocommit = True
+        try:
+            with conn.cursor() as cur:
+                cur.execute("SELECT pg_advisory_lock(hashtext('autocure_auth_schema'))")
+                try:
+                    self._ensure_schema()
+                    self._seed_admin()
+                finally:
+                    cur.execute("SELECT pg_advisory_unlock(hashtext('autocure_auth_schema'))")
+        finally:
+            conn.close()
 
     def _conn(self):
         c = psycopg2.connect(**self._connection)
@@ -65,6 +78,13 @@ class PgAuthManager:
                 cur.execute(
                     "ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS disabled BOOLEAN NOT NULL DEFAULT FALSE"
                 )
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS auth_sessions (
+                        token_hash TEXT PRIMARY KEY,
+                        username TEXT NOT NULL,
+                        expires_at DOUBLE PRECISION NOT NULL
+                    )
+                """)
         logger.info("PG auth schema ready")
 
     def _seed_admin(self):
@@ -170,65 +190,130 @@ class PgAuthManager:
                 )
         self.delete_user_sessions(username)
 
-    # Sessions remain in-memory
-    def _purge_expired(self):
-        now = self._now()
-        for token, (_, expiry) in list(self._sessions.items()):
-            if now >= expiry:
-                self._sessions.pop(token, None)
+    @staticmethod
+    def _hash_token(token: str) -> str:
+        import hashlib
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
     def create_session(self, user: User) -> str:
-        self._purge_expired()
         token = new_session_token()
-        self._sessions[token] = (user, self._now() + SESSION_TTL_SECONDS)
+        now = self._now()
+        expires = now + SESSION_TTL_SECONDS
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM auth_sessions WHERE expires_at <= %s", (now,))
+                cur.execute(
+                    "INSERT INTO auth_sessions (token_hash, username, expires_at) VALUES (%s, %s, %s)",
+                    (self._hash_token(token), user.username, expires),
+                )
+        self._sessions = {k: v for k, v in self._sessions.items() if v[1] > now}
+        self._sessions[token] = (user, expires)
         return token
 
     def get_session(self, token: str) -> Optional[User]:
-        entry = self._sessions.get(token)
-        if entry is None:
+        if not isinstance(token, str) or not token:
             return None
-        user, expiry = entry
-        if self._now() >= expiry:
-            self._sessions.pop(token, None)
-            return None
+        digest = self._hash_token(token)
+        now = self._now()
+        with self._conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT username, expires_at FROM auth_sessions WHERE token_hash = %s", (digest,)
+                )
+                row = cur.fetchone()
+                if not row:
+                    self._sessions.pop(token, None)
+                    return None
+                expires = float(row["expires_at"])
+                if now >= expires:
+                    cur.execute("DELETE FROM auth_sessions WHERE token_hash = %s", (digest,))
+                    self._sessions.pop(token, None)
+                    return None
+                cur.execute("SELECT * FROM auth_users WHERE username = %s", (row["username"],))
+                user_row = cur.fetchone()
+                if not user_row or row_disabled(user_row):
+                    cur.execute("DELETE FROM auth_sessions WHERE token_hash = %s", (digest,))
+                    self._sessions.pop(token, None)
+                    return None
+                user = User(id=user_row["id"], username=user_row["username"], role=user_row["role"],
+                            created_at=user_row["created_at"], disabled=row_disabled(user_row))
+        self._sessions[token] = (user, expires)
         return user
 
     def delete_session(self, token: str):
         self._sessions.pop(token, None)
+        if not isinstance(token, str) or not token:
+            return
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM auth_sessions WHERE token_hash = %s",
+                            (self._hash_token(token),))
+
+    def revoked_session_hashes(self, username: str) -> list:
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT token_hash FROM auth_sessions WHERE username = %s", (username,))
+                return [row[0] for row in cur.fetchall()]
 
     def delete_user_sessions(self, username: str):
-        for token, (user, _) in list(self._sessions.items()):
-            if user.username == username:
-                self._sessions.pop(token, None)
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM auth_sessions WHERE username = %s", (username,))
+        self._sessions = {k: v for k, v in self._sessions.items() if v[0].username != username}
 
     def close_all_sessions(self):
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("DELETE FROM auth_sessions")
         self._sessions.clear()
 
     def ensure_production_bootstrap(self, username: str, password: str) -> None:
         username, password = validate_bootstrap_credentials(username, password)
         h, salt = hash_password(password)
-        with self._conn() as conn:
-            with conn.cursor() as cur:
-                cur.execute("SELECT id FROM auth_users WHERE username = %s", (username,))
-                row = cur.fetchone()
-                if row:
-                    cur.execute(
-                        "UPDATE auth_users SET password_hash=%s, salt=%s, role='admin', disabled=FALSE "
-                        "WHERE username=%s",
-                        (h, salt, username),
-                    )
-                else:
-                    cur.execute(
-                        "INSERT INTO auth_users (username, password_hash, salt, role, disabled, created_at) "
-                        "VALUES (%s, %s, %s, 'admin', FALSE, %s)",
-                        (username, h, salt, datetime.now(timezone.utc).isoformat()),
-                    )
-                cur.execute(
-                    "SELECT id, username, password_hash, salt FROM auth_users WHERE username != %s",
-                    (username,),
-                )
-                rows = cur.fetchall()
-                for item in rows:
-                    if verify_password(item[1], item[2], item[3])[0]:
-                        cur.execute("UPDATE auth_users SET disabled=TRUE WHERE id=%s", (item[0],))
-        self.close_all_sessions()
+        admin_changed = False
+        disabled_users = []
+        try:
+            with self._conn() as conn:
+                with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                    cur.execute("SELECT pg_advisory_lock(hashtext('autocure_bootstrap'))")
+                    try:
+                        cur.execute("SELECT * FROM auth_users WHERE username = %s", (username,))
+                        row = cur.fetchone()
+                        if (row and row["role"] == "admin" and not row_disabled(row)
+                                and verify_password(password, row["password_hash"], row["salt"])[0]):
+                            admin_changed = False
+                        else:
+                            admin_changed = True
+                            if row:
+                                cur.execute(
+                                    "UPDATE auth_users SET password_hash=%s, salt=%s, role='admin', "
+                                    "disabled=FALSE WHERE username=%s", (h, salt, username)
+                                )
+                            else:
+                                cur.execute(
+                                    "INSERT INTO auth_users (username, password_hash, salt, role, disabled, "
+                                    "created_at) VALUES (%s, %s, %s, 'admin', FALSE, %s)",
+                                    (username, h, salt, datetime.now(timezone.utc).isoformat()),
+                                )
+                        if admin_changed:
+                            cur.execute("DELETE FROM auth_sessions WHERE username = %s", (username,))
+                        cur.execute(
+                            "SELECT id, username, password_hash, salt FROM auth_users "
+                            "WHERE username != %s AND disabled = FALSE", (username,)
+                        )
+                        rows = cur.fetchall()
+                        for item in rows:
+                            if verify_password(item["username"], item["password_hash"], item["salt"])[0]:
+                                cur.execute("UPDATE auth_users SET disabled=TRUE WHERE id=%s", (item["id"],))
+                                cur.execute("DELETE FROM auth_sessions WHERE username = %s",
+                                            (item["username"],))
+                                disabled_users.append(item["username"])
+                    finally:
+                        cur.execute("SELECT pg_advisory_unlock(hashtext('autocure_bootstrap'))")
+        finally:
+            revoked = set(disabled_users)
+            if admin_changed:
+                revoked.add(username)
+            if revoked:
+                self._sessions = {k: v for k, v in self._sessions.items()
+                                  if v[0].username not in revoked}

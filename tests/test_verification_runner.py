@@ -172,6 +172,7 @@ def test_environment_contamination_is_removed_without_leaking_secrets(execution,
         'Autocure_Token_Key_Previous': 'prev-token-key-sentinel',
         'AUTOCURE_MAX_REQUEST_BYTES': '999999999', 'aUtOcUrE_MaX_UpLoAd_ByTeS': '999999999',
         'Autocure_Max_Zip_Entries': '1', 'aUtOcUrE_MaX_LoG_MeSsAgE_ByTeS': '1',
+        'AuToCuRe_WoRkErS': '8',
         'ENABLE_EMAIL_NOTIFICATIONS': 'true', 'GIT_PULL_INTERVAL': '25',
         'PYTHON_DOTENV_DISABLED': '0', 'PYTHONDONTWRITEBYTECODE': '0',
         'GITHUB_TOKEN': 'secret-token-sentinel', 'GITHUB_WEBHOOK_SECRET': 'secret-hook-sentinel',
@@ -216,7 +217,7 @@ def test_environment_contamination_is_removed_without_leaking_secrets(execution,
         'AUTOCURE_MAX_REQUEST_BYTES', 'AUTOCURE_MAX_UPLOAD_BYTES',
         'AUTOCURE_MAX_ZIP_ENTRIES', 'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES',
         'AUTOCURE_MAX_ZIP_FILE_BYTES', 'AUTOCURE_MAX_WS_MESSAGE_BYTES',
-        'AUTOCURE_MAX_LOG_MESSAGE_BYTES',
+        'AUTOCURE_MAX_LOG_MESSAGE_BYTES', 'AUTOCURE_WORKERS',
     } - {'AUTOCURE_PROFILE'}
     assert [key for key in env if key.upper() == 'AUTOCURE_PROFILE'] == ['AUTOCURE_PROFILE']
     assert all(key.upper() not in {
@@ -227,7 +228,7 @@ def test_environment_contamination_is_removed_without_leaking_secrets(execution,
         'AUTOCURE_MAX_REQUEST_BYTES', 'AUTOCURE_MAX_UPLOAD_BYTES',
         'AUTOCURE_MAX_ZIP_ENTRIES', 'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES',
         'AUTOCURE_MAX_ZIP_FILE_BYTES', 'AUTOCURE_MAX_WS_MESSAGE_BYTES',
-        'AUTOCURE_MAX_LOG_MESSAGE_BYTES',
+        'AUTOCURE_MAX_LOG_MESSAGE_BYTES', 'AUTOCURE_WORKERS',
     } for key in env)
     assert {key for key in env if key.upper().startswith('PYTEST_')} == {
         'PYTEST_DISABLE_PLUGIN_AUTOLOAD', 'PYTEST_ADDOPTS', 'PYTEST_PLUGINS',

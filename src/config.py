@@ -4,6 +4,7 @@ WebSocket-based log streaming, AST analysis, and code review system.
 """
 
 import os
+import re
 from pathlib import Path
 from typing import Optional, Dict, List
 from pydantic import BaseModel, Field
@@ -177,6 +178,7 @@ class SystemConfig(BaseModel):
     max_ws_message_bytes: int = 262144
     max_log_message_bytes: int = 8192
     max_code_bytes: int = 512 * 1024
+    workers: int = 1
     
     model_config = {'arbitrary_types_allowed': True}
 
@@ -265,6 +267,22 @@ def load_config() -> SystemConfig:
         db=int(os.getenv("REDIS_DB", "0")),
         max_connections=int(os.getenv("REDIS_MAX_CONNECTIONS", "50")),
     )
+
+    raw_workers = os.getenv("AUTOCURE_WORKERS")
+    if raw_workers is None or raw_workers == "":
+        workers = 1
+    else:
+        text = raw_workers.strip()
+        if not re.fullmatch(r"[0-9]+", text) or not 1 <= int(text) <= 32:
+            raise ValueError("AUTOCURE_WORKERS must be between 1 and 32")
+        workers = int(text)
+    if workers > 1:
+        if database_config.type != "postgres":
+            raise ValueError("AUTOCURE_WORKERS>1 requires DB_TYPE=postgres")
+        if not (redis_config.password or "").strip():
+            raise ValueError("AUTOCURE_WORKERS>1 requires authenticated Redis")
+        if os.getenv("UVICORN_RELOAD", "false").strip().lower() in ("1", "true"):
+            raise ValueError("AUTOCURE_WORKERS>1 cannot be combined with reload")
     
     email_config = EmailConfig(
         smtp_server=os.getenv("SMTP_SERVER", "smtp.gmail.com"),
@@ -332,6 +350,7 @@ def load_config() -> SystemConfig:
         max_zip_file_bytes=max_zip_file_bytes,
         max_ws_message_bytes=max_ws_message_bytes,
         max_log_message_bytes=max_log_message_bytes,
+        workers=workers,
     )
 
 

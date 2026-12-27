@@ -125,6 +125,11 @@ class AuthManager:
                 role          TEXT    NOT NULL DEFAULT 'admin',
                 created_at    TEXT    NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                token_hash TEXT PRIMARY KEY,
+                username   TEXT NOT NULL,
+                expires_at REAL NOT NULL
+            );
         """)
         conn.commit()
         if "disabled" not in {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}:
@@ -234,67 +239,147 @@ class AuthManager:
 
     # ── sessions (in-memory) ──────────────────────────────
 
-    def _purge_expired(self):
-        now = self._now()
-        for token, (_, expiry) in list(self._sessions.items()):
-            if now >= expiry:
-                self._sessions.pop(token, None)
+    @staticmethod
+    def _hash_token(token: str) -> str:
+        return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
     def create_session(self, user: User) -> str:
-        self._purge_expired()
         token = new_session_token()
-        self._sessions[token] = (user, self._now() + SESSION_TTL_SECONDS)
+        now = self._now()
+        expires = now + SESSION_TTL_SECONDS
+        conn = self._conn()
+        try:
+            conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "INSERT INTO auth_sessions (token_hash, username, expires_at) VALUES (?, ?, ?)",
+                (self._hash_token(token), user.username, expires),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        self._sessions = {k: v for k, v in self._sessions.items() if v[1] > now}
+        self._sessions[token] = (user, expires)
         return token
 
     def get_session(self, token: str) -> Optional[User]:
-        entry = self._sessions.get(token)
-        if entry is None:
+        if not isinstance(token, str) or not token:
             return None
-        user, expiry = entry
-        if self._now() >= expiry:
-            self._sessions.pop(token, None)
-            return None
+        digest = self._hash_token(token)
+        now = self._now()
+        conn = self._conn()
+        try:
+            row = conn.execute(
+                "SELECT username, expires_at FROM auth_sessions WHERE token_hash = ?", (digest,)
+            ).fetchone()
+            if not row:
+                self._sessions.pop(token, None)
+                return None
+            expires = float(row["expires_at"])
+            if now >= expires:
+                conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (digest,))
+                conn.commit()
+                self._sessions.pop(token, None)
+                return None
+            user_row = conn.execute(
+                "SELECT * FROM users WHERE username = ?", (row["username"],)
+            ).fetchone()
+            if not user_row or row_disabled(user_row):
+                conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (digest,))
+                conn.commit()
+                self._sessions.pop(token, None)
+                return None
+            user = User(id=user_row["id"], username=user_row["username"], role=user_row["role"],
+                        created_at=user_row["created_at"], disabled=row_disabled(user_row))
+        finally:
+            conn.close()
+        self._sessions[token] = (user, expires)
         return user
 
     def delete_session(self, token: str):
         self._sessions.pop(token, None)
+        if not isinstance(token, str) or not token:
+            return
+        conn = self._conn()
+        try:
+            conn.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (self._hash_token(token),))
+            conn.commit()
+        finally:
+            conn.close()
+
+    def revoked_session_hashes(self, username: str) -> list:
+        conn = self._conn()
+        try:
+            rows = conn.execute(
+                "SELECT token_hash FROM auth_sessions WHERE username = ?", (username,)
+            ).fetchall()
+            return [row["token_hash"] for row in rows]
+        finally:
+            conn.close()
 
     def delete_user_sessions(self, username: str):
-        for token, (user, _) in list(self._sessions.items()):
-            if user.username == username:
-                self._sessions.pop(token, None)
+        conn = self._conn()
+        try:
+            conn.execute("DELETE FROM auth_sessions WHERE username = ?", (username,))
+            conn.commit()
+        finally:
+            conn.close()
+        self._sessions = {k: v for k, v in self._sessions.items() if v[0].username != username}
 
     def close_all_sessions(self):
+        conn = self._conn()
+        try:
+            conn.execute("DELETE FROM auth_sessions")
+            conn.commit()
+        finally:
+            conn.close()
         self._sessions.clear()
 
     def ensure_production_bootstrap(self, username: str, password: str) -> None:
         username, password = validate_bootstrap_credentials(username, password)
         h, salt = hash_password(password)
         conn = self._conn()
+        admin_changed = False
+        disabled_users = []
         try:
-            row = conn.execute("SELECT id FROM users WHERE username=?", (username,)).fetchone()
-            if row:
-                conn.execute(
-                    "UPDATE users SET password_hash=?, salt=?, role='admin', disabled=0 WHERE username=?",
-                    (h, salt, username),
-                )
+            row = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+            if (row and row["role"] == "admin" and not row_disabled(row)
+                    and verify_password(password, row["password_hash"], row["salt"])[0]):
+                admin_changed = False
             else:
-                conn.execute(
-                    "INSERT INTO users (username, password_hash, salt, role, disabled, created_at) "
-                    "VALUES (?, ?, ?, 'admin', 0, ?)",
-                    (username, h, salt, datetime.now(timezone.utc).isoformat()),
-                )
-            conn.commit()
+                admin_changed = True
+                if row:
+                    conn.execute(
+                        "UPDATE users SET password_hash=?, salt=?, role='admin', disabled=0 WHERE username=?",
+                        (h, salt, username),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO users (username, password_hash, salt, role, disabled, created_at) "
+                        "VALUES (?, ?, ?, 'admin', 0, ?)",
+                        (username, h, salt, datetime.now(timezone.utc).isoformat()),
+                    )
+                conn.commit()
+            if admin_changed:
+                conn.execute("DELETE FROM auth_sessions WHERE username=?", (username,))
+                conn.commit()
             rows = conn.execute(
-                "SELECT id, username, password_hash, salt FROM users WHERE username != ?", (username,)
+                "SELECT id, username, password_hash, salt FROM users "
+                "WHERE username != ? AND disabled = 0", (username,)
             ).fetchall()
             for item in rows:
                 if verify_password(item[1], item[2], item[3])[0]:
                     conn.execute("UPDATE users SET disabled=1 WHERE id=?", (item[0],))
-            conn.commit()
+                    conn.execute("DELETE FROM auth_sessions WHERE username=?", (item[1],))
+                    conn.commit()
+                    disabled_users.append(item[1])
         finally:
             conn.close()
-        self.close_all_sessions()
+            revoked = set(disabled_users)
+            if admin_changed:
+                revoked.add(username)
+            if revoked:
+                self._sessions = {k: v for k, v in self._sessions.items()
+                                  if v[0].username not in revoked}
 
 
 # ── singleton ─────────────────────────────────────────────

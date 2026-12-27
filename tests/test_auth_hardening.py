@@ -195,12 +195,34 @@ def test_sqlite_delete_user_revokes_sessions_and_protects_admin(tmp_path):
     assert manager.get_session(admin_token) == admin and manager.get_session(other_token) == other
 
 
+class _FakePgDB:
+    """Shared in-memory auth tables behind fake PG connections."""
+
+    def __init__(self):
+        self.sessions = {}
+        self.users = {}
+
+    def add_user(self, username, *, role="viewer", id=1, created_at="now", disabled=False):
+        row = {
+            "id": id,
+            "username": username,
+            "password_hash": "",
+            "salt": "",
+            "role": role,
+            "created_at": created_at,
+            "disabled": disabled,
+        }
+        self.users[username] = row
+        return row
+
+
 class _FakeCursor:
     def __init__(self, conn, dict_cursor):
         self.conn = conn
         self.dict_cursor = dict_cursor
         self.rowcount = 0
         self._row = None
+        self._rows = []
 
     def __enter__(self):
         return self
@@ -212,22 +234,60 @@ class _FakeCursor:
         self.conn.queries.append((sql, params))
         self.rowcount = 0
         self._row = None
+        self._rows = []
+        db = self.conn.db
+        if sql.startswith("SELECT pg_advisory_lock") or sql.startswith("SELECT pg_advisory_unlock"):
+            return
         if sql.startswith("SELECT * FROM auth_users"):
-            self._row = dict(self.conn.user_row) if self.conn.user_row else None
+            row = db.users.get(params[0]) if params else None
+            if (row is None and self.conn.user_row
+                    and (not params or self.conn.user_row.get("username") == params[0])):
+                row = self.conn.user_row
+            self._row = dict(row) if row else None
         elif sql.startswith("SELECT username FROM auth_users"):
             self._row = self.conn.username_row
         elif sql.startswith("UPDATE auth_users"):
             self.rowcount = 1
         elif sql.startswith("DELETE FROM auth_users"):
             self.rowcount = self.conn.delete_rowcount
+        elif sql.startswith("DELETE FROM auth_sessions WHERE expires_at <= %s"):
+            now = params[0]
+            expired = [h for h, (_, exp) in db.sessions.items() if exp <= now]
+            for h in expired:
+                db.sessions.pop(h, None)
+            self.rowcount = len(expired)
+        elif sql.startswith("INSERT INTO auth_sessions"):
+            db.sessions[params[0]] = (params[1], params[2])
+            self.rowcount = 1
+        elif sql.startswith("SELECT username, expires_at FROM auth_sessions"):
+            row = db.sessions.get(params[0])
+            self._row = {"username": row[0], "expires_at": row[1]} if row else None
+        elif sql.startswith("DELETE FROM auth_sessions WHERE token_hash"):
+            self.rowcount = 1 if db.sessions.pop(params[0], None) is not None else 0
+        elif sql.startswith("SELECT token_hash FROM auth_sessions WHERE username"):
+            self._rows = [(h,) for h, (u, _) in db.sessions.items() if u == params[0]]
+        elif sql.startswith("DELETE FROM auth_sessions WHERE username"):
+            keys = [h for h, (u, _) in db.sessions.items() if u == params[0]]
+            for h in keys:
+                db.sessions.pop(h, None)
+            self.rowcount = len(keys)
+        elif sql.startswith("DELETE FROM auth_sessions"):
+            self.rowcount = len(db.sessions)
+            db.sessions.clear()
 
     def fetchone(self):
         return self._row
 
+    def fetchall(self):
+        return list(self._rows)
+
 
 class _FakeConnection:
-    def __init__(self, *, user_row=None, username_row=None, delete_rowcount=1):
-        self.user_row = user_row
+    def __init__(self, *, user_row=None, username_row=None, delete_rowcount=1, db=None):
+        self.db = db if db is not None else _FakePgDB()
+        self.user_row = dict(user_row) if user_row else None
+        if self.user_row and "username" in self.user_row:
+            self.db.users.setdefault(self.user_row["username"], dict(self.user_row))
         self.username_row = username_row
         self.delete_rowcount = delete_rowcount
         self.queries = []
@@ -245,28 +305,41 @@ class _FakeConnection:
         self.closed = True
 
 
-def _fake_pg_manager(monkeypatch, now=lambda: 1000.0, conn=None):
+def _fake_pg_manager(monkeypatch, now=lambda: 1000.0, conn=None, db=None):
     from database import pg_auth
+    if db is None:
+        db = conn.db if conn is not None else _FakePgDB()
     cfg = SimpleNamespace(host="h", port=5432, database="d", user="u", password="p")
     monkeypatch.setattr(pg_auth, "get_config", lambda: SimpleNamespace(database=cfg))
     monkeypatch.setattr(pg_auth.PgAuthManager, "_ensure_schema", lambda self: None)
     monkeypatch.setattr(pg_auth.PgAuthManager, "_seed_admin", lambda self: None)
+    lock_conn = _FakeConnection(db=db)
+    monkeypatch.setattr(pg_auth.psycopg2, "connect", lambda **kw: lock_conn)
     manager = pg_auth.PgAuthManager(now=now)
-    if conn is not None:
-        monkeypatch.setattr(manager, "_conn", lambda: closing(conn))
+    if conn is None:
+        conn = _FakeConnection(db=db)
+    monkeypatch.setattr(manager, "_conn", lambda: closing(conn))
     return manager
+
+
+def _same_user(loaded, expected):
+    return (loaded is not None and loaded.id == expected.id
+            and loaded.username == expected.username and loaded.role == expected.role)
 
 
 def test_pg_sessions_and_hashes_share_contract(monkeypatch):
     from auth import User
     clock = [2000.0]
-    manager = _fake_pg_manager(monkeypatch, now=lambda: clock[0])
+    db = _FakePgDB()
+    db.add_user("pg-user", id=1, role="viewer", created_at="now")
+    db.add_user("pg-other", id=2, role="viewer", created_at="now")
+    manager = _fake_pg_manager(monkeypatch, now=lambda: clock[0], db=db)
     user = User(1, "pg-user", "viewer", "now")
     other = User(2, "pg-other", "viewer", "now")
     token = manager.create_session(user)
-    assert manager.get_session(token) == user
+    assert _same_user(manager.get_session(token), user)
     clock[0] += SESSION_TTL_SECONDS - 1
-    assert manager.get_session(token) == user
+    assert _same_user(manager.get_session(token), user)
     clock[0] += 1
     assert manager.get_session(token) is None
     token2 = manager.create_session(user)
@@ -274,7 +347,7 @@ def test_pg_sessions_and_hashes_share_contract(monkeypatch):
     other_token = manager.create_session(other)
     manager.delete_user_sessions("pg-user")
     assert manager.get_session(token2) is None and manager.get_session(token2b) is None
-    assert manager.get_session(other_token) == other
+    assert _same_user(manager.get_session(other_token), other)
     token3 = manager.create_session(user)
     manager.delete_session(token3)
     assert manager.get_session(token3) is None
@@ -290,6 +363,7 @@ def test_pg_sessions_and_hashes_share_contract(monkeypatch):
     assert manager.get_session(other_live) is None
     fresh = manager.create_session(other)
     assert stale not in manager._sessions and fresh in manager._sessions
+    assert len(db.sessions) == 1
 
     legacy_salt = "22" * 32
     legacy = legacy_hash("pg-pass", legacy_salt)
@@ -320,16 +394,20 @@ def test_pg_sessions_and_hashes_share_contract(monkeypatch):
 
 def test_pg_change_password_and_delete_user_revoke_sessions(monkeypatch):
     from auth import User
-    manager = _fake_pg_manager(monkeypatch)
+    db = _FakePgDB()
+    db.add_user("victim", id=9, role="viewer", created_at="t")
+    db.add_user("other", id=10, role="viewer", created_at="t")
+    db.add_user("admin", id=1, role="admin", created_at="t")
+    manager = _fake_pg_manager(monkeypatch, db=db)
     victim = User(9, "victim", "viewer", "t")
     other = User(10, "other", "viewer", "t")
     admin = User(1, "admin", "admin", "t")
     token = manager.create_session(victim)
     other_token = manager.create_session(other)
-    conn = _FakeConnection(username_row=("victim",), delete_rowcount=1)
+    conn = _FakeConnection(db=db, username_row=("victim",), delete_rowcount=1)
     manager._conn = lambda: closing(conn)
     manager.change_password(9, "new-pg-pass")
-    assert manager.get_session(token) is None and manager.get_session(other_token) == other
+    assert manager.get_session(token) is None and _same_user(manager.get_session(other_token), other)
     select = next((sql, params) for sql, params in conn.queries if sql.startswith("SELECT username FROM auth_users"))
     assert "%s" in select[0] and select[1] == (9,)
     update = next((sql, params) for sql, params in conn.queries if sql.startswith("UPDATE auth_users"))
@@ -340,10 +418,10 @@ def test_pg_change_password_and_delete_user_revoke_sessions(monkeypatch):
     assert conn.commits == 0
 
     token2 = manager.create_session(victim)
-    conn2 = _FakeConnection(username_row=("victim",), delete_rowcount=1)
+    conn2 = _FakeConnection(db=db, username_row=("victim",), delete_rowcount=1)
     manager._conn = lambda: closing(conn2)
     assert manager.delete_user(9) is True
-    assert manager.get_session(token2) is None and manager.get_session(other_token) == other
+    assert manager.get_session(token2) is None and _same_user(manager.get_session(other_token), other)
     delete_select = next((sql, params) for sql, params in conn2.queries
                          if sql.startswith("SELECT username FROM auth_users"))
     delete_query = next((sql, params) for sql, params in conn2.queries
@@ -354,27 +432,27 @@ def test_pg_change_password_and_delete_user_revoke_sessions(monkeypatch):
     assert conn2.commits == 0
 
     admin_token = manager.create_session(admin)
-    conn3 = _FakeConnection(username_row=None, delete_rowcount=0)
+    conn3 = _FakeConnection(db=db, username_row=None, delete_rowcount=0)
     manager._conn = lambda: closing(conn3)
     assert manager.delete_user(1) is False
-    assert manager.get_session(admin_token) == admin and manager.get_session(other_token) == other
+    assert _same_user(manager.get_session(admin_token), admin) and _same_user(manager.get_session(other_token), other)
     assert not any(sql.startswith("DELETE FROM auth_users") for sql, _ in conn3.queries)
     admin_select = conn3.queries[0]
     assert "%s" in admin_select[0] and "username != 'admin'" in admin_select[0] and admin_select[1] == (1,)
 
-    conn4 = _FakeConnection(username_row=None, delete_rowcount=0)
+    conn4 = _FakeConnection(db=db, username_row=None, delete_rowcount=0)
     manager._conn = lambda: closing(conn4)
     assert manager.delete_user(999) is False
-    assert manager.get_session(other_token) == other and manager.get_session(admin_token) == admin
+    assert _same_user(manager.get_session(other_token), other) and _same_user(manager.get_session(admin_token), admin)
     assert not any(sql.startswith("DELETE FROM auth_users") for sql, _ in conn4.queries)
     missing_select = conn4.queries[0]
     assert "%s" in missing_select[0] and missing_select[1] == (999,)
 
-    conn5 = _FakeConnection(username_row=None)
+    conn5 = _FakeConnection(db=db, username_row=None)
     manager._conn = lambda: closing(conn5)
     with pytest.raises(ValueError, match="User not found"):
         manager.change_password(999, "x")
-    assert manager.get_session(other_token) == other and manager.get_session(admin_token) == admin
+    assert _same_user(manager.get_session(other_token), other) and _same_user(manager.get_session(admin_token), admin)
 
 
 def _login(client, username="admin", password="admin"):

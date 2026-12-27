@@ -1,18 +1,22 @@
 # Operating AutoCure locally
 
-Use one application process on a trusted machine. Keep the listener on
-loopback for the trusted-local profile. Development accounts and permissive
-local API access make trusted-local unsuitable for a shared or public service.
-Production profile requires explicit bootstrap credentials, explicit
-`AUTOCURE_TOKEN_KEY`, and loopback (or `AUTOCURE_BIND_NON_LOOPBACK=1`), disables
-public signup and automatic viewer creation, enforces authenticated/ownership
-scoped routes, admin-only viewer provisioning and dashboard WebSockets, CSRF
-double-submit protection, explicit CORS origins, Secure host-only cookies and
-encrypted token storage, bounded requests/uploads/ZIPs/logs/WebSockets and
-fail-closed rate limiting. Distributed operation (H5) remains deferred; do not
-expose production publicly until that separately reviewed phase is complete. Treat backups, logs, reports, error
-payloads and source as private. Keep access to their directories restricted to
-the operator.
+Use one application worker on a trusted machine by default, or `AUTOCURE_WORKERS`
+1..32 only with PostgreSQL and authenticated Redis (see H5 operations below).
+Keep the listener on loopback for the trusted-local profile. Development
+accounts and permissive local API access make trusted-local unsuitable for a
+shared or public service. Production profile requires explicit bootstrap
+credentials, explicit `AUTOCURE_TOKEN_KEY`, and loopback (or
+`AUTOCURE_BIND_NON_LOOPBACK=1`), disables public signup and automatic viewer
+creation, enforces authenticated/ownership scoped routes, admin-only viewer
+provisioning and dashboard WebSockets, CSRF double-submit protection, explicit
+CORS origins, Secure host-only cookies, encrypted token storage, bounded
+requests/uploads/ZIPs/logs/WebSockets, fail-closed rate limiting, persistent
+DB-backed auth sessions, the Redis event bridge and distributed publication
+lock. H5 adds explicit multi-worker guards and per-worker limits; there is
+still no hosted production-readiness claim, durable job queue/outbox or
+cross-worker registration sync. Treat backups, logs, reports, error payloads
+and source as private. Keep access to their directories restricted to the
+operator.
 
 ## Production access-control operations (H2b)
 
@@ -36,8 +40,9 @@ the operator.
   WebSocket sessions close on logout and login rotation. The service
   ingestion WebSocket `/ws/logs/{user_id}` still has no session auth and must
   stay on a trusted service network; `GET /logout` can be forced cross-site
-  but only clears the session. Distributed sessions/Redis/multi-worker
-  operation remains H5.
+  but only clears the session in this process; H5 persists sessions in the auth
+  database and bridges dashboard revocation events across workers using token
+  hashes when authenticated Redis is healthy.
 
 ## H4 limits, webhooks and container operations
 
@@ -60,8 +65,49 @@ the operator.
   read-only rootfs, cap-drop ALL, no-new-privileges, `/tmp` tmpfs and resource
   limits. For bind mounts, make directories writable by UID 10001 with
   `chown -R 10001:10001 data logs repos reports temp`. Compose remains
-  trusted-local, not production; multi-worker/authenticated distributed Redis
-  pub/sub operation is H5.
+  trusted-local, not production, and sets `AUTOCURE_WORKERS=1` by default;
+  multi-worker operation requires the H5 PostgreSQL + authenticated Redis guard
+  below.
+
+## H5 persistent sessions, event bridge and multi-worker operations
+
+- Persistent auth sessions: SQLite `auth.db` / PostgreSQL `auth_sessions` store
+  only SHA-256 token hashes (`expires_at` absolute 8-hour TTL). Restarts and
+  workers share sessions; raw tokens remain only in cookies. Login/signup
+  rotation, logout, password change, user deletion and bootstrap-revoked admin/
+  legacy users invalidate only affected sessions. Bootstrap serializes with
+  `autocure_bootstrap` advisory lock on PG; schema/seed startup uses a separate
+  `autocure_auth_schema` advisory lock. Keep `auth.db` or the PostgreSQL
+  `auth_users`/`auth_sessions` tables in backups; rolling back to pre-H5 code
+  ignores `auth_sessions` and forces dashboard users to log in again under the
+  old session handling, so back up and clear stale rows only after confirming
+  rollback.
+- Multi-worker requirements: default is `AUTOCURE_WORKERS=1`. Values must be
+  digits 1..32. `workers > 1` requires `DB_TYPE=postgres`, non-empty
+  `REDIS_PASSWORD` after trimming, and `UVICORN_RELOAD` false; startup fails
+  closed if Redis initialization/authentication fails (do not bypass with
+  reload). Compose sets `AUTOCURE_WORKERS=1`; Compose remains trusted-local.
+- Event bridge and locks: with authenticated Redis connected, each worker runs
+  one `autocure:events` subscriber (origin skipped, malformed/unknown events
+  ignored with bounded warnings, retries 0.2..5s, shutdown cancels/awaits before
+  Redis close). Deployments need working pub/sub and stable Redis connectivity;
+  Redis loss disables cross-worker dashboard/log/service/revocation delivery
+  (single-worker still degrades gracefully; multi-worker startup fails closed).
+  Publication locks use `autocure:publish:<report_id>` with 300-second TTL and
+  100-second renewal; a held lock returns 409, multi-worker Redis lock errors
+  return 503 `Publication lock unavailable`, and single-worker Redis lock errors
+  log a bounded warning and use only the local claim. Delete/apply revalidate
+  under the lock and release on failure/cancellation.
+- Explicit per-worker limits (no cross-worker registration sync): registrations,
+  owners, `user_repos`, active service connections/status and repository
+  checkouts are process-local snapshots loaded at startup. Job/update/apply
+  routes require the accepting worker to hold the registration: use sticky
+  routing or restart all workers after registration changes. Do not point
+  multiple workers at one checkout for writes; checkouts are per-worker/local.
+  Periodic pull runs per worker unless `GIT_PULL_INTERVAL=0`. Active status is
+  per-worker. Dashboard/list publishing flags consult local state plus the Redis
+  lock. There is no durable crash-recoverable job queue/outbox or Redis cluster
+  support; inspect/retry interrupted publications manually as below.
 
 ## Runtime profile and H2a bootstrap operations
 
@@ -73,8 +119,10 @@ the operator.
   remains a trusted-local deployment, not production.
 - Production requires `AUTOCURE_BOOTSTRAP_ADMIN_USERNAME` (default `admin`) and
   `AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD` (12–256, different from username). Each
-  start creates/rotates that admin, clears sessions and disables other accounts
-  whose password equals their username; startup errors print only
+  start creates/rotates that admin, disables other enabled accounts whose
+  password equals their username, and (H5) revokes sessions only for the changed
+  admin and newly disabled legacy usernames; an idempotent no-op restart keeps
+  live sessions. Startup errors print only
   `AutoCure configuration error:` or `AutoCure bootstrap error: <ClassName>` and
   never serve a listener.
 - Keep the bootstrap username stable or manually remove/disable the old admin
@@ -151,14 +199,19 @@ the operator.
 | Observation | Action |
 | --- | --- |
 | Quickstart or application startup fails | Check the selected interpreter, dependencies, free disk space, private directory permissions and occupied port. For PostgreSQL verify the original database, credentials and connectivity before restarting. A new empty database can hide missing data. |
-| Redis is unavailable | The native app runs with cache misses and enforces rate limits through the fail-closed local sliding-window limiter (never fail-open). Pause senders if distributed buffering/counters matter. Restore the intended instance and verify fresh writes. Previous in-memory logs/counters may be lost; local limiter state resets on restart. Compose requires healthy password-protected Redis and PostgreSQL for startup. |
+| Redis is unavailable | Single-worker apps run with cache misses, no event bridge and rate limits through the fail-closed local sliding-window limiter (never fail-open); publication logs a bounded warning and uses only the local claim. Multi-worker startup (`AUTOCURE_WORKERS>1`) fails closed because PostgreSQL + authenticated Redis are required; publication lock errors return 503 `Publication lock unavailable`. Pause senders if distributed buffering/counters/realtime delivery matters. Restore the intended authenticated instance and verify fresh writes. Previous in-memory logs/counters and queued distributed events may be lost; local limiter state resets on restart. Compose requires healthy password-protected Redis and PostgreSQL for startup. |
 | A report is missing or its HTML cannot open | Check the database selection, absolute `file_path`, mounts, access and matching backup. Avoid deleting or recreating rows during diagnosis. |
 | A proposal or notification is missing | Check the selected provider, unavailable or low-confidence result, notification settings, saved report and `email_sent`. A successful report save does not guarantee delivery. Do not disable TLS or repeatedly resubmit errors. |
 | A service is detached after restart | Compare the saved registration and base branch to the actual checkout and original remote. Preserve local edits. Never point an old proposal at a replacement repository. |
 
-Connections, log buffers, active jobs and publication reservations are local
-to one process. Reconnect clients after a restart. Check for lost work before
-resubmitting. There is no durable job queue or automatic delivery guarantee.
+`auth_sessions` rows survive restart/workers, while service connections, log
+buffers, registrations/owners/checkouts, active jobs and active status remain
+per-worker local state. Publication reservations use the Redis lock across
+workers when available (single-worker falls back to the local claim on Redis
+errors; multi-worker returns 503 on lock errors). Reconnect clients and check
+which worker holds a registration after a restart. Check for lost work before
+resubmitting. There is no durable job queue/outbox or automatic delivery
+guarantee.
 
 ## Authentication data and H1 upgrade rollback
 
@@ -169,14 +222,20 @@ SQLite `auth.db` or PostgreSQL `auth_users`. Old pre-H1 code cannot verify the
 new formatted hashes, so downgrading code requires restoring that backup; there
 is no in-place downgrade path.
 
-Sessions are in process memory and expire after eight hours; restart logs out
-all sessions (persistent distributed sessions are H5). Successful login/signup
-invalidates previous sessions for that account; logout, password change and
-user deletion invalidate affected sessions. H4 adds login and endpoint rate
-limiting (local fail-closed fallback when Redis is unavailable) and H2b adds
-production API access controls; trusted-local keeps permissive API access and
-token encryption is H3. Login still has a higher PBKDF2 CPU cost (600,000
-iterations); H4 login throttling bounds attempts per client IP.
+Sessions are persisted as SHA-256 token hashes in SQLite/PostgreSQL
+`auth_sessions` rows and expire after eight hours, shared by restarts and
+workers; raw tokens remain only in cookies. Successful login/signup invalidates
+previous sessions for that account; logout, password change, user deletion and
+H5 scoped bootstrap changes invalidate only affected usernames/session rows.
+Rolling back to pre-H5 code ignores `auth_sessions` and logs dashboard users out
+once (old in-memory sessions cannot see DB rows); back up `auth_users` and
+`auth_sessions` first and delete stale rows only after confirming rollback. H4
+adds login and endpoint rate limiting (local fail-closed fallback when Redis is
+unavailable) and H2b adds production API access controls; trusted-local keeps
+permissive API access and token encryption is H3. Login still has a higher
+PBKDF2 CPU cost (600,000 iterations); H4 login throttling bounds attempts per
+client IP. H5 adds the Redis event bridge and publication lock; multi-worker
+requirements and per-worker limits are documented above.
 
 ## Offline backup and restore
 

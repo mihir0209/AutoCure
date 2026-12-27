@@ -47,6 +47,10 @@ from request_limits import (
     BodyLimitMiddleware, RequestLimitError, ZipLimits, truncate_text,
     validate_webhook_signature,
 )
+from distributed import (
+    EVENTS_CHANNEL, PUBLISH_LOCK_PREFIX, acquire_lock, lock_exists,
+    publish_event, release_lock, renew_lock, worker_origin,
+)
 
 try:
     from config import load_config, get_config, validate_profile_settings
@@ -74,6 +78,21 @@ config.profile = runtime.profile
 config.server.host = runtime.host
 PROFILE = runtime.profile
 COOKIE_SECURE = config.cookie_secure
+WORKER_ORIGIN = worker_origin()
+
+
+def _token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def _active_redis():
+    try:
+        from database.redis_service import redis_service
+        if redis_service._initialized and redis_service.redis is not None:
+            return redis_service.redis
+    except Exception:
+        pass
+    return None
 
 try:
     _auth = get_auth_manager(profile=runtime.profile)
@@ -148,8 +167,16 @@ class ConnectionManager:
         logger.info(f"✗ WebSocket disconnected: user={user_id}")
         return True
         
-    async def send_message(self, user_id: str, message: WebSocketMessage):
-        """Send a message to a specific user's service."""
+    def _publish(self, kind: str, payload: dict):
+        redis = _active_redis()
+        if redis is None:
+            return
+        try:
+            self.schedule(publish_event(redis, WORKER_ORIGIN, kind, payload))
+        except RuntimeError:
+            pass
+
+    async def _send_message_local(self, user_id: str, message: WebSocketMessage):
         websocket = self.websockets.get(user_id)
         if websocket is not None:
             try:
@@ -157,6 +184,12 @@ class ConnectionManager:
             except Exception as e:
                 logger.debug(f"Could not send WebSocket message to user {user_id}: {e}")
                 self.disconnect(user_id, websocket)
+
+    async def send_message(self, user_id: str, message: WebSocketMessage):
+        """Send a message to a specific user's service locally and across workers."""
+        await self._send_message_local(user_id, message)
+        self._publish("service_message", {"user_id": user_id,
+                                          "message": message.model_dump(mode='json')})
             
     async def broadcast(self, message: WebSocketMessage):
         """Broadcast a message to all connected services."""
@@ -173,7 +206,7 @@ class ConnectionManager:
         if username:
             self.dashboard_users[ws] = username
         if token:
-            self.dashboard_tokens[ws] = token
+            self.dashboard_tokens[ws] = _token_hash(token)
 
     def remove_dashboard(self, ws: WebSocket):
         if ws in self.dashboard_sockets:
@@ -190,27 +223,43 @@ class ConnectionManager:
                     pass
                 self.remove_dashboard(ws)
 
-    async def close_dashboard_for_token(self, token: str):
+    async def close_dashboard_for_token_hashes(self, hashes):
+        wanted = {h for h in (hashes or []) if isinstance(h, str)}
+        if not wanted:
+            return
         for ws in list(self.dashboard_sockets):
-            if self.dashboard_tokens.get(ws) == token:
+            if self.dashboard_tokens.get(ws) in wanted:
                 try:
                     await ws.close(code=1008)
                 except Exception:
                     pass
                 self.remove_dashboard(ws)
 
-    async def broadcast_dashboard(self, data: dict):
-        """Send a bounded event to all dashboard UI watchers."""
+    async def close_dashboard_for_token(self, token: str):
+        if isinstance(token, str) and token:
+            await self.close_dashboard_for_token_hashes({_token_hash(token)})
+
+    def _bound_dashboard_data(self, data: dict) -> dict:
         serialized = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
         if len(serialized) > config.max_ws_message_bytes:
-            data = {"type": "event_truncated", "timestamp": datetime.now(timezone.utc).isoformat()}
+            return {"type": "event_truncated", "timestamp": datetime.now(timezone.utc).isoformat()}
+        return data
+
+    async def _broadcast_dashboard_local(self, data: dict):
+        data = self._bound_dashboard_data(data)
         for ws in list(self.dashboard_sockets):
             try:
                 await ws.send_json(data)
             except Exception:
                 self.remove_dashboard(ws)
 
-    def add_log(self, user_id: str, log_entry: LogEntry):
+    async def broadcast_dashboard(self, data: dict):
+        """Send a bounded event to local dashboard sockets and other workers."""
+        data = self._bound_dashboard_data(data)
+        await self._broadcast_dashboard_local(data)
+        self._publish("dashboard", data)
+
+    def add_log(self, user_id: str, log_entry: LogEntry, *, publish: bool = True):
         """Add a bounded log entry to the user's buffer (UTF-8 byte limits)."""
         limit = config.max_log_message_bytes
         entry_limit = config.max_ws_message_bytes
@@ -270,7 +319,9 @@ class ConnectionManager:
             self._has_errors[user_id] = any(entry.level.upper() in ('ERROR', 'FATAL', 'CRITICAL')
                                             for entry in self.log_buffers[user_id])
 
-        # Persist to Redis (fire-and-forget)
+        # Persist/publish to Redis (fire-and-forget) only for local ingress events.
+        if not publish:
+            return
         try:
             entry_dict = {
                 "level": log_entry.level,
@@ -280,8 +331,9 @@ class ConnectionManager:
             }
             self.schedule(self._redis_buffer(user_id, entry_dict))
         except RuntimeError:
-            # Synchronous callers only have the in-memory buffer.
-            return
+            pass
+        self._publish("log", {"user_id": truncate_text(user_id, 128),
+                              "entry": log_entry.model_dump(mode="json")})
 
     async def _redis_buffer(self, user_id: str, entry: dict):
         from utils.cache import buffer_log
@@ -782,6 +834,95 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
         ))
 
 
+async def _apply_remote_event(kind: str, payload) -> None:
+    if kind == "dashboard":
+        if isinstance(payload, dict):
+            await manager._broadcast_dashboard_local(payload)
+        return
+    if not isinstance(payload, dict):
+        logger.warning("Distributed event payload ignored: %s", type(payload).__name__)
+        return
+    if kind == "log":
+        user_id = payload.get("user_id")
+        entry = payload.get("entry")
+        if not isinstance(user_id, str) or not isinstance(entry, dict):
+            logger.warning("Distributed log event ignored: invalid payload")
+            return
+        try:
+            log_entry = LogEntry.model_validate(entry)
+        except Exception:
+            logger.warning("Distributed log event ignored: invalid entry")
+            return
+        manager.add_log(user_id, log_entry, publish=False)
+    elif kind == "service_message":
+        user_id = payload.get("user_id")
+        message = payload.get("message")
+        if not isinstance(user_id, str) or not isinstance(message, dict):
+            return
+        try:
+            parsed = WebSocketMessage.model_validate(message)
+        except Exception:
+            return
+        await manager._send_message_local(user_id, parsed)
+    elif kind == "close_dashboard_tokens":
+        hashes = payload.get("token_hashes")
+        if isinstance(hashes, list) and all(isinstance(h, str) for h in hashes):
+            await manager.close_dashboard_for_token_hashes(hashes)
+    else:
+        logger.warning("Unknown distributed event ignored: %s", truncate_text(kind, 64))
+
+
+async def _event_subscriber():
+    backoff = 0.2
+    while True:
+        pubsub = None
+        try:
+            redis = _active_redis()
+            if redis is None:
+                raise RuntimeError("Redis unavailable")
+            pubsub = redis.pubsub(ignore_subscribe_messages=True)
+            await pubsub.subscribe(EVENTS_CHANNEL)
+            backoff = 0.2
+            while True:
+                message = await pubsub.get_message(timeout=1.0)
+                if not message:
+                    continue
+                if message.get("type") != "message":
+                    continue
+                raw = message.get("data")
+                try:
+                    text = raw if isinstance(raw, str) else raw.decode("utf-8")
+                    obj = json.loads(text)
+                except Exception:
+                    logger.warning("Malformed distributed event ignored")
+                    continue
+                if (not isinstance(obj, dict) or not isinstance(obj.get("origin"), str)
+                        or not isinstance(obj.get("kind"), str) or "payload" not in obj):
+                    logger.warning("Malformed distributed envelope ignored")
+                    continue
+                if obj["origin"] == WORKER_ORIGIN:
+                    continue
+                try:
+                    await _apply_remote_event(obj["kind"], obj["payload"])
+                except Exception as exc:
+                    logger.warning("Distributed event handling failed: %s", type(exc).__name__)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Distributed event subscriber error: %s", type(exc).__name__)
+        finally:
+            if pubsub is not None:
+                try:
+                    if hasattr(pubsub, "aclose"):
+                        await pubsub.aclose()
+                    else:
+                        await pubsub.close()
+                except Exception:
+                    pass
+        await asyncio.sleep(backoff)
+        backoff = min(5.0, backoff * 2)
+
+
 # ============================================================================
 # Application Lifecycle
 # ============================================================================
@@ -841,13 +982,24 @@ async def lifespan(app: FastAPI):
     logger.info(f"  Report store: {config.database.type} ({_store.count()} reports)")
 
     # Initialize Redis cache (graceful — app works without it)
+    redis_service = None
     try:
         from database.redis_service import redis_service
-        await asyncio.wait_for(redis_service.initialize(), timeout=2)
+        await asyncio.wait_for(redis_service.initialize(),
+                               timeout=5 if config.workers > 1 else 2)
         if redis_service._initialized:
             logger.info("  Redis cache: connected")
     except Exception as e:
-        logger.warning(f"  Redis cache: unavailable ({e}) — running without cache")
+        if config.workers > 1:
+            raise RuntimeError("Multi-worker startup requires authenticated Redis") from None
+        logger.warning(f"  Redis cache: unavailable ({type(e).__name__}) - running without cache")
+    if config.workers > 1 and not (
+            redis_service is not None and redis_service._initialized
+            and redis_service.redis is not None):
+        raise RuntimeError("Multi-worker startup requires authenticated Redis")
+    event_task = None
+    if redis_service is not None and redis_service._initialized and redis_service.redis is not None:
+        event_task = asyncio.create_task(_event_subscriber())
 
     # Load persisted registrations and re-attach repos
     _load_registrations()
@@ -926,6 +1078,8 @@ async def lifespan(app: FastAPI):
         tasks = [flush_task, log_broadcast_task, *manager.tasks]
         if pull_task:
             tasks.append(pull_task)
+        if event_task:
+            tasks.append(event_task)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -945,7 +1099,7 @@ async def lifespan(app: FastAPI):
             from database.redis_service import redis_service
             await redis_service.close()
         except Exception as exc:
-            logger.warning('Redis shutdown failed: %s', exc)
+            logger.warning('Redis shutdown failed: %s', type(exc).__name__)
 
     # Cleanup
     logger.info("═" * 60)
@@ -1150,6 +1304,11 @@ def _clear_session_cookie(response) -> None:
     )
 
 
+def _publish_revoked(hashes):
+    if hashes:
+        manager._publish("close_dashboard_tokens", {"token_hashes": list(hashes)})
+
+
 def _client_ip(request) -> str:
     client = getattr(request, "client", None)
     host = getattr(client, "host", None) if client is not None else None
@@ -1189,8 +1348,11 @@ async def page_login_submit(request: Request, username: str = Form(...), passwor
     user = _auth.verify_user(username, password)
     if not user:
         return _render_template("login.html", {"request": request, "error": "Invalid username or password"})
+    revoked = _auth.revoked_session_hashes(user.username)
     _auth.delete_user_sessions(user.username)
     await manager.close_dashboard_for(user.username)
+    await manager.close_dashboard_for_token_hashes(revoked)
+    _publish_revoked(revoked)
     token = _auth.create_session(user)
     resp = RedirectResponse("/", status_code=302)
     _set_session_cookie(resp, token)
@@ -1201,8 +1363,10 @@ async def page_login_submit(request: Request, username: str = Form(...), passwor
 async def page_logout(request: Request):
     token = request.cookies.get("session_token")
     if token:
+        token_hash = _token_hash(token)
         _auth.delete_session(token)
-        await manager.close_dashboard_for_token(token)
+        await manager.close_dashboard_for_token_hashes({token_hash})
+        _publish_revoked([token_hash])
     resp = RedirectResponse("/login", status_code=302)
     _clear_session_cookie(resp)
     return resp
@@ -1238,8 +1402,11 @@ async def page_signup_submit(request: Request, username: str = Form(...), passwo
     user = _auth.verify_user(username, password)
     if not user:
         return _render_template("signup.html", {"request": request, "error": "Account created but login failed"})
+    revoked = _auth.revoked_session_hashes(user.username)
     _auth.delete_user_sessions(user.username)
     await manager.close_dashboard_for(user.username)
+    await manager.close_dashboard_for_token_hashes(revoked)
+    _publish_revoked(revoked)
     token = _auth.create_session(user)
     resp = RedirectResponse("/", status_code=302)
     _set_session_cookie(resp, token)
@@ -1972,12 +2139,87 @@ async def trigger_analysis(user_id: str, request: Request, background_tasks: Bac
 # REST API Endpoints - Apply Fix Proposals
 # ============================================================================
 
+_PUBLISH_LOCK_TTL = 300
+_PUBLISH_RENEW_SECONDS = 100
+
+
+def _publish_lock_key(report_id: str) -> str:
+    return f"{PUBLISH_LOCK_PREFIX}{report_id}"
+
+
+async def _report_publishing(report_id: str) -> bool:
+    if report_id in _publishing_reports:
+        return True
+    redis = _active_redis()
+    if redis is None:
+        return False
+    return await lock_exists(redis, _publish_lock_key(report_id))
+
+
+async def _acquire_publication_lock(report_id: str, *, conflict_detail: str):
+    """Acquire the distributed publication lock; returns the held Redis client or None.
+
+    None means no distributed lock is held (Redis unavailable or single-worker
+    Redis error fallback to the local claim only). Raises HTTP 409 when another
+    worker holds the lock, and HTTP 503 for multi-worker Redis errors.
+    """
+    redis = _active_redis()
+    if redis is None:
+        return None
+    key = _publish_lock_key(report_id)
+    try:
+        acquired = await acquire_lock(redis, key, WORKER_ORIGIN, ttl=_PUBLISH_LOCK_TTL)
+    except Exception as exc:
+        if config.workers > 1:
+            raise HTTPException(status_code=503, detail="Publication lock unavailable") from None
+        logger.warning("Publication lock unavailable; using local claim only (%s)",
+                       type(exc).__name__)
+        return None
+    if not acquired:
+        raise HTTPException(status_code=409, detail=conflict_detail)
+    return redis
+
+
+def _start_lock_renewal(redis, report_id: str):
+    if redis is None:
+        return None
+    key = _publish_lock_key(report_id)
+
+    async def _renew_loop():
+        while True:
+            await asyncio.sleep(_PUBLISH_RENEW_SECONDS)
+            if not await renew_lock(redis, key, WORKER_ORIGIN, ttl=_PUBLISH_LOCK_TTL):
+                return
+
+    return asyncio.create_task(_renew_loop())
+
+
+async def _cancel_lock_renewal(task):
+    if task is None:
+        return
+    if not task.done():
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+
+async def _release_publication_lock(redis, report_id: str):
+    if redis is None or not report_id:
+        return
+    await release_lock(redis, _publish_lock_key(report_id), WORKER_ORIGIN)
+
+
 class _PublicationResponse(JSONResponse):
     """Hold a report through both response delivery and its background job."""
 
-    def __init__(self, content: dict, report_id: Optional[str], background: BackgroundTasks):
+    def __init__(self, content: dict, report_id: Optional[str], background: BackgroundTasks,
+                 *, lock_redis=None, renewal_task=None):
         super().__init__(content, background=background)
         self.report_id = report_id
+        self.lock_redis = lock_redis
+        self.renewal_task = renewal_task
         # The endpoint has not yielded since checking the report and its status.
         if report_id:
             _publishing_reports.add(report_id)
@@ -1986,9 +2228,14 @@ class _PublicationResponse(JSONResponse):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            # A failed send skips Starlette's background tasks entirely.
-            if self.report_id:
-                _publishing_reports.discard(self.report_id)
+            try:
+                await _cancel_lock_renewal(self.renewal_task)
+                if self.report_id:
+                    await _release_publication_lock(self.lock_redis, self.report_id)
+            finally:
+                # A failed send skips Starlette's background tasks entirely.
+                if self.report_id:
+                    _publishing_reports.discard(self.report_id)
 
 
 @_jobs.post("/api/v1/repo/{user_id}/apply-fix")
@@ -2054,96 +2301,136 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
     branch_name = body.get("branch_name", "") or f"autocure/fix-{report_id or ts}"
     if not isinstance(branch_name, str) or branch_name == registration.base_branch:
         raise HTTPException(status_code=400, detail='A new review branch is required')
+    try:
+        branch_name.encode("utf-8")
+    except UnicodeEncodeError:
+        raise HTTPException(status_code=400, detail='A new review branch is required') from None
     commit_message = body.get("commit_message", "") or f"AutoCure: Apply {len(fixes)} fix(es)\n\nAutomatically generated by the Self-Healing System."
     if not isinstance(commit_message, str):
         raise HTTPException(status_code=400, detail='Expected a text commit message')
 
-    github_service = get_github_service()
+    lock_redis = None
+    renewal_task = None
+    claimed = False
+    if report_id is not None:
+        lock_redis = await _acquire_publication_lock(
+            report_id, conflict_detail='This report is already being published')
+    try:
+        if report_id is not None:
+            if report_id in _publishing_reports:
+                raise HTTPException(status_code=409, detail='This report is already being published')
+            record = get_report_store().get(report_id)
+            if not record or record.user_id != user_id or record.report_type != 'analysis':
+                raise HTTPException(status_code=404, detail='Analysis report not found for this service')
+            if record.fix_status == 'pushed':
+                raise HTTPException(status_code=409, detail='This report already has a review branch')
+            blocker = _publication_blocker(record)
+            if blocker:
+                raise HTTPException(status_code=409, detail=blocker)
+            fixes = _stored_proposals(record)
+            if not isinstance(fixes, list) or not fixes:
+                raise HTTPException(status_code=400, detail="No fixes provided. Expected 'fixes' array.")
+            if any(not isinstance(fix, dict) or any(not isinstance(fix.get(key), str) or not fix[key].strip()
+                   for key in ('target_file', 'original_code', 'suggested_code')) for fix in fixes):
+                raise HTTPException(status_code=400, detail='Each fix requires a file, original code and suggested code')
+            _publishing_reports.add(report_id)
+            claimed = True
+            renewal_task = _start_lock_renewal(lock_redis, report_id)
 
-    def record_status(status, branch_url='', compare_url=''):
-        if report_id:
+        github_service = get_github_service()
+
+        def record_status(status, branch_url='', compare_url=''):
+            if report_id:
+                try:
+                    get_report_store().update_branch_info(report_id, branch_name, branch_url, compare_url, status)
+                except Exception:
+                    logger.exception('Could not record branch status for report %s', report_id)
+
+        async def _apply_and_push():
             try:
-                get_report_store().update_branch_info(report_id, branch_name, branch_url, compare_url, status)
+                base_branch = registration.base_branch or "main"
+                try:
+                    if user_registrations.get(user_id) is not registration or user_id not in user_repos:
+                        raise RuntimeError('Registration changed before publication')
+                    commit_sha = await github_service.publish_fixes(user_id, base_branch, branch_name, fixes,
+                                                                    commit_message, token)
+                except Exception:
+                    logger.exception('Review publication failed for %s', user_id)
+                    commit_sha = None
+                applied = len({fix['target_file'] for fix in fixes})
+                if commit_sha:
+                    repo = _normalize_repo_url(registration.repo_url)
+                    branch_url = compare_url = ''
+                    if re.fullmatch(r'github\.com/[\w.-]+/[\w.-]+', repo):
+                        branch_url = f"https://{repo}/tree/{quote(branch_name)}"
+                        compare_url = f"https://{repo}/compare/{quote(base_branch)}...{quote(branch_name)}"
+
+                    record_status('pushed', branch_url, compare_url)
+                    logger.info('Review branch pushed for %s: %s', user_id, branch_url or branch_name)
+                    await manager.broadcast_dashboard({
+                        "type": "fix",
+                        "report_id": report_id,
+                        "fix_status": "pushed",
+                        "message": f"[{user_id}] Fix pushed: {branch_name} ({applied} file(s) modified)",
+                        "user_id": user_id,
+                        "branch_url": branch_url,
+                        "compare_url": compare_url,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    })
+
+                    # Send email notification about the fix branch
+                    cfg = get_config()
+                    to_email = registration.notification_email or registration.email or cfg.email.admin_email
+                    if cfg.email.enable_notifications and to_email:
+                        email_service = get_email_service()
+                        links = (f'<p><a href="{compare_url}">Review changes and create PR</a></p>'
+                                 f'<p><a href="{branch_url}">View branch</a></p>') if compare_url else ''
+                        try:
+                            await email_service.send_generic_email(
+                                to_email=to_email,
+                                subject=f"AutoCure review branch published: {branch_name}",
+                                html_body=f"""
+                                <h2>AutoCure review branch published</h2>
+                                <p>Your requested changes are ready for review.</p>
+                                <ul>
+                                    <li><strong>Branch:</strong> {escape(branch_name)}</li>
+                                    <li><strong>Commit:</strong> {commit_sha[:8]}</li>
+                                    <li><strong>Files Modified:</strong> {applied}</li>
+                                </ul>
+                                {links}
+                                """,
+                            )
+                        except Exception as e:
+                            logger.warning("Fix notification failed: %s", type(e).__name__)
+                else:
+                    record_status('failed')
+                    logger.error(f"Push failed for {user_id} branch {branch_name}")
+                    await manager.broadcast_dashboard({
+                        "type": "fix",
+                        "report_id": report_id,
+                        "fix_status": "failed",
+                        "message": f"[{user_id}] Fix commit/push failed for {branch_name}",
+                        "user_id": user_id,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    })
             except Exception:
-                logger.exception('Could not record branch status for report %s', report_id)
+                logger.exception('Apply-fix pipeline failed for %s', user_id)
+            finally:
+                await _release_publication_lock(lock_redis, report_id)
 
-    async def _apply_and_push():
-        try:
-            base_branch = registration.base_branch or "main"
-            try:
-                if user_registrations.get(user_id) is not registration or user_id not in user_repos:
-                    raise RuntimeError('Registration changed before publication')
-                commit_sha = await github_service.publish_fixes(user_id, base_branch, branch_name, fixes,
-                                                                commit_message, token)
-            except Exception:
-                logger.exception('Review publication failed for %s', user_id)
-                commit_sha = None
-            applied = len({fix['target_file'] for fix in fixes})
-            if commit_sha:
-                repo = _normalize_repo_url(registration.repo_url)
-                branch_url = compare_url = ''
-                if re.fullmatch(r'github\.com/[\w.-]+/[\w.-]+', repo):
-                    branch_url = f"https://{repo}/tree/{quote(branch_name)}"
-                    compare_url = f"https://{repo}/compare/{quote(base_branch)}...{quote(branch_name)}"
-
-                record_status('pushed', branch_url, compare_url)
-                logger.info('Review branch pushed for %s: %s', user_id, branch_url or branch_name)
-                await manager.broadcast_dashboard({
-                    "type": "fix",
-                    "report_id": report_id,
-                    "fix_status": "pushed",
-                    "message": f"[{user_id}] Fix pushed: {branch_name} ({applied} file(s) modified)",
-                    "user_id": user_id,
-                    "branch_url": branch_url,
-                    "compare_url": compare_url,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                })
-
-                # Send email notification about the fix branch
-                cfg = get_config()
-                to_email = registration.notification_email or registration.email or cfg.email.admin_email
-                if cfg.email.enable_notifications and to_email:
-                    email_service = get_email_service()
-                    links = (f'<p><a href="{compare_url}">Review changes and create PR</a></p>'
-                             f'<p><a href="{branch_url}">View branch</a></p>') if compare_url else ''
-                    try:
-                        await email_service.send_generic_email(
-                            to_email=to_email,
-                            subject=f"AutoCure review branch published: {branch_name}",
-                            html_body=f"""
-                            <h2>AutoCure review branch published</h2>
-                            <p>Your requested changes are ready for review.</p>
-                            <ul>
-                                <li><strong>Branch:</strong> {escape(branch_name)}</li>
-                                <li><strong>Commit:</strong> {commit_sha[:8]}</li>
-                                <li><strong>Files Modified:</strong> {applied}</li>
-                            </ul>
-                            {links}
-                            """,
-                        )
-                    except Exception as e:
-                        logger.warning("Fix notification failed: %s", type(e).__name__)
-            else:
-                record_status('failed')
-                logger.error(f"Push failed for {user_id} branch {branch_name}")
-                await manager.broadcast_dashboard({
-                    "type": "fix",
-                    "report_id": report_id,
-                    "fix_status": "failed",
-                    "message": f"[{user_id}] Fix commit/push failed for {branch_name}",
-                    "user_id": user_id,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                })
-        except Exception:
-            logger.exception('Apply-fix pipeline failed for %s', user_id)
-
-    background_tasks.add_task(_apply_and_push)
-    return _PublicationResponse({
-        "status": "queued",
-        "message": f"Applying {len(fixes)} fix(es) to branch '{branch_name}'",
-        "branch_name": branch_name,
-        "fixes_count": len(fixes),
-    }, report_id, background_tasks)
+        background_tasks.add_task(_apply_and_push)
+        return _PublicationResponse({
+            "status": "queued",
+            "message": f"Applying {len(fixes)} fix(es) to branch '{branch_name}'",
+            "branch_name": branch_name,
+            "fixes_count": len(fixes),
+        }, report_id, background_tasks, lock_redis=lock_redis, renewal_task=renewal_task)
+    except BaseException:
+        await _cancel_lock_renewal(renewal_task)
+        await _release_publication_lock(lock_redis, report_id)
+        if claimed:
+            _publishing_reports.discard(report_id)
+        raise
 
 
 @app.get("/api/v1/repo/{user_id}/branches")
@@ -3026,9 +3313,12 @@ async def delete_dashboard_user(username: str, request: Request):
         raise HTTPException(status_code=404, detail="User not found")
     if user.role == "admin":
         raise HTTPException(status_code=400, detail="Admin accounts cannot be deleted")
+    revoked = _auth.revoked_session_hashes(username)
     if not _auth.delete_user(user.id):
         raise HTTPException(status_code=409, detail="User could not be deleted")
     await manager.close_dashboard_for(username)
+    await manager.close_dashboard_for_token_hashes(revoked)
+    _publish_revoked(revoked)
     return {"status": "deleted", "username": username}
 
 
@@ -3198,6 +3488,7 @@ async def list_reports(
             offset=offset,
         )
         total = store.count(user_id=user_id, report_type=report_type, error_type=error_type)
+    publishing = {r.report_id: await _report_publishing(r.report_id) for r in reports}
     return {
         "reports": [
             {
@@ -3217,7 +3508,7 @@ async def list_reports(
                 "branch_url": getattr(r, 'branch_url', ''),
                 "compare_url": getattr(r, 'compare_url', ''),
                 "fix_status": getattr(r, 'fix_status', 'pending'),
-                "publishing": r.report_id in _publishing_reports,
+                "publishing": publishing.get(r.report_id, False),
             }
             for r in reports
         ],
@@ -3256,7 +3547,7 @@ async def get_report_meta(report_id: str):
         "file_name": rec.file_name,
         "report_type": rec.report_type,
         "fix_status": rec.fix_status,
-        "publishing": report_id in _publishing_reports,
+        "publishing": await _report_publishing(report_id),
         "publication_blocker": _publication_blocker(rec),
         "branch_name": rec.branch_name,
         "compare_url": rec.compare_url,
@@ -3297,18 +3588,26 @@ async def view_report(report_id: str):
 @app.delete("/api/v1/reports/{report_id}")
 async def delete_report(report_id: str):
     """Delete a report (metadata + file)."""
+    conflict = 'Wait for the review branch push to finish before deleting this report.'
     if report_id in _publishing_reports:
-        raise HTTPException(status_code=409, detail='Wait for the review branch push to finish before deleting this report.')
+        raise HTTPException(status_code=409, detail=conflict)
     store = get_report_store()
     rec = store.get(report_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Report not found")
-
+    lock_redis = await _acquire_publication_lock(report_id, conflict_detail=conflict)
     try:
-        if not store.delete_with_file(report_id):
-            raise HTTPException(status_code=409, detail='Could not delete this report. Refresh the list and try again.')
-    except OSError as exc:
-        raise HTTPException(status_code=503, detail='Report file unavailable. Check file access and try again.') from exc
+        if report_id in _publishing_reports:
+            raise HTTPException(status_code=409, detail=conflict)
+        if not store.get(report_id):
+            raise HTTPException(status_code=404, detail="Report not found")
+        try:
+            if not store.delete_with_file(report_id):
+                raise HTTPException(status_code=409, detail='Could not delete this report. Refresh the list and try again.')
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail='Report file unavailable. Check file access and try again.') from exc
+    finally:
+        await _release_publication_lock(lock_redis, report_id)
     return {"status": "deleted", "report_id": report_id}
 
 
@@ -3356,12 +3655,13 @@ def main():
     
     config = get_config()
     
-    reload = os.getenv('UVICORN_RELOAD', 'false').lower() in ('1', 'true')
+    reload = os.getenv('UVICORN_RELOAD', 'false').strip().lower() in ('1', 'true')
     uvicorn.run(
-        'main:app' if reload else app,
+        'main:app' if reload or config.workers > 1 else app,
         host=config.server.host,
         port=config.server.port,
         loop=SERVER_LOOP,
+        workers=config.workers,
         reload=reload,
         reload_dirs=[str(Path(__file__).parent)] if reload else None,
         log_level="info",

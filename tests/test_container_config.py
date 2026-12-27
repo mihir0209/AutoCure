@@ -25,7 +25,8 @@ def test_build_context_is_an_allowlist():
         r'|assets/[\w-][\w.-]*\.(?:js|css))))')
     sources = {name for name in tracked.decode().split('\0')
                if runtime.fullmatch(name) and not name.endswith('.test.js')}
-    assert {'src/main.py', 'src/static/js/app.js', 'src/database/schema.sql'} <= sources
+    assert {'src/main.py', 'src/static/js/app.js', 'src/database/schema.sql',
+            'src/distributed.py'} <= sources
     expected = {'Dockerfile', 'requirements.txt', 'requirements/py312.txt', 'docker/entrypoint.py'} | sources
     assert rules[0] == '**' and len(rules) == len(expected) + 1
     assert set(rules[1:]) == {'!' + name for name in expected}
@@ -114,7 +115,8 @@ def test_app_overrides_local_settings_and_defaults_to_offline():
         'SERVER_HOST': '0.0.0.0', 'SERVER_PORT': '9292', 'AUTOCURE_DATA_ROOT': '/app',
         'AUTOCURE_PROFILE': 'trusted-local', 'AUTOCURE_TRUSTED_LOCAL_CONTAINER': '1',
         'AUTOCURE_BIND_NON_LOOPBACK': '0',
-        'WEB_CONCURRENCY': '1', 'UVICORN_RELOAD': 'false', 'PYTHON_DOTENV_DISABLED': '1',
+        'WEB_CONCURRENCY': '1', 'AUTOCURE_WORKERS': '1', 'UVICORN_RELOAD': 'false',
+        'PYTHON_DOTENV_DISABLED': '1',
         'DB_TYPE': 'postgres', 'DB_HOST': 'postgres', 'DB_PORT': '5432',
         'REDIS_HOST': 'redis', 'REDIS_PORT': '6379', 'REDIS_DB': '0',
         'WAIT_FOR_SERVICES_TIMEOUT': '${WAIT_FOR_SERVICES_TIMEOUT:-120}',
@@ -144,6 +146,7 @@ def test_app_overrides_local_settings_and_defaults_to_offline():
         '# AUTOCURE_MAX_ZIP_FILE_BYTES=5242880',
         '# AUTOCURE_MAX_WS_MESSAGE_BYTES=262144',
         '# AUTOCURE_MAX_LOG_MESSAGE_BYTES=8192',
+        '# AUTOCURE_WORKERS=1',
     ]
     assert all(line in example_text for line in required_example)
     assert not any(line.startswith(('AUTOCURE_PROFILE=', 'AUTOCURE_BIND_NON_LOOPBACK=',
@@ -155,5 +158,5 @@ def test_app_overrides_local_settings_and_defaults_to_offline():
                                     'AUTOCURE_MAX_REQUEST_BYTES=', 'AUTOCURE_MAX_UPLOAD_BYTES=',
                                     'AUTOCURE_MAX_ZIP_ENTRIES=', 'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES=',
                                     'AUTOCURE_MAX_ZIP_FILE_BYTES=', 'AUTOCURE_MAX_WS_MESSAGE_BYTES=',
-                                    'AUTOCURE_MAX_LOG_MESSAGE_BYTES='))
+                                    'AUTOCURE_MAX_LOG_MESSAGE_BYTES=', 'AUTOCURE_WORKERS='))
                    for line in example_text)

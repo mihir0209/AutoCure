@@ -102,6 +102,54 @@ def _read_sentinel(observer: Redis):
     return json.loads(data)
 
 
+async def _check_distributed(ctx: Context, client, observer: Redis):
+    from distributed import (
+        EVENTS_CHANNEL, PUBLISH_LOCK_PREFIX, acquire_lock, envelope, lock_exists,
+        publish_event, release_lock, renew_lock, worker_origin,
+    )
+    origin = worker_origin()
+    key = f"{PUBLISH_LOCK_PREFIX}integration-h5"
+    ps = client.pubsub()
+    try:
+        await ps.subscribe(EVENTS_CHANNEL)
+        subscribed = False
+        for _ in range(20):
+            ack = await ps.get_message(timeout=2.0)
+            if ack and ack["type"] == "subscribe":
+                subscribed = True
+                break
+            await asyncio.sleep(0.02)
+        assert subscribed
+        assert await publish_event(client, origin, "dashboard", {"integration": True})
+        message = None
+        for _ in range(20):
+            candidate = await ps.get_message(timeout=2.0)
+            if candidate and candidate["type"] == "message":
+                message = candidate
+                break
+            await asyncio.sleep(0.05)
+        assert message
+        payload = json.loads(message["data"])
+        assert payload == envelope(origin, "dashboard", {"integration": True})
+    finally:
+        if hasattr(ps, "aclose"):
+            await ps.aclose()
+        else:
+            await ps.close()
+    assert await acquire_lock(client, key, origin, ttl=2)
+    assert await lock_exists(client, key)
+    assert 0 < observer.ttl(key) <= 2
+    assert not await acquire_lock(client, key, "other-worker", ttl=2)
+    assert not await renew_lock(client, key, "other-worker", ttl=5)
+    assert await renew_lock(client, key, origin, ttl=5)
+    assert 3 <= observer.ttl(key) <= 5
+    assert not await release_lock(client, key, "other-worker")
+    assert await lock_exists(client, key)
+    assert await release_lock(client, key, origin)
+    assert not await lock_exists(client, key)
+    ctx.note("Verified real Redis event pub/sub envelope and publication lock ownership/TTL")
+
+
 async def _check_cache(observer: Redis, generation: int):
     from utils import cache
 
@@ -154,6 +202,7 @@ async def _exercise(ctx: Context, snapshot: Path, observer: Redis):
                 client = redis_service.redis
                 assert redis_service._initialized and client is not None
                 await _check_buffers_and_expiry(redis_service, observer)
+                await _check_distributed(ctx, client, observer)
                 await _check_cache(observer, 1)
                 app = connected.enter_context(Server(ctx))
                 _check_app(app, observer, "redis-before", origin)

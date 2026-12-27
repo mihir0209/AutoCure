@@ -56,6 +56,7 @@ services:
       SERVER_HOST: 0.0.0.0
       SERVER_PORT: "9292"
       WEB_CONCURRENCY: "1"
+      AUTOCURE_WORKERS: "1"
       UVICORN_RELOAD: "false"
       AUTOCURE_DATA_ROOT: /app
       AUTOCURE_PROFILE: trusted-local

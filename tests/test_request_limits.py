@@ -27,7 +27,7 @@ H4_KEYS = {
     'AUTOCURE_MAX_REQUEST_BYTES', 'AUTOCURE_MAX_UPLOAD_BYTES',
     'AUTOCURE_MAX_ZIP_ENTRIES', 'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES',
     'AUTOCURE_MAX_ZIP_FILE_BYTES', 'AUTOCURE_MAX_WS_MESSAGE_BYTES',
-    'AUTOCURE_MAX_LOG_MESSAGE_BYTES',
+    'AUTOCURE_MAX_LOG_MESSAGE_BYTES', 'AUTOCURE_WORKERS',
 }
 
 
@@ -67,6 +67,7 @@ def test_parse_limit_config_and_scrub(tmp_path, monkeypatch):
         load_config()
     from scripts.verify import _child_environment
     monkeypatch.setenv('AUTOCURE_MAX_ZIP_ENTRIES', '1')
+    monkeypatch.setenv('aUtOcUrE_WoRkErS', '8')
     child = _child_environment(tmp_path)
     assert not {k.upper() for k in _clean_env()} & H4_KEYS
     assert not {k.upper() for k in child} & H4_KEYS

@@ -31,7 +31,7 @@ H2A_KEYS = {
     'AUTOCURE_MAX_REQUEST_BYTES', 'AUTOCURE_MAX_UPLOAD_BYTES',
     'AUTOCURE_MAX_ZIP_ENTRIES', 'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES',
     'AUTOCURE_MAX_ZIP_FILE_BYTES', 'AUTOCURE_MAX_WS_MESSAGE_BYTES',
-    'AUTOCURE_MAX_LOG_MESSAGE_BYTES',
+    'AUTOCURE_MAX_LOG_MESSAGE_BYTES', 'AUTOCURE_WORKERS',
 }
 
 
@@ -400,6 +400,12 @@ class _FakePgConn:
     def __init__(self, script):
         self.script = script
         self.queries = []
+        self.sessions = {}
+        self.users = {}
+        if script.get('user_row') and script['user_row'].get('username'):
+            self.users[script['user_row']['username']] = dict(script['user_row'])
+        for username, row in script.get('users', {}).items():
+            self.users[username] = dict(row)
         self.autocommit = True
         self.closed = False
 
@@ -426,19 +432,86 @@ class _FakePgCursor:
     def execute(self, sql, params=()):
         self.conn.queries.append((sql, params))
         self.rowcount = 0
-        if sql.startswith('CREATE TABLE'):
-            self._rows = []
-        elif sql.startswith('ALTER TABLE'):
+        self._rows = []
+        script = self.conn.script
+        if sql.startswith('SELECT pg_advisory_lock') or sql.startswith('SELECT pg_advisory_unlock'):
+            return
+        if sql.startswith('CREATE TABLE') or sql.startswith('ALTER TABLE'):
             self._rows = []
         elif sql.startswith('SELECT COUNT'):
-            self._rows = [(self.conn.script.get('count', 0),)]
+            self._rows = [(script.get('count', 0),)]
         elif sql.startswith('SELECT id FROM auth_users WHERE username'):
-            self._rows = [self.conn.script['bootstrap_id']] if 'bootstrap_id' in self.conn.script else []
+            self._rows = [script['bootstrap_id']] if 'bootstrap_id' in script else []
         elif sql.startswith('SELECT id, username, password_hash, salt'):
-            self._rows = self.conn.script.get('legacy_rows', [])
+            rows = []
+            for item in script.get('legacy_rows', []):
+                username = item['username'] if isinstance(item, dict) else item[1]
+                user = self.conn.users.get(username)
+                if user is not None and user.get('disabled'):
+                    continue
+                rows.append(item)
+            self._rows = rows
         elif sql.startswith('SELECT * FROM auth_users WHERE username'):
-            self._rows = [self.conn.script['user_row']] if 'user_row' in self.conn.script else []
-        elif sql.startswith('UPDATE') or sql.startswith('INSERT') or sql.startswith('DELETE'):
+            username = params[0] if params else None
+            row = self.conn.users.get(username)
+            if row is None and 'user_row' in script:
+                candidate = script['user_row']
+                if not params or candidate.get('username') == username:
+                    row = candidate
+            self._rows = [dict(row)] if row else []
+        elif sql.startswith('SELECT username FROM auth_users WHERE id'):
+            user_id = params[0] if params else None
+            row = next((r for r in self.conn.users.values() if r.get('id') == user_id), None)
+            self._rows = [(row['username'],)] if row else []
+        elif sql.startswith('INSERT INTO auth_users'):
+            username = params[0]
+            self.conn.users[username] = {
+                'id': len(self.conn.users) + 1, 'username': username,
+                'password_hash': params[1], 'salt': params[2], 'role': 'admin',
+                'created_at': params[-1], 'disabled': False,
+            }
+            self.rowcount = 1
+        elif sql.startswith('UPDATE auth_users SET password_hash'):
+            username = params[-1]
+            if username in self.conn.users:
+                self.conn.users[username].update({
+                    'password_hash': params[0], 'salt': params[1], 'role': 'admin',
+                    'disabled': False,
+                })
+            self.rowcount = 1
+        elif sql.startswith('UPDATE auth_users SET disabled'):
+            user_id = params[0]
+            for row in self.conn.users.values():
+                if row.get('id') == user_id:
+                    row['disabled'] = True
+            self.rowcount = 1
+        elif sql.startswith('UPDATE auth_users'):
+            self.rowcount = 1
+        elif sql.startswith('INSERT INTO auth_sessions'):
+            self.conn.sessions[params[0]] = (params[1], params[2])
+            self.rowcount = 1
+        elif sql.startswith('SELECT username, expires_at FROM auth_sessions'):
+            row = self.conn.sessions.get(params[0])
+            self._rows = [{'username': row[0], 'expires_at': row[1]}] if row else []
+        elif sql.startswith('DELETE FROM auth_sessions WHERE expires_at'):
+            now = params[0]
+            expired = [h for h, (_, exp) in self.conn.sessions.items() if exp <= now]
+            for h in expired:
+                self.conn.sessions.pop(h, None)
+            self.rowcount = len(expired)
+        elif sql.startswith('DELETE FROM auth_sessions WHERE token_hash'):
+            self.rowcount = 1 if self.conn.sessions.pop(params[0], None) is not None else 0
+        elif sql.startswith('SELECT token_hash FROM auth_sessions WHERE username'):
+            self._rows = [(h,) for h, (u, _) in self.conn.sessions.items() if u == params[0]]
+        elif sql.startswith('DELETE FROM auth_sessions WHERE username'):
+            keys = [h for h, (u, _) in self.conn.sessions.items() if u == params[0]]
+            for h in keys:
+                self.conn.sessions.pop(h, None)
+            self.rowcount = len(keys)
+        elif sql.startswith('DELETE FROM auth_sessions'):
+            self.rowcount = len(self.conn.sessions)
+            self.conn.sessions.clear()
+        elif sql.startswith('DELETE FROM auth_users'):
             self.rowcount = 1
 
     def fetchone(self):
@@ -460,6 +533,8 @@ def _fake_pg(monkeypatch, script, profile='production'):
 def test_pg_production_no_seed_trusted_seed_and_constructor_profile(monkeypatch):
     from database import pg_auth
     monkeypatch.setattr(pg_auth.PgAuthManager, '_ensure_schema', lambda self: None)
+    monkeypatch.setattr(pg_auth.PgAuthManager, '_initialize_storage',
+                        lambda self: (self._ensure_schema(), self._seed_admin()))
     monkeypatch.setattr(pg_auth, 'get_config',
                         lambda: SimpleNamespace(database=SimpleNamespace(host='h', port=1, database='d',
                                                                          user='u', password='p'),
@@ -490,28 +565,54 @@ def test_pg_bootstrap_migration_and_disabled_verify(monkeypatch):
     legacy_salt = '55' * 32
     legacy_hash = _legacy('legacy-svc', legacy_salt)
     script = {
-        'legacy_rows': [(2, 'legacy-svc', legacy_hash, legacy_salt)],
-        'user_row': {'id': 7, 'username': 'pg-user', 'password_hash': '00' * 32, 'salt': '11' * 32,
-                     'role': 'viewer', 'created_at': 't', 'disabled': True},
+        'legacy_rows': [{'id': 2, 'username': 'legacy-svc', 'password_hash': legacy_hash,
+                         'salt': legacy_salt}],
+        'users': {
+            'pg-user': {'id': 7, 'username': 'pg-user', 'password_hash': '00' * 32, 'salt': '11' * 32,
+                        'role': 'viewer', 'created_at': 't', 'disabled': True},
+            'pg-active': {'id': 8, 'username': 'pg-active', 'password_hash': '22' * 32, 'salt': '33' * 32,
+                          'role': 'viewer', 'created_at': 't', 'disabled': False},
+            'legacy-svc': {'id': 2, 'username': 'legacy-svc', 'password_hash': legacy_hash,
+                           'salt': legacy_salt, 'role': 'viewer', 'created_at': 't', 'disabled': False},
+        },
     }
     pg_auth, conn = _fake_pg(monkeypatch, script)
     monkeypatch.setattr(pg_auth.PgAuthManager, '_seed_admin', lambda self: None)
     manager = pg_auth.PgAuthManager(profile='production')
     assert manager.verify_user('pg-user', 'anything') is None
     assert manager.get_user_by_username('pg-user').disabled is True
-    session_user = pg_auth.User(id=7, username='pg-user', role='viewer', created_at='t')
-    session = manager.create_session(session_user)
-    assert manager.get_session(session) is session_user
+
+    disabled_user = pg_auth.User(id=7, username='pg-user', role='viewer', created_at='t')
+    disabled_session = manager.create_session(disabled_user)
+    assert manager.get_session(disabled_session) is None
+    active_user = pg_auth.User(id=8, username='pg-active', role='viewer', created_at='t')
+    active_session = manager.create_session(active_user)
+    loaded = manager.get_session(active_session)
+    assert loaded is not None and loaded is not active_user
+    assert (loaded.username, loaded.role) == ('pg-active', 'viewer')
+    legacy_user = pg_auth.User(id=2, username='legacy-svc', role='viewer', created_at='t')
+    legacy_session = manager.create_session(legacy_user)
+    assert manager.get_session(legacy_session).username == 'legacy-svc'
+    admin_pre_session = manager.create_session(
+        pg_auth.User(id=1, username='admin', role='admin', created_at='t'))
+
     manager.ensure_production_bootstrap(' admin ', ' Strong bootstrap pass 123! ')
-    assert manager.get_session(session) is None
+    assert manager.get_session(admin_pre_session) is None
+    assert manager.get_session(legacy_session) is None
+    assert manager.get_session(active_session).username == 'pg-active'
     sqls = [sql for sql, _ in conn.queries]
     assert any(sql.startswith('ALTER TABLE auth_users ADD COLUMN IF NOT EXISTS disabled') for sql in sqls)
+    assert any('CREATE TABLE IF NOT EXISTS auth_sessions' in sql for sql in sqls)
+    assert any(sql == "SELECT pg_advisory_lock(hashtext('autocure_auth_schema'))" for sql in sqls)
+    assert any(sql == "SELECT pg_advisory_unlock(hashtext('autocure_auth_schema'))" for sql in sqls)
     select = next((sql, params) for sql, params in conn.queries
-                  if sql.startswith('SELECT id FROM auth_users WHERE username = %s'))
+                  if sql.startswith('SELECT * FROM auth_users WHERE username = %s')
+                  and params == ('admin',))
     insert = next((sql, params) for sql, params in conn.queries if sql.startswith('INSERT INTO auth_users'))
     scan = next((sql, params) for sql, params in conn.queries
                 if sql.startswith('SELECT id, username, password_hash, salt FROM auth_users WHERE username != %s'))
     assert select[1] == ('admin',) and insert[1][0] == 'admin' and scan[1] == ('admin',)
+    assert 'disabled = FALSE' in scan[0]
     assert 'disabled' in insert[0]
     assert verify_password(' Strong bootstrap pass 123! ', insert[1][1], insert[1][2])[0]
     assert not verify_password('Strong bootstrap pass 123!', insert[1][1], insert[1][2])[0]
@@ -519,12 +620,34 @@ def test_pg_bootstrap_migration_and_disabled_verify(monkeypatch):
     update = next((sql, params) for sql, params in conn.queries
                   if sql.startswith('UPDATE auth_users SET disabled=TRUE'))
     assert update[1] == (2,)
+    revoked = [params[0] for sql, params in conn.queries
+               if sql.startswith('DELETE FROM auth_sessions WHERE username = %s')]
+    assert 'admin' in revoked and 'legacy-svc' in revoked
+    assert 'pg-active' not in revoked
     assert conn.autocommit is True
-    script['bootstrap_id'] = (1,)
+
+    admin_session = manager.create_session(
+        pg_auth.User(id=1, username='admin', role='admin', created_at='t'))
     manager.ensure_production_bootstrap('  admin  ', 'Rotated bootstrap pass 456!')
+    assert manager.get_session(admin_session) is None
+    assert manager.get_session(active_session).username == 'pg-active'
     rotation = next((sql, params) for sql, params in conn.queries
                     if sql.startswith('UPDATE auth_users SET password_hash=%s'))
     assert rotation[1][2] == 'admin'
+    # A no-op second worker startup keeps live sessions and does not rewrite rows.
+    admin_session2 = manager.create_session(
+        pg_auth.User(id=1, username='admin', role='admin', created_at='t'))
+    before_updates = [sql for sql, _ in conn.queries
+                      if sql.startswith('UPDATE auth_users SET password_hash=%s')]
+    before_deletes = [params for sql, params in conn.queries
+                      if sql.startswith('DELETE FROM auth_sessions WHERE username = %s')]
+    manager.ensure_production_bootstrap('admin', 'Rotated bootstrap pass 456!')
+    assert manager.get_session(admin_session2).username == 'admin'
+    assert manager.get_session(active_session).username == 'pg-active'
+    assert [sql for sql, _ in conn.queries
+            if sql.startswith('UPDATE auth_users SET password_hash=%s')] == before_updates
+    assert [params for sql, params in conn.queries
+            if sql.startswith('DELETE FROM auth_sessions WHERE username = %s')] == before_deletes
     # Invalid bootstrap input is rejected before DB work and never echoed.
     before = len(conn.queries)
     with pytest.raises(ValueError, match='Invalid bootstrap credentials') as exc:

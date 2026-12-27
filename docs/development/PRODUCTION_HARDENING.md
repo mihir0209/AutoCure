@@ -7,11 +7,16 @@ Phase H1 is committed locally as `ec8e1d0847e422587e4d5e157c857b719f89d36d`
 `c3778e9090ca1059db4aff4002509709b604cb24` (tree
 `c76b0593b7294c44addfe937e4b84c39a70ac8de`), H3 as
 `64ae9b9220d64a2dfc8b7222f83732a6abb290dd` (tree
-`80375cfc422b4118b825e01d0af0ddde364447d9`), and H4 is specified in
-[H4_LIMITS_WEBHOOKS](H4_LIMITS_WEBHOOKS.md). The completed trusted-local
-roadmap is in [ROADMAP](ROADMAP.md). These phases are bounded security
-checkpoints, not production-readiness claims; H5 remains separately
-unauthorized until specified, reviewed and verified.
+`80375cfc422b4118b825e01d0af0ddde364447d9`), H4 as
+`9b2e1bf85b92abb7da7b04335b1582a95d42d165` (tree
+`cfc52a938eac58e282783bcb884e3fe8f4ce09a9`), and H5 is specified in
+[H5_DISTRIBUTED](H5_DISTRIBUTED.md) and implemented locally on the hardening
+branch (persistent hashed DB sessions, scoped bootstrap revocation, Redis event
+bridge, distributed publication lock and explicit multi-worker guards). The
+completed trusted-local roadmap is in [ROADMAP](ROADMAP.md). These phases are
+bounded security checkpoints, not production-readiness claims; H5 does not
+add a durable job queue/outbox, Redis cluster support or cross-worker
+registration synchronization, and nothing in this branch is published remotely.
 
 ## Why this smaller first slice
 
@@ -32,20 +37,23 @@ Deferred to later separately reviewed phases:
 - **H3:** encrypted repository-token storage and key management — [H3_TOKEN_ENCRYPTION](H3_TOKEN_ENCRYPTION.md).
 - **H4:** request/upload/ZIP/log/WebSocket bounds, fail-closed rate limiting,
   webhook policy and deployment/container hardening — [H4_LIMITS_WEBHOOKS](H4_LIMITS_WEBHOOKS.md).
-- **H5:** distributed sessions/jobs/sockets, authenticated Redis and
-  multi-worker operation.
+- **H5:** persistent DB-backed sessions/scoped bootstrap, Redis event bridge,
+  distributed publication lock and authenticated-Redis/PostgreSQL multi-worker
+  guards — [H5_DISTRIBUTED](H5_DISTRIBUTED.md). Explicit non-goals: no durable
+  job queue/outbox, no Redis cluster, no cross-worker registration/checkout/
+  active-status sync.
 
 ## Alternatives considered for H1
 
 | Alternative | Decision |
 | --- | --- |
 | Keep 120,000-iteration PBKDF2, non-constant compares, unbounded sessions and seven-day cookies | Rejected. This slice fixes hash verification, upgrade-on-login, session expiry/revocation and cookie lifetime with bounded changes. |
-| Persist sessions in SQLite/PostgreSQL or adopt JWTs now | Rejected. Existing single-worker memory sessions remain; persistent sessions and JWT revocation belong to a later explicitly reviewed phase. |
+| Persist sessions in SQLite/PostgreSQL or adopt JWTs now | Rejected for H1 (H1 kept memory sessions to bound the slice). H5 later persists SHA-256 hashed tokens in `auth_sessions` rows; JWTs/stateless revocation are still not adopted. |
 | Fold H1 into the rejected broad profile/access-control specification | Rejected. Authentication primitives are independently testable and must not wait for the larger route/profile/CSRF design. |
 | Add a new `src/security.py` module or new dependencies | Rejected. Shared helpers live in existing `src/auth.py`; only the already-installed standard library is needed. No `.dockerignore`, container or image change is required. |
 | Use `hashlib.scrypt` instead of PBKDF2 | Rejected for H1. `scrypt` is standard-library in Python 3.12, but its memory-hard parameters need new configuration/sizing and cross-platform memory-cost tests; adopting it changes the stored-format/version decision. PBKDF2-HMAC-SHA256 600,000 iterations is a bounded upgrade of the compatible existing scheme; scrypt/Argon2id/bcrypt with pinned dependencies can be evaluated in a later hash-agility phase. |
 | Use existing `bcrypt` dependency or add Argon2id (`argon2-cffi`) | Rejected for H1 for the same reason: new hash families/version, dependency/cost calibration and rehash policy broaden the slice; `cryptography` does not provide Argon2id. H1 keeps the existing PBKDF2 family with a versioned format and upgrade-on-login. |
-| Use a 7-day absolute cookie/session or no automatic rotation on login | Rejected. An 8-hour absolute session TTL and invalidation of prior sessions on login reduce stale-session exposure while preserving single-worker memory sessions; compromise/restart trade-offs are documented below. |
+| Use a 7-day absolute cookie/session or no automatic rotation on login | Rejected. An 8-hour absolute session TTL and invalidation of prior sessions on login reduce stale-session exposure; H5 preserves that TTL/rotation while moving session rows into the auth DB for restart/worker sharing. |
 
 ## Risks and limits
 
@@ -54,16 +62,22 @@ Deferred to later separately reviewed phases:
   webhook verification, input limits or token encryption. The trusted-local
   limitations in `README.md` and `docs/OPERATIONS.md` remain until later phases;
   do not describe or deploy H1 as production-ready.
-- Sessions remain in process memory and are lost on restart. Expiry and logout
-  invalidation apply to the single application process; an expired/logged-out
-  cookie cannot use `get_session` again. Already-open WebSockets are not
-  revoked in this phase (H2 scope).
+- **H1 session storage (superseded by H5):** H1 kept sessions in process memory
+  and lost them on restart. H5 now persists only SHA-256 token hashes in SQLite/
+  PostgreSQL `auth_sessions` rows with the same eight-hour absolute TTL, shared
+  across restarts and workers, and prunes expired/deleted entries. Logout/login
+  rotation/password change/user deletion/bootstrap revoke affected DB rows only;
+  delayed Redis revocation events close matching dashboard sockets by token
+  hash without closing a new login's socket. Service ingestion
+  `/ws/logs/{user_id}` remains a trusted-network endpoint without session
+  revocation because it has no session auth.
 - Password hashing upgrades only on successful login or `change_password`;
   inactive legacy rows stay legacy until used or explicitly changed. No password
   minimum/weak-list policy change is included in H1 (H2 scope).
-- Login/signup rotation invalidates all prior in-memory sessions for that
-  username, so other browser sessions for the same account are logged out on
-  login. This is intentional.
+- Login/signup rotation invalidates all prior persisted sessions for that
+  username across workers (DB rows), so other browser sessions for the same
+  account are logged out on login; delayed revocation events never close the
+  new login's token. This is intentional.
 - Existing login default `admin/admin`, signup and local client behavior remain
   unchanged for Phase 1–6 compatibility and tests.
 - **Rollback/downgrade constraint:** pre-H1 code compares the stored formatted
@@ -84,6 +98,11 @@ Deferred to later separately reviewed phases:
   tests do not claim full timing-attack equalization.
 
 # Phase H1 — Password hashing, session expiry and login-cookie hardening
+
+> Historical H1 implementation specification retained for audit. H1's
+> process-memory session storage, single-worker scope and lack of cross-worker
+> WebSocket revocation were later superseded by H5 ([H5_DISTRIBUTED](H5_DISTRIBUTED.md));
+> use the roadmap above and H5 for current operational behavior.
 
 ## Exact file ownership allowlist
 
@@ -183,8 +202,9 @@ must have identical public behavior and the same signatures unless noted:
     leave sessions unchanged and return `False`.
   - PG uses the same parameterized queries with `%s` and existing connection
     context/autocommit semantics.
-- In-memory sessions in both managers: `self._sessions: Dict[str, tuple[User,
-  float]]`, initially empty.
+- Original H1 in-memory session requirements (superseded by H5 persistent
+  `auth_sessions` rows): `self._sessions: Dict[str, tuple[User, float]]`,
+  initially empty, retained only as an H1 compatibility mirror in H5.
   - `create_session(user: User) -> str`: purge existing expired entries first,
     generate `token = new_session_token()`, store `(user,
     self._now() + SESSION_TTL_SECONDS)`, return token.
@@ -328,4 +348,5 @@ review is required before commit and push. H1 must not be combined with H2–H5.
 
 After H1, separately review H2 (profiles, startup guards, bootstrap/legacy
 accounts, access-control matrix, CSRF/CORS and WebSocket auth), H3 (token
-encryption), H4 (input limits/webhooks/deployment) and H5 (distributed/scale).
+encryption), H4 (input limits/webhooks/deployment) and H5 (persistent sessions,
+Redis event bridge, publication lock and explicit multi-worker guards).
