@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import time
 
 from integration import workflow
 from integration.drill import Drill
@@ -253,39 +254,59 @@ def _seed(ctx):
     return fixture
 
 
-def _check_live(app, fixture, *, pushed=False):
+def _check_live(app, fixture, *, pushed=False, publishing=False):
     workflow._login(app, _UID)
     _check_registration(app, fixture.origin)
     assert app.ready(_UID) == fixture.checkout
     expected = fixture.detail
     if pushed:
         expected = dict(expected, fix_status='pushed', branch_name=fixture.branch)
+    expected = dict(expected, publishing=publishing)
     detail = app.report(_UID)
-    assert detail == expected and detail['publishing'] is False
+    assert detail == expected
     assert _report_html(app, detail) == fixture.html
 
 
-def _reconcile(ctx, drill, fixture, created_sha):
-    """Recheck the offline evidence before opening the reports DB for writing."""
-    # The worker also disallows -O. Never permit an assertion-free update even
-    # when this private helper is invoked independently of the worker.
-    if not __debug__:
-        raise RuntimeError('Reconciliation requires active evidence checks')
-    assert re.fullmatch(r'[0-9a-f]{40}', created_sha)
-    _check_git(fixture, created_sha)
-    _check_rows(ctx, fixture, _read_rows(ctx))
-    url = (ctx.root / 'app' / 'data' / 'reports.db').as_uri()
+def _job_row(ctx, report_id):
+    url = (ctx.root / 'app' / 'data' / 'jobs.db').as_uri()
+    with closing(sqlite3.connect(url + '?mode=ro', uri=True, timeout=15)) as conn:
+        assert conn.execute('PRAGMA integrity_check').fetchall() == [('ok',)]
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM jobs WHERE kind='publish_review' AND subject_id=?",
+            (report_id,)).fetchall()
+        assert len(rows) == 1
+        return dict(rows[0])
+
+
+def _activate_recovery(ctx, drill, fixture):
+    """Simulate lease expiry so the next server recovers the durable job."""
+    row = _job_row(ctx, fixture.report_id)
+    assert row['status'] == 'running' and row['lease_owner']
+    progress = json.loads(row['progress_json'])
+    assert progress['states'] and progress['states'][-1]['tree']
+    assert progress['states'][-1]['parent'] and progress['states'][-1]['message_sha256']
+    url = (ctx.root / 'app' / 'data' / 'jobs.db').as_uri()
     with closing(sqlite3.connect(url + '?mode=rw', uri=True, timeout=15)) as conn, conn:
         updated = conn.execute("""
-            UPDATE reports SET fix_status='pushed', branch_name=?
-            WHERE report_id=? AND user_id=? AND report_type='analysis'
-              AND fix_status='pending' AND branch_name='' AND publication_target=?
-              AND proposals_json=? AND proposals_count=?
-        """, (fixture.branch, fixture.report_id, _UID, fixture.target,
-              fixture.rows.report['proposals_json'], fixture.rows.report['proposals_count']))
+            UPDATE jobs SET lease_expires_at=0
+            WHERE kind='publish_review' AND subject_id=? AND status='running'
+              AND lease_owner != ''
+        """, (fixture.report_id,))
         drill.record('reconcile', reconciled_rows=updated.rowcount)
         if updated.rowcount != 1:
-            raise RuntimeError('Expected one matching pending analysis')
+            raise RuntimeError('Expected one running durable publication job')
+
+
+def _wait_recovered(ctx, report_id, timeout=20):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        job = _job_row(ctx, report_id)
+        report = _read_rows(ctx)
+        if job['status'] == 'succeeded' and report.report['fix_status'] == 'pushed':
+            return
+        time.sleep(0.1)
+    raise RuntimeError('Publication job did not recover')
 
 
 def run(ctx) -> None:
@@ -309,25 +330,32 @@ def run(ctx) -> None:
         _check_git(fixture, sha)
         drill.record('publish', branch_verified=True)
         _check_rows(ctx, fixture, _read_rows(ctx))
+        job = _job_row(ctx, fixture.report_id)
+        assert job['status'] == 'running' and job['attempts'] == 1 and job['lease_owner']
+        assert json.loads(job['progress_json'])['states']
         drill.record('observe')
         with _ReadOnlyServer(ctx, drill, 'observe') as observer:
             observer.confirm_guard()
-            _check_live(observer, fixture)
+            _check_live(observer, fixture, publishing=True)
+            assert _job_row(ctx, fixture.report_id)['status'] == 'running'
         drill.record('observe', pending_verified=True)
 
         drill.record('reconcile')
-        _reconcile(ctx, drill, fixture, sha)
-        _check_rows(ctx, fixture, _read_rows(ctx), pushed=True)
+        _activate_recovery(ctx, drill, fixture)
+        _check_rows(ctx, fixture, _read_rows(ctx))
+        _check_git(fixture, sha)
         drill.record('duplicate')
-        with _ReadOnlyServer(ctx, drill, 'duplicate', observer.retry_calls) as final:
-            final.confirm_guard()
+        with Server(ctx) as final:
+            _wait_recovered(ctx, fixture.report_id)
             _check_live(final, fixture, pushed=True)
             duplicate = final.http.post(_APPLY, json={'report_id': fixture.report_id})
             drill.record('duplicate', duplicate_status=duplicate.status_code)
             assert duplicate.status_code == 409
             assert duplicate.json()['detail'] == 'This report already has a review branch'
-            assert final.report(_UID) == dict(fixture.detail, fix_status='pushed', branch_name=fixture.branch)
+            assert final.report(_UID) == dict(fixture.detail, fix_status='pushed',
+                                              branch_name=fixture.branch)
+        assert _job_row(ctx, fixture.report_id)['status'] == 'succeeded'
         _check_git(fixture, sha)
         _check_rows(ctx, fixture, _read_rows(ctx), pushed=True)
-        ctx.note('Verified offline restore, one reconciled publication and duplicate rejection')
+        ctx.note('Verified offline restore, durable publication recovery and duplicate rejection')
         drill.record('complete')

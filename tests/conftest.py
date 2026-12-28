@@ -74,7 +74,7 @@ def make_log(
 def offline_server(tmp_path_factory):
     import main
     from database.redis_service import redis_service
-    from database import report_store, token_store
+    from database import report_store, token_store, job_store
     from services.github_service import GitHubService
     from utils.models import RepositoryInfo
 
@@ -91,11 +91,15 @@ def offline_server(tmp_path_factory):
     with (patch.object(main, 'get_github_service', return_value=github),
           patch.object(redis_service, 'initialize', AsyncMock()),
           patch.object(token_store, '_token_store', token_store.TokenStore(data / 'tokens.db')),
+          patch.object(job_store, '_store', job_store.JobStore(data / 'jobs.db')),
           patch.object(report_store, '_store', report_store.ReportStore(data / 'reports.db'))):
         yield main, github, repo
     main.user_registrations.clear()
     main.user_repos.clear()
     main._registration_owners.clear()
+    main._publishing_reports.clear()
+    main._publishing_claim_owners.clear()
+    job_store.reset_job_store_for_tests()
 
 
 @contextmanager

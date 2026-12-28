@@ -12,9 +12,10 @@ provisioning and dashboard WebSockets, CSRF double-submit protection, explicit
 CORS origins, Secure host-only cookies, encrypted token storage, bounded
 requests/uploads/ZIPs/logs/WebSockets, fail-closed rate limiting, persistent
 DB-backed auth sessions, the Redis event bridge and distributed publication
-lock. H5 adds explicit multi-worker guards and per-worker limits; there is
-still no hosted production-readiness claim, durable job queue/outbox or
-cross-worker registration sync. Treat backups, logs, reports, error payloads
+lock. H5 adds explicit multi-worker guards and per-worker limits; H6 adds a
+durable publication outbox with crash recovery and replay-idempotent Git
+publishing. There is still no hosted production-readiness claim, durable queue
+for analysis/review/clone/sync jobs or Redis cluster support. Treat backups, logs, reports, error payloads
 and source as private. Keep access to their directories restricted to the
 operator.
 
@@ -77,7 +78,8 @@ operator.
   rotation, logout, password change, user deletion and bootstrap-revoked admin/
   legacy users invalidate only affected sessions. Bootstrap serializes with
   `autocure_bootstrap` advisory lock on PG; schema/seed startup uses a separate
-  `autocure_auth_schema` advisory lock. Keep `auth.db` or the PostgreSQL
+  `autocure_auth_schema` advisory lock. H6 publication-job schema startup uses
+  `pg_advisory_lock(hashtext('autocure_job_schema'))`. Keep `auth.db` or the PostgreSQL
   `auth_users`/`auth_sessions` tables in backups; rolling back to pre-H5 code
   ignores `auth_sessions` and forces dashboard users to log in again under the
   old session handling, so back up and clear stale rows only after confirming
@@ -105,9 +107,60 @@ operator.
   routing or restart all workers after registration changes. Do not point
   multiple workers at one checkout for writes; checkouts are per-worker/local.
   Periodic pull runs per worker unless `GIT_PULL_INTERVAL=0`. Active status is
-  per-worker. Dashboard/list publishing flags consult local state plus the Redis
-  lock. There is no durable crash-recoverable job queue/outbox or Redis cluster
-  support; inspect/retry interrupted publications manually as below.
+  per-worker. Dashboard/list publishing flags consult local state, durable
+  active publication jobs and the Redis lock. Publication jobs are durable
+  (see H6 below); all other background jobs remain in-process/ephemeral. There
+  is no Redis cluster support.
+
+## H6 durable publication outbox and recovery operations
+
+- Storage: SQLite `data/jobs.db` or PostgreSQL `jobs` table stores publication
+  jobs (status `pending|running|succeeded|failed|cancelled`, attempts/max
+  attempts, lease owner/expiry, bounded JSON payload/progress/result and last
+  error). `src/database/job_store.py` provides `JobStore`/`PgJobStore` and
+  `get_job_store()`; `list_jobs(status=..., kind=...)` inspects rows and
+  `cancel(job_id)` (operator/admin) terminalizes a stale job. Workers update
+  local claim maps and durable job rows; clear a stale local claim only through
+  process restart/cleanup.
+- Lifecycle: apply-fix validates and persists a secret-free job before
+  returning `queued`; live background execution uses a unique per-claim owner,
+  120-second lease, 30-second heartbeat and lease fence before report/broadcast/
+  email side effects. Pending/expired jobs are recovered by the lifespan worker
+  (1-second poll, attempts backoff 5/30/120, max 3 attempts; lock contention/
+  Redis fallback defers and refunds attempts). Worker claim eligibility uses
+  `scope_keys` from each worker's locally loaded `user_registrations`: a job
+  created on a worker with a new registration is not claimed by workers that
+  do not have that registration until they restart/load it (H5 snapshot limit).
+  Orphan jobs older than 24 hours are terminalized/ignored; expired running
+  jobs at/past max attempts terminalize regardless of scope. Startup/shutdown
+  also expire or defer in-flight jobs and clear local claim owner maps.
+- Recovery/replay: each publication records candidate expected commit identity
+  (`tree`, first `parent`, SHA-256 digest of Git-derived commit message) in job
+  progress before pushing. Recovery/retry fetches the exact remote commit
+  without shared `FETCH_HEAD` (`--no-write-fetch-head` / unique temporary ref
+  removed in finally), checks exact `ls-remote` refname and origin/checkout
+  identity, compares Git-derived fields against stored candidates, and
+  reconciles a branch created by a crashed or racing attempt without duplicate
+  pushes/commits. A mismatched existing branch returns failure without
+  overwriting. Progress also stores `notify_started`: broadcast/email are
+  at-most-once/best-effort (crash before marker can lose notification; crash
+  after marker never duplicates it); failure path broadcasts only (no failure
+  email).
+- Operations: inspect `jobs.db`/`jobs` and report rows after an interruption.
+  Recovery may replay automatically; do not delete/adjust job rows blindly.
+  Retryable handler errors, retryable `JobError` and
+  `PublicationCheckpointError` retry automatically with 5/30/120-second backoff
+  up to 3 attempts; terminal `JobError`/malformed payloads fail without retry.
+  Terminal failures keep a bounded `last_error`/`result`. After a terminal failure,
+  resolve the cause, verify the report and remote branch, then use the normal
+  report retry request (which creates a new publication job) or re-analyze if
+  the source changed; do not edit job status in the database. Cancel a stale
+  job with `JobStore.cancel(job_id)` only after confirming it is no longer
+  appropriate, then verify the report and remote branch before retrying.
+  Failed/expired jobs retain bounded `last_error`/`result` without credentials;
+  never log tokens. The drill's read-only observer verifies no early retry
+  while a running job remains, then simulates lease expiry and verifies
+  writable-server recovery/replay and duplicate rejection.
 
 ## Runtime profile and H2a bootstrap operations
 
@@ -199,19 +252,20 @@ operator.
 | Observation | Action |
 | --- | --- |
 | Quickstart or application startup fails | Check the selected interpreter, dependencies, free disk space, private directory permissions and occupied port. For PostgreSQL verify the original database, credentials and connectivity before restarting. A new empty database can hide missing data. |
-| Redis is unavailable | Single-worker apps run with cache misses, no event bridge and rate limits through the fail-closed local sliding-window limiter (never fail-open); publication logs a bounded warning and uses only the local claim. Multi-worker startup (`AUTOCURE_WORKERS>1`) fails closed because PostgreSQL + authenticated Redis are required; publication lock errors return 503 `Publication lock unavailable`. Pause senders if distributed buffering/counters/realtime delivery matters. Restore the intended authenticated instance and verify fresh writes. Previous in-memory logs/counters and queued distributed events may be lost; local limiter state resets on restart. Compose requires healthy password-protected Redis and PostgreSQL for startup. |
+| Redis is unavailable | Single-worker apps run with cache misses, no event bridge and rate limits through the fail-closed local sliding-window limiter (never fail-open); publication logs a bounded warning and uses only the local claim (or defers recovery if a local claim is held); durable publication jobs remain pending and recover when Redis/worker processing is available. Multi-worker startup (`AUTOCURE_WORKERS>1`) fails closed because PostgreSQL + authenticated Redis are required; publication lock errors return 503 `Publication lock unavailable` or defer recovery. Pause senders if distributed buffering/counters/realtime delivery matters. Restore the intended authenticated instance and verify fresh writes/job recovery. Previous in-memory logs/counters and queued distributed events may be lost; local limiter state resets on restart. Compose requires healthy password-protected Redis and PostgreSQL for startup. |
 | A report is missing or its HTML cannot open | Check the database selection, absolute `file_path`, mounts, access and matching backup. Avoid deleting or recreating rows during diagnosis. |
 | A proposal or notification is missing | Check the selected provider, unavailable or low-confidence result, notification settings, saved report and `email_sent`. A successful report save does not guarantee delivery. Do not disable TLS or repeatedly resubmit errors. |
 | A service is detached after restart | Compare the saved registration and base branch to the actual checkout and original remote. Preserve local edits. Never point an old proposal at a replacement repository. |
 
-`auth_sessions` rows survive restart/workers, while service connections, log
-buffers, registrations/owners/checkouts, active jobs and active status remain
-per-worker local state. Publication reservations use the Redis lock across
-workers when available (single-worker falls back to the local claim on Redis
-errors; multi-worker returns 503 on lock errors). Reconnect clients and check
-which worker holds a registration after a restart. Check for lost work before
-resubmitting. There is no durable job queue/outbox or automatic delivery
-guarantee.
+`auth_sessions` rows and publication outbox jobs survive restart/workers, while
+service connections, log buffers, registrations/owners/checkouts, active jobs
+for review/analysis/clone/sync and active status remain per-worker local state.
+Publication reservations use the Redis lock across workers when available plus
+durable job rows (single-worker falls back to local claim on Redis errors;
+multi-worker returns 503 on lock errors or defers recovery). Reconnect clients
+and check which worker holds a registration after a restart. Check for lost
+work before resubmitting. There is no durable outbox for non-publication jobs
+or automatic delivery guarantee.
 
 ## Authentication data and H1 upgrade rollback
 
@@ -235,7 +289,11 @@ unavailable) and H2b adds production API access controls; trusted-local keeps
 permissive API access and token encryption is H3. Login still has a higher
 PBKDF2 CPU cost (600,000 iterations); H4 login throttling bounds attempts per
 client IP. H5 adds the Redis event bridge and publication lock; multi-worker
-requirements and per-worker limits are documented above.
+requirements and per-worker limits are documented above. H6 adds durable
+publication jobs and replay recovery; rolling back H6 code ignores `jobs.db`
+rows (queued/retrying publications are not resumed by old code; inspect reports
+and remote branches before reconciling/retrying manually) while leaving reports,
+tokens and other stores intact.
 
 ## Offline backup and restore
 
@@ -245,7 +303,8 @@ requirements and per-worker limits are documented above.
    privately with the corresponding release. Preserve any pending healing
    evidence separately, including the original temporary directory location.
 2. For SQLite, copy `data/` (including `auth.db`, `tokens.db`, `reports.db`,
-   `token.key` when present, and any journal, WAL or shared-memory sidecars),
+   `jobs.db`, `token.key` when present, and any journal, WAL or shared-memory
+   sidecars),
    `reports/`, `repos/`
    (including `.git` and untracked files), `logs/` and `temp/` as a single
    stopped set. Include other application state stored with them. Use an
@@ -306,32 +365,41 @@ crash drill cannot guarantee recovery from power loss or temporary-file cleanup.
 
 ## Interrupted review publication
 
-A `queued` response confirms scheduling. The application can exit after Git
-creates the review ref and before the report records success. A pending row or
-`publishing=false` after restart is insufficient reason to try again.
+A `queued` response confirms durable publication scheduling in `jobs`
+(SQLite `data/jobs.db` or PostgreSQL `jobs`). The application can exit after
+Git creates the review ref and before the report records success. A durable
+`pending`/`running` job with progress checkpoint is recovered automatically by
+a worker whose loaded registrations include the service; it reconciles the
+expected commit using candidate state (tree/parent/message digest) without
+duplicate pushes/commits and updates the report to `pushed`. Do not manually
+resubmit while an active job exists (apply/delete return 409); inspect job
+status via `JobStore.list_jobs` and cancel only with `JobStore.cancel(job_id)`
+after investigation.
 
 1. Pause work and stop the writers. Back up the stopped set. Record the service
-   ID, report ID, original registration, base commit, expected review branch
-   and proposal. Inspect the authorized remote read-only. If unavailable,
-   leave the result unresolved. The local drill uses a disposable bare remote.
-2. Compare the actual ref and commit ID against independent records. Verify
-   the sole parent, base ref, exact changed paths, modes, reviewed bytes and
-   preserved checkout including unrelated changes. Compare registration URL,
-   base branch and the report's `publication_target`. An existing branch name
-   by itself proves nothing. Never overwrite, delete or force-update it.
-3. If any check fails, preserve both versions and investigate. If the branch
-   is absent, recheck the original request, registration, base and proposal
-   with the operator before any separately approved manual retry. A changed
-   registration or proposal requires a new analysis and review.
-4. If the exact commit exists and the row is stale, keep publication paused.
-   There is no automatic repair endpoint. The SQLite drill models a reviewed,
-   offline transaction: require the original report and service IDs, analysis
-   type, pending state, empty branch, matching target and identical proposal
-   JSON and count. Set `fix_status` to `pushed` and `branch_name` to the verified
-   name only if exactly one row matches. Roll back on disagreement. Check the
-   persisted row, the remote and report after restart. Exercise duplicate
-   rejection only on a disposable fixture; never test by publishing again to
-   a real repository.
+   ID, report ID, original registration, base commit, expected review branch,
+   proposal and job row/status/progress. Inspect the authorized remote
+   read-only. If unavailable, leave the result unresolved. The local drill uses
+   a disposable bare remote.
+2. Wait for the recovery worker (or restart the eligible worker) to claim an
+   expired/pending job; if the job failed terminally or is orphaned, inspect
+   `last_error` and preserve evidence. Never overwrite, delete or force-update
+   an existing remote branch; a matching expected state is reconciled, a
+   mismatch fails safely.
+3. If any check fails, preserve both versions and investigate. A changed
+   registration or proposal requires a new analysis and review. If the branch
+   is absent and the job is terminal failed, recheck the original request,
+   registration, base and proposal with the operator before any separately
+   approved manual retry.
+4. If the exact expected commit exists and the job/report remains stale after
+   recovery is exhausted, keep publication paused and verify the report,
+   job result/progress and remote ref before operator action. The SQLite drill
+   models a reviewed offline recovery: a read-only observer confirms no early
+   retry while the running job remains, lease expiry is simulated, and a
+   writable server replays the checkpoint without new pushes or ref changes,
+   marks report/job succeeded, and rejects a duplicate apply with 409. Exercise
+   duplicate rejection only on a disposable fixture; never test by publishing
+   again to a real repository.
 
 See [local operations drills](DEVELOPMENT.md#operations-drills) for the
 isolated commands, expected failures and workload limits.

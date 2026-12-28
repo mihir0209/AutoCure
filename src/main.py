@@ -71,6 +71,8 @@ from services import (
 )
 from database.report_store import get_report_store, REPORTS_DIR, save_html_report
 from database.token_store import get_token_store
+from database.job_store import get_job_store
+from services.github_service import PublicationCheckpointError
 from auth import SESSION_TTL_SECONDS, get_auth_manager
 
 logger = setup_colored_logger("server")
@@ -79,6 +81,24 @@ config.server.host = runtime.host
 PROFILE = runtime.profile
 COOKIE_SECURE = config.cookie_secure
 WORKER_ORIGIN = worker_origin()
+PUBLISH_JOB_KIND = 'publish_review'
+JOB_LEASE_SECONDS = 120
+JOB_HEARTBEAT_SECONDS = 30
+JOB_POLL_SECONDS = 1.0
+JOB_MAX_ATTEMPTS = 3
+JOB_RETRY_DELAYS = (5, 30, 120)
+JOB_LOCK_RETRY_SECONDS = 5
+JOB_ORPHAN_SECONDS = 86400
+
+
+class JobError(Exception):
+    def __init__(self, message: str, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+class JobStoreUnavailable(Exception):
+    pass
 
 
 def _token_hash(token: str) -> str:
@@ -386,6 +406,38 @@ user_repos: Dict[str, RepositoryInfo] = {}
 
 # Both publication routes run on the same application event loop.
 _publishing_reports: set[str] = set()
+_publishing_claim_owners: Dict[str, str] = {}
+
+
+def _local_claim_add(report_id: str, owner: Optional[str]):
+    if not report_id:
+        return
+    _publishing_reports.add(report_id)
+    if owner:
+        _publishing_claim_owners[report_id] = owner
+
+
+def _local_claim_remove(report_id: str, owner: Optional[str] = None):
+    if not report_id:
+        return
+    if report_id not in _publishing_reports:
+        if report_id in _publishing_claim_owners and (
+                owner is None or _publishing_claim_owners.get(report_id) == owner):
+            _publishing_claim_owners.pop(report_id, None)
+        return
+    current = _publishing_claim_owners.get(report_id)
+    if owner is None or current is None or current == owner:
+        _publishing_reports.discard(report_id)
+        _publishing_claim_owners.pop(report_id, None)
+
+
+def _local_claim_conflict(report_id: str, owner: Optional[str]) -> bool:
+    if report_id not in _publishing_reports:
+        if report_id in _publishing_claim_owners:
+            _publishing_claim_owners.pop(report_id, None)
+        return False
+    current = _publishing_claim_owners.get(report_id)
+    return not (owner and current == owner)
 
 # Persistent registration storage via token_store (DB-backed)
 
@@ -1071,6 +1123,7 @@ async def lifespan(app: FastAPI):
                     pass
 
     log_broadcast_task = asyncio.create_task(_log_broadcast_loop())
+    job_task = asyncio.create_task(_job_worker_loop())
     
     try:
         yield
@@ -1080,6 +1133,8 @@ async def lifespan(app: FastAPI):
             tasks.append(pull_task)
         if event_task:
             tasks.append(event_task)
+        if job_task:
+            tasks.append(job_task)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -1092,6 +1147,7 @@ async def lifespan(app: FastAPI):
         manager.log_buffers.clear()
         manager._has_errors.clear()
         _publishing_reports.clear()
+        _publishing_claim_owners.clear()
         analyzer = get_log_analyzer()
         analyzer.recent_logs.clear()
         analyzer.detected_errors.clear()
@@ -2147,16 +2203,47 @@ def _publish_lock_key(report_id: str) -> str:
     return f"{PUBLISH_LOCK_PREFIX}{report_id}"
 
 
+def _active_publication_job(report_id: str):
+    try:
+        return get_job_store().active_publication(
+            report_id, max_age_seconds=JOB_ORPHAN_SECONDS)
+    except Exception as exc:
+        logger.warning("Publication queue lookup failed: %s", type(exc).__name__)
+        raise JobStoreUnavailable() from None
+
+
+def _active_publication_job_or_raise(report_id: str):
+    try:
+        return _active_publication_job(report_id)
+    except JobStoreUnavailable:
+        raise HTTPException(status_code=503,
+                            detail="Publication queue unavailable") from None
+
+
+def _try_active_publication_job(report_id: str):
+    try:
+        return _active_publication_job(report_id)
+    except JobStoreUnavailable:
+        return None
+
+
 async def _report_publishing(report_id: str) -> bool:
     if report_id in _publishing_reports:
+        return True
+    if _try_active_publication_job(report_id) is not None:
         return True
     redis = _active_redis()
     if redis is None:
         return False
-    return await lock_exists(redis, _publish_lock_key(report_id))
+    try:
+        return await lock_exists(redis, _publish_lock_key(report_id))
+    except Exception as exc:
+        logger.warning("Publication lock lookup failed: %s", type(exc).__name__)
+        return False
 
 
-async def _acquire_publication_lock(report_id: str, *, conflict_detail: str):
+async def _acquire_publication_lock(report_id: str, *, conflict_detail: str,
+                                    owner: Optional[str] = None):
     """Acquire the distributed publication lock; returns the held Redis client or None.
 
     None means no distributed lock is held (Redis unavailable or single-worker
@@ -2167,8 +2254,9 @@ async def _acquire_publication_lock(report_id: str, *, conflict_detail: str):
     if redis is None:
         return None
     key = _publish_lock_key(report_id)
+    lock_owner = owner or WORKER_ORIGIN
     try:
-        acquired = await acquire_lock(redis, key, WORKER_ORIGIN, ttl=_PUBLISH_LOCK_TTL)
+        acquired = await acquire_lock(redis, key, lock_owner, ttl=_PUBLISH_LOCK_TTL)
     except Exception as exc:
         if config.workers > 1:
             raise HTTPException(status_code=503, detail="Publication lock unavailable") from None
@@ -2180,15 +2268,16 @@ async def _acquire_publication_lock(report_id: str, *, conflict_detail: str):
     return redis
 
 
-def _start_lock_renewal(redis, report_id: str):
+def _start_lock_renewal(redis, report_id: str, owner: Optional[str] = None):
     if redis is None:
         return None
     key = _publish_lock_key(report_id)
+    lock_owner = owner or WORKER_ORIGIN
 
     async def _renew_loop():
         while True:
             await asyncio.sleep(_PUBLISH_RENEW_SECONDS)
-            if not await renew_lock(redis, key, WORKER_ORIGIN, ttl=_PUBLISH_LOCK_TTL):
+            if not await renew_lock(redis, key, lock_owner, ttl=_PUBLISH_LOCK_TTL):
                 return
 
     return asyncio.create_task(_renew_loop())
@@ -2205,24 +2294,520 @@ async def _cancel_lock_renewal(task):
             pass
 
 
-async def _release_publication_lock(redis, report_id: str):
+async def _release_publication_lock(redis, report_id: str, owner: Optional[str] = None):
     if redis is None or not report_id:
         return
-    await release_lock(redis, _publish_lock_key(report_id), WORKER_ORIGIN)
+    await release_lock(redis, _publish_lock_key(report_id), owner or WORKER_ORIGIN)
+
+
+def _validate_publication_fixes(fixes) -> bool:
+    if not isinstance(fixes, list) or not fixes:
+        return False
+    for fix in fixes:
+        if not isinstance(fix, dict):
+            return False
+        for key in ('target_file', 'original_code', 'suggested_code'):
+            if not isinstance(fix.get(key), str) or not fix[key].strip():
+                return False
+        if 'explanation' in fix and not isinstance(fix.get('explanation'), str):
+            return False
+        line_number = fix.get('line_number')
+        if line_number is not None and (
+                not isinstance(line_number, int) or isinstance(line_number, bool)
+                or line_number < 1):
+            return False
+    return True
+
+
+def _publication_payload(report_id, user_id, registration, fixes, branch_name, commit_message):
+    payload = {
+        'kind': PUBLISH_JOB_KIND,
+        'user_id': user_id,
+        'report_id': report_id,
+        'branch_name': branch_name,
+        'commit_message': commit_message,
+        'base_branch': registration.base_branch or 'main',
+        'registration_target': _publication_target(registration),
+    }
+    if report_id is None:
+        normalized = []
+        for fix in fixes:
+            item = {
+                'target_file': fix['target_file'],
+                'original_code': fix['original_code'],
+                'suggested_code': fix['suggested_code'],
+            }
+            if 'explanation' in fix:
+                item['explanation'] = fix['explanation']
+            if fix.get('line_number') is not None:
+                item['line_number'] = fix['line_number']
+            normalized.append(item)
+        payload['fixes'] = normalized
+    encoded = json.dumps(payload, ensure_ascii=True, separators=(',', ':'),
+                         sort_keys=True, default=str).encode('utf-8')
+    if len(encoded) > config.max_request_bytes:
+        raise HTTPException(status_code=400, detail='Publication payload exceeds limits')
+    return payload
+
+
+class _JobContext:
+    def __init__(self, job, store):
+        self.job_id = job.job_id
+        self.owner = job.lease_owner
+        self.store = store
+        self.progress = dict(job.progress)
+        self.lease_lost = False
+
+    def ensure_lease(self) -> bool:
+        if self.lease_lost:
+            return False
+        try:
+            renewed = self.store.renew_lease(self.job_id, self.owner, JOB_LEASE_SECONDS)
+        except Exception as exc:
+            logger.warning("Publication lease fence failed: %s", type(exc).__name__)
+            self.lease_lost = True
+            return False
+        if not renewed:
+            self.lease_lost = True
+            return False
+        return True
+
+    def persist_progress(self, progress: dict) -> bool:
+        if self.lease_lost:
+            return False
+        try:
+            updated = self.store.set_progress(self.job_id, self.owner, progress)
+        except Exception:
+            raise
+        if not updated:
+            self.lease_lost = True
+            return False
+        self.progress = dict(progress)
+        return True
+
+    def merge_expected(self, state: dict) -> bool:
+        if self.lease_lost:
+            raise PublicationCheckpointError('Publication checkpoint failed')
+        states = self.progress.get('states')
+        states = list(states) if isinstance(states, list) else []
+        if state not in states:
+            states.append(state)
+        states = states[-8:]
+        merged = dict(self.progress)
+        merged['states'] = states
+        if not self.persist_progress(merged):
+            raise PublicationCheckpointError('Publication checkpoint failed')
+        return True
+
+
+async def _execute_publication_payload(payload: dict, *, context: _JobContext) -> dict:
+    if not isinstance(payload, dict):
+        raise JobError('Invalid publication job payload', retryable=False)
+    user_id = payload.get('user_id')
+    report_id = payload.get('report_id')
+    branch_name = payload.get('branch_name')
+    commit_message = payload.get('commit_message')
+    base_branch = payload.get('base_branch')
+    if not all(isinstance(value, str) and value for value in (user_id, branch_name, commit_message)):
+        raise JobError('Invalid publication job payload', retryable=False)
+    if report_id is not None and (not isinstance(report_id, str) or not report_id):
+        raise JobError('Invalid publication job payload', retryable=False)
+    registration = user_registrations.get(user_id)
+    repo = user_repos.get(user_id)
+    if registration is None or repo is None:
+        raise JobError('Registration/checkout not ready', retryable=True)
+    actual_base = registration.base_branch or 'main'
+    if payload.get('registration_target') != _publication_target(registration) or base_branch != actual_base:
+        raise JobError('Registration changed before publication', retryable=False)
+    token = registration.access_token or registration.repo_token or ''
+    placeholders = {'your_github_token_here', 'your_token_here', 'changeme', ''}
+    if not token or token.strip().lower() in placeholders:
+        raise JobError('Publishing requires a registration token with repository write access.',
+                       retryable=False)
+    if branch_name == actual_base:
+        raise JobError('A new review branch is required', retryable=False)
+    try:
+        branch_name.encode('utf-8')
+    except UnicodeEncodeError:
+        raise JobError('A new review branch is required', retryable=False) from None
+    if report_id is not None:
+        record = get_report_store().get(report_id)
+        if not record or record.user_id != user_id or record.report_type != 'analysis':
+            raise JobError('Analysis report not found for this service', retryable=False)
+        if record.fix_status == 'pushed':
+            return {'status': 'already_pushed'}
+        blocker = _publication_blocker(record)
+        if blocker:
+            raise JobError(blocker, retryable=False)
+        fixes = _stored_proposals(record)
+        if not _validate_publication_fixes(fixes):
+            raise JobError("No fixes provided. Expected 'fixes' array.", retryable=False)
+    else:
+        fixes = payload.get('fixes')
+        if not _validate_publication_fixes(fixes):
+            raise JobError("No fixes provided. Expected 'fixes' array.", retryable=False)
+
+    def record_status(status, branch_url='', compare_url=''):
+        if report_id:
+            try:
+                get_report_store().update_branch_info(
+                    report_id, branch_name, branch_url, compare_url, status)
+            except Exception:
+                logger.exception('Could not record branch status for report %s', report_id)
+
+    github_service = get_github_service()
+    replay_state = context.progress if context.progress else None
+    try:
+        commit_sha = await github_service.publish_fixes(
+            user_id, actual_base, branch_name, fixes, commit_message, token,
+            replay_state=replay_state, on_expected=context.merge_expected)
+    except PublicationCheckpointError:
+        if context.lease_lost:
+            return {'status': 'lease_lost'}
+        raise
+    except Exception as exc:
+        logger.error('Review publication failed for %s: %s', user_id, type(exc).__name__)
+        commit_sha = None
+    if context.lease_lost or not context.ensure_lease():
+        return {'status': 'lease_lost'}
+    applied = len({fix['target_file'] for fix in fixes})
+    if commit_sha:
+        repo_url = _normalize_repo_url(registration.repo_url)
+        branch_url = compare_url = ''
+        if re.fullmatch(r'github\.com/[\w.-]+/[\w.-]+', repo_url):
+            branch_url = f"https://{repo_url}/tree/{quote(branch_name)}"
+            compare_url = f"https://{repo_url}/compare/{quote(actual_base)}...{quote(branch_name)}"
+        record_status('pushed', branch_url, compare_url)
+        logger.info('Review branch pushed for %s: %s', user_id, branch_url or branch_name)
+        if not context.progress.get('notify_started'):
+            merged = dict(context.progress)
+            merged['notify_started'] = True
+            if not context.persist_progress(merged):
+                return {'status': 'lease_lost'}
+            if not context.ensure_lease():
+                return {'status': 'lease_lost'}
+            await manager.broadcast_dashboard({
+                "type": "fix",
+                "report_id": report_id,
+                "fix_status": "pushed",
+                "message": f"[{user_id}] Fix pushed: {branch_name} ({applied} file(s) modified)",
+                "user_id": user_id,
+                "branch_url": branch_url,
+                "compare_url": compare_url,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            })
+            cfg = get_config()
+            to_email = registration.notification_email or registration.email or cfg.email.admin_email
+            if cfg.email.enable_notifications and to_email:
+                email_service = get_email_service()
+                links = (f'<p><a href="{compare_url}">Review changes and create PR</a></p>'
+                         f'<p><a href="{branch_url}">View branch</a></p>') if compare_url else ''
+                try:
+                    await email_service.send_generic_email(
+                        to_email=to_email,
+                        subject=f"AutoCure review branch published: {branch_name}",
+                        html_body=f"""
+                        <h2>AutoCure review branch published</h2>
+                        <p>Your requested changes are ready for review.</p>
+                        <ul>
+                            <li><strong>Branch:</strong> {escape(branch_name)}</li>
+                            <li><strong>Commit:</strong> {commit_sha[:8]}</li>
+                            <li><strong>Files Modified:</strong> {applied}</li>
+                        </ul>
+                        {links}
+                        """,
+                    )
+                except Exception as exc:
+                    logger.warning("Fix notification failed: %s", type(exc).__name__)
+        return {'status': 'pushed', 'branch_url': branch_url, 'compare_url': compare_url}
+    record_status('failed')
+    logger.error(f"Push failed for {user_id} branch {branch_name}")
+    if not context.progress.get('notify_started'):
+        merged = dict(context.progress)
+        merged['notify_started'] = True
+        if not context.persist_progress(merged):
+            return {'status': 'lease_lost'}
+        if not context.ensure_lease():
+            return {'status': 'lease_lost'}
+        await manager.broadcast_dashboard({
+            "type": "fix",
+            "report_id": report_id,
+            "fix_status": "failed",
+            "message": f"[{user_id}] Fix commit/push failed for {branch_name}",
+            "user_id": user_id,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        })
+    return {'status': 'failed'}
+
+
+async def _execute_claimed_job(job, *, mode: str, route_lock_resources=None) -> dict:
+    store = None
+    owner = getattr(job, 'lease_owner', '')
+    context: Optional[_JobContext] = None
+    handler_task: Optional[asyncio.Task] = None
+    hb_task: Optional[asyncio.Task] = None
+
+    def record_fail(error, *, retryable, result=None, retry_delays=None):
+        if store is None:
+            return
+        extra = {}
+        if result is not None:
+            extra['result'] = result
+        if retry_delays is not None:
+            extra['retry_delays'] = retry_delays
+        try:
+            outcome = store.fail(job.job_id, owner, error, retryable=retryable, **extra)
+        except Exception as exc:
+            logger.warning("Publication job fail failed: %s", type(exc).__name__)
+            return
+        if not outcome:
+            logger.warning("Publication job lease lost before failure recorded")
+
+    try:
+        store = get_job_store()
+        owner = job.lease_owner
+        context = _JobContext(job, store)
+
+        async def heartbeat():
+            while True:
+                await asyncio.sleep(max(0.001, float(JOB_HEARTBEAT_SECONDS)))
+                try:
+                    renewed = store.renew_lease(job.job_id, owner, JOB_LEASE_SECONDS)
+                except Exception as exc:
+                    logger.warning("Publication lease heartbeat failed: %s",
+                                   type(exc).__name__)
+                    renewed = False
+                else:
+                    if not renewed:
+                        logger.warning("Publication lease heartbeat lost ownership")
+                if not renewed:
+                    context.lease_lost = True
+                    if handler_task is not None and not handler_task.done():
+                        handler_task.cancel()
+                    return
+
+        async def runner():
+            return await _execute_publication_payload(job.payload, context=context)
+
+        handler_task = asyncio.create_task(runner())
+        hb_task = asyncio.create_task(heartbeat())
+        try:
+            try:
+                result = await handler_task
+            except asyncio.CancelledError:
+                if context.lease_lost:
+                    logger.warning("Publication job lease lost; abandoning attempt")
+                    return {'status': 'lease_lost'}
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    try:
+                        store.defer(job.job_id, owner, 0)
+                    except Exception as exc:
+                        logger.warning("Publication job defer failed: %s",
+                                       type(exc).__name__)
+                    raise
+                record_fail('Publication cancelled', retryable=False)
+                if mode == 'live':
+                    raise
+                logger.warning("Publication job handler cancelled; job marked failed")
+                return {'status': 'cancelled'}
+            except JobError as exc:
+                if exc.retryable:
+                    record_fail(str(exc), retryable=True, retry_delays=JOB_RETRY_DELAYS)
+                else:
+                    record_fail(str(exc), retryable=False)
+                return {'status': 'failed'}
+            except PublicationCheckpointError:
+                if context.lease_lost:
+                    logger.warning("Publication job lease lost; abandoning attempt")
+                    return {'status': 'lease_lost'}
+                record_fail('Publication checkpoint failed', retryable=True,
+                            retry_delays=JOB_RETRY_DELAYS)
+                return {'status': 'failed'}
+            except Exception as exc:
+                if context.lease_lost:
+                    logger.warning("Publication job lease lost; abandoning attempt")
+                    return {'status': 'lease_lost'}
+                logger.warning("Publication job executor error: %s", type(exc).__name__)
+                record_fail(type(exc).__name__, retryable=True,
+                            retry_delays=JOB_RETRY_DELAYS)
+                return {'status': 'failed'}
+            if context.lease_lost:
+                logger.warning("Publication job lease lost; abandoning attempt")
+                return {'status': 'lease_lost'}
+            status = result.get('status') if isinstance(result, dict) else ''
+            try:
+                if status in ('pushed', 'already_pushed'):
+                    completed = store.complete(job.job_id, owner, result=result)
+                    if not completed:
+                        logger.warning("Publication job lease lost before completion recorded")
+                elif status == 'lease_lost':
+                    logger.warning("Publication job lease lost before completion")
+                else:
+                    outcome = store.fail(job.job_id, owner, 'Publication failed',
+                                         retryable=False, result=result)
+                    if not outcome:
+                        logger.warning("Publication job lease lost before failure recorded")
+            except Exception as exc:
+                logger.warning("Publication job completion store failed: %s",
+                               type(exc).__name__)
+            return result if isinstance(result, dict) else {'status': 'failed'}
+        finally:
+            if hb_task is not None and not hb_task.done():
+                hb_task.cancel()
+            await asyncio.gather(hb_task, return_exceptions=True)
+            if handler_task is not None and not handler_task.done():
+                handler_task.cancel()
+                await asyncio.gather(handler_task, return_exceptions=True)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Publication job executor error: %s", type(exc).__name__)
+        if store is not None and context is not None and not context.lease_lost:
+            record_fail(type(exc).__name__, retryable=True,
+                        retry_delays=JOB_RETRY_DELAYS)
+        return {'status': 'failed'}
+
+
+async def _run_claimed_publication_job(job_id, claim_owner, lock_redis, report_id,
+                                       attempted):
+    attempted[0] = True
+    store = get_job_store()
+    try:
+        job = store.get(job_id)
+        if job is None or job.status != 'running' or job.lease_owner != claim_owner:
+            return
+        try:
+            await _execute_claimed_job(job, mode='live')
+        except asyncio.CancelledError:
+            raise
+    except Exception as exc:
+        logger.warning("Publication background job failed: %s", type(exc).__name__)
+    finally:
+        if report_id:
+            await _release_publication_lock(lock_redis, report_id, claim_owner)
+
+
+async def _run_recovery_job(job):
+    store = get_job_store()
+    claim_owner = job.lease_owner
+    payload = job.payload
+    report_id = payload.get('report_id') if isinstance(payload, dict) else None
+    if not isinstance(report_id, str) or not report_id:
+        report_id = None
+    if report_id is None:
+        await _execute_claimed_job(job, mode='recovery')
+        return
+    if _local_claim_conflict(report_id, claim_owner):
+        try:
+            store.defer(job.job_id, claim_owner, JOB_LOCK_RETRY_SECONDS)
+        except Exception as exc:
+            logger.warning("Publication job defer failed: %s", type(exc).__name__)
+        return
+    redis = _active_redis()
+    lock_redis = None
+    acquired = False
+    if redis is None:
+        if config.workers > 1:
+            try:
+                store.defer(job.job_id, claim_owner, JOB_LOCK_RETRY_SECONDS)
+            except Exception as exc:
+                logger.warning("Publication job defer failed: %s", type(exc).__name__)
+            return
+    else:
+        try:
+            acquired = await acquire_lock(
+                redis, _publish_lock_key(report_id), claim_owner, ttl=_PUBLISH_LOCK_TTL)
+        except Exception as exc:
+            if config.workers > 1:
+                logger.warning("Publication recovery lock unavailable (%s)",
+                               type(exc).__name__)
+                try:
+                    store.defer(job.job_id, claim_owner, JOB_LOCK_RETRY_SECONDS)
+                except Exception as defer_exc:
+                    logger.warning("Publication job defer failed: %s",
+                                   type(defer_exc).__name__)
+                return
+            logger.warning("Publication recovery lock unavailable; using local claim only (%s)",
+                           type(exc).__name__)
+            acquired = False
+            redis = None
+        if redis is not None and not acquired:
+            try:
+                store.defer(job.job_id, claim_owner, JOB_LOCK_RETRY_SECONDS)
+            except Exception as exc:
+                logger.warning("Publication job defer failed: %s", type(exc).__name__)
+            return
+    if acquired and redis is not None:
+        lock_redis = redis
+    renewal_task = None
+    _local_claim_add(report_id, claim_owner)
+    try:
+        if lock_redis is not None:
+            renewal_task = _start_lock_renewal(lock_redis, report_id, claim_owner)
+        await _execute_claimed_job(job, mode='recovery')
+    finally:
+        await _cancel_lock_renewal(renewal_task)
+        if lock_redis is not None:
+            await _release_publication_lock(lock_redis, report_id, claim_owner)
+        _local_claim_remove(report_id, claim_owner)
+
+
+async def _job_worker_loop():
+    while True:
+        try:
+            store = get_job_store()
+            try:
+                store.expire_orphans(max_age_seconds=JOB_ORPHAN_SECONDS)
+            except Exception as exc:
+                logger.warning("Publication orphan cleanup failed: %s", type(exc).__name__)
+            owner = f"{WORKER_ORIGIN}:{uuid4().hex}"
+            job = store.claim_next(
+                owner, JOB_LEASE_SECONDS, kinds=(PUBLISH_JOB_KIND,),
+                scope_keys=set(user_registrations.keys()))
+            if job is None:
+                await asyncio.sleep(JOB_POLL_SECONDS)
+                continue
+            try:
+                await _run_recovery_job(job)
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling() > 0:
+                    raise
+                logger.warning("Publication recovery job cancelled")
+            except Exception as exc:
+                logger.warning("Publication recovery job failed: %s", type(exc).__name__)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
+            logger.warning("Publication worker cancelled")
+        except Exception as exc:
+            logger.warning("Publication worker iteration failed: %s", type(exc).__name__)
+            try:
+                await asyncio.sleep(JOB_POLL_SECONDS)
+            except asyncio.CancelledError:
+                raise
 
 
 class _PublicationResponse(JSONResponse):
     """Hold a report through both response delivery and its background job."""
 
     def __init__(self, content: dict, report_id: Optional[str], background: BackgroundTasks,
-                 *, lock_redis=None, renewal_task=None):
+                 *, lock_redis=None, renewal_task=None, lock_owner: Optional[str] = None,
+                 job_id: Optional[str] = None, job_owner: Optional[str] = None,
+                 job_attempted=None):
         super().__init__(content, background=background)
         self.report_id = report_id
         self.lock_redis = lock_redis
         self.renewal_task = renewal_task
+        self.lock_owner = lock_owner or WORKER_ORIGIN
+        self.job_id = job_id
+        self.job_owner = job_owner
+        self.job_attempted = job_attempted
         # The endpoint has not yielded since checking the report and its status.
         if report_id:
-            _publishing_reports.add(report_id)
+            _local_claim_add(report_id, lock_owner if lock_owner is not None else None)
 
     async def __call__(self, scope, receive, send):
         try:
@@ -2231,11 +2816,20 @@ class _PublicationResponse(JSONResponse):
             try:
                 await _cancel_lock_renewal(self.renewal_task)
                 if self.report_id:
-                    await _release_publication_lock(self.lock_redis, self.report_id)
+                    await _release_publication_lock(
+                        self.lock_redis, self.report_id, self.lock_owner)
+                if (self.job_id and self.job_owner and self.job_attempted is not None
+                        and not (self.job_attempted[0] if isinstance(self.job_attempted, list)
+                                 else self.job_attempted)):
+                    try:
+                        get_job_store().cancel(self.job_id, self.job_owner)
+                    except Exception as exc:
+                        logger.warning("Publication job cancellation failed: %s",
+                                       type(exc).__name__)
             finally:
                 # A failed send skips Starlette's background tasks entirely.
                 if self.report_id:
-                    _publishing_reports.discard(self.report_id)
+                    _local_claim_remove(self.report_id, self.lock_owner)
 
 
 @_jobs.post("/api/v1/repo/{user_id}/apply-fix")
@@ -2280,6 +2874,8 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
             raise HTTPException(status_code=404, detail='Analysis report not found for this service')
         if record.fix_status == 'pushed':
             raise HTTPException(status_code=409, detail='This report already has a review branch')
+        if _active_publication_job_or_raise(report_id) is not None:
+            raise HTTPException(status_code=409, detail='This report is already being published')
         if report_id in _publishing_reports:
             raise HTTPException(status_code=409, detail='This report is already being published')
         blocker = _publication_blocker(record)
@@ -2288,8 +2884,7 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
         fixes = _stored_proposals(record)
     if not isinstance(fixes, list) or not fixes:
         raise HTTPException(status_code=400, detail="No fixes provided. Expected 'fixes' array.")
-    if any(not isinstance(fix, dict) or any(not isinstance(fix.get(key), str) or not fix[key].strip()
-           for key in ('target_file', 'original_code', 'suggested_code')) for fix in fixes):
+    if not _validate_publication_fixes(fixes):
         raise HTTPException(status_code=400, detail='Each fix requires a file, original code and suggested code')
 
     token = registration.access_token or registration.repo_token or ""
@@ -2309,127 +2904,75 @@ async def apply_fix_proposal(user_id: str, request: Request, background_tasks: B
     if not isinstance(commit_message, str):
         raise HTTPException(status_code=400, detail='Expected a text commit message')
 
+    payload = _publication_payload(
+        report_id, user_id, registration, fixes, branch_name, commit_message)
+    claim_owner = f"{WORKER_ORIGIN}:{uuid4().hex}"
+
     lock_redis = None
     renewal_task = None
+    job_id = None
     claimed = False
     if report_id is not None:
         lock_redis = await _acquire_publication_lock(
-            report_id, conflict_detail='This report is already being published')
+            report_id, conflict_detail='This report is already being published',
+            owner=claim_owner)
     try:
         if report_id is not None:
-            if report_id in _publishing_reports:
-                raise HTTPException(status_code=409, detail='This report is already being published')
             record = get_report_store().get(report_id)
             if not record or record.user_id != user_id or record.report_type != 'analysis':
                 raise HTTPException(status_code=404, detail='Analysis report not found for this service')
             if record.fix_status == 'pushed':
                 raise HTTPException(status_code=409, detail='This report already has a review branch')
+            if _active_publication_job_or_raise(report_id) is not None:
+                raise HTTPException(status_code=409, detail='This report is already being published')
+            if report_id in _publishing_reports:
+                raise HTTPException(status_code=409, detail='This report is already being published')
             blocker = _publication_blocker(record)
             if blocker:
                 raise HTTPException(status_code=409, detail=blocker)
             fixes = _stored_proposals(record)
             if not isinstance(fixes, list) or not fixes:
                 raise HTTPException(status_code=400, detail="No fixes provided. Expected 'fixes' array.")
-            if any(not isinstance(fix, dict) or any(not isinstance(fix.get(key), str) or not fix[key].strip()
-                   for key in ('target_file', 'original_code', 'suggested_code')) for fix in fixes):
+            if not _validate_publication_fixes(fixes):
                 raise HTTPException(status_code=400, detail='Each fix requires a file, original code and suggested code')
-            _publishing_reports.add(report_id)
+
+        try:
+            job = get_job_store().enqueue_claimed(
+                PUBLISH_JOB_KIND, payload, subject_id=report_id or '',
+                scope_key=user_id, max_attempts=JOB_MAX_ATTEMPTS,
+                owner=claim_owner, lease_seconds=JOB_LEASE_SECONDS)
+        except Exception as exc:
+            logger.warning("Publication queue enqueue failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503,
+                                detail='Publication queue unavailable') from None
+        job_id = job.job_id
+        if report_id is not None:
+            _local_claim_add(report_id, claim_owner)
             claimed = True
-            renewal_task = _start_lock_renewal(lock_redis, report_id)
-
-        github_service = get_github_service()
-
-        def record_status(status, branch_url='', compare_url=''):
-            if report_id:
-                try:
-                    get_report_store().update_branch_info(report_id, branch_name, branch_url, compare_url, status)
-                except Exception:
-                    logger.exception('Could not record branch status for report %s', report_id)
-
-        async def _apply_and_push():
-            try:
-                base_branch = registration.base_branch or "main"
-                try:
-                    if user_registrations.get(user_id) is not registration or user_id not in user_repos:
-                        raise RuntimeError('Registration changed before publication')
-                    commit_sha = await github_service.publish_fixes(user_id, base_branch, branch_name, fixes,
-                                                                    commit_message, token)
-                except Exception:
-                    logger.exception('Review publication failed for %s', user_id)
-                    commit_sha = None
-                applied = len({fix['target_file'] for fix in fixes})
-                if commit_sha:
-                    repo = _normalize_repo_url(registration.repo_url)
-                    branch_url = compare_url = ''
-                    if re.fullmatch(r'github\.com/[\w.-]+/[\w.-]+', repo):
-                        branch_url = f"https://{repo}/tree/{quote(branch_name)}"
-                        compare_url = f"https://{repo}/compare/{quote(base_branch)}...{quote(branch_name)}"
-
-                    record_status('pushed', branch_url, compare_url)
-                    logger.info('Review branch pushed for %s: %s', user_id, branch_url or branch_name)
-                    await manager.broadcast_dashboard({
-                        "type": "fix",
-                        "report_id": report_id,
-                        "fix_status": "pushed",
-                        "message": f"[{user_id}] Fix pushed: {branch_name} ({applied} file(s) modified)",
-                        "user_id": user_id,
-                        "branch_url": branch_url,
-                        "compare_url": compare_url,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                    })
-
-                    # Send email notification about the fix branch
-                    cfg = get_config()
-                    to_email = registration.notification_email or registration.email or cfg.email.admin_email
-                    if cfg.email.enable_notifications and to_email:
-                        email_service = get_email_service()
-                        links = (f'<p><a href="{compare_url}">Review changes and create PR</a></p>'
-                                 f'<p><a href="{branch_url}">View branch</a></p>') if compare_url else ''
-                        try:
-                            await email_service.send_generic_email(
-                                to_email=to_email,
-                                subject=f"AutoCure review branch published: {branch_name}",
-                                html_body=f"""
-                                <h2>AutoCure review branch published</h2>
-                                <p>Your requested changes are ready for review.</p>
-                                <ul>
-                                    <li><strong>Branch:</strong> {escape(branch_name)}</li>
-                                    <li><strong>Commit:</strong> {commit_sha[:8]}</li>
-                                    <li><strong>Files Modified:</strong> {applied}</li>
-                                </ul>
-                                {links}
-                                """,
-                            )
-                        except Exception as e:
-                            logger.warning("Fix notification failed: %s", type(e).__name__)
-                else:
-                    record_status('failed')
-                    logger.error(f"Push failed for {user_id} branch {branch_name}")
-                    await manager.broadcast_dashboard({
-                        "type": "fix",
-                        "report_id": report_id,
-                        "fix_status": "failed",
-                        "message": f"[{user_id}] Fix commit/push failed for {branch_name}",
-                        "user_id": user_id,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                    })
-            except Exception:
-                logger.exception('Apply-fix pipeline failed for %s', user_id)
-            finally:
-                await _release_publication_lock(lock_redis, report_id)
-
-        background_tasks.add_task(_apply_and_push)
+            renewal_task = _start_lock_renewal(lock_redis, report_id, claim_owner)
+        attempted = [False]
+        background_tasks.add_task(
+            _run_claimed_publication_job, job_id, claim_owner, lock_redis,
+            report_id, attempted)
         return _PublicationResponse({
             "status": "queued",
             "message": f"Applying {len(fixes)} fix(es) to branch '{branch_name}'",
             "branch_name": branch_name,
             "fixes_count": len(fixes),
-        }, report_id, background_tasks, lock_redis=lock_redis, renewal_task=renewal_task)
+        }, report_id, background_tasks, lock_redis=lock_redis,
+            renewal_task=renewal_task, lock_owner=claim_owner, job_id=job_id,
+            job_owner=claim_owner, job_attempted=attempted)
     except BaseException:
         await _cancel_lock_renewal(renewal_task)
-        await _release_publication_lock(lock_redis, report_id)
-        if claimed:
-            _publishing_reports.discard(report_id)
+        if job_id:
+            try:
+                get_job_store().cancel(job_id, claim_owner)
+            except Exception as exc:
+                logger.warning("Publication job cancellation failed: %s",
+                               type(exc).__name__)
+        await _release_publication_lock(lock_redis, report_id, claim_owner)
+        if claimed and report_id:
+            _local_claim_remove(report_id, claim_owner)
         raise
 
 
@@ -3591,13 +4134,19 @@ async def delete_report(report_id: str):
     conflict = 'Wait for the review branch push to finish before deleting this report.'
     if report_id in _publishing_reports:
         raise HTTPException(status_code=409, detail=conflict)
+    if _active_publication_job_or_raise(report_id) is not None:
+        raise HTTPException(status_code=409, detail=conflict)
     store = get_report_store()
     rec = store.get(report_id)
     if not rec:
         raise HTTPException(status_code=404, detail="Report not found")
-    lock_redis = await _acquire_publication_lock(report_id, conflict_detail=conflict)
+    delete_owner = f"{WORKER_ORIGIN}:delete:{uuid4().hex}"
+    lock_redis = await _acquire_publication_lock(
+        report_id, conflict_detail=conflict, owner=delete_owner)
     try:
         if report_id in _publishing_reports:
+            raise HTTPException(status_code=409, detail=conflict)
+        if _active_publication_job_or_raise(report_id) is not None:
             raise HTTPException(status_code=409, detail=conflict)
         if not store.get(report_id):
             raise HTTPException(status_code=404, detail="Report not found")
@@ -3607,7 +4156,7 @@ async def delete_report(report_id: str):
         except OSError as exc:
             raise HTTPException(status_code=503, detail='Report file unavailable. Check file access and try again.') from exc
     finally:
-        await _release_publication_lock(lock_redis, report_id)
+        await _release_publication_lock(lock_redis, report_id, delete_owner)
     return {"status": "deleted", "report_id": report_id}
 
 

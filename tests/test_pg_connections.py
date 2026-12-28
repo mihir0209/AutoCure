@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from database import pg_auth, pg_report_store, pg_token_store
+from database import job_store, pg_auth, pg_report_store, pg_token_store
 
 
 class _LockCursor:
@@ -23,7 +23,7 @@ class _LockCursor:
 
 
 class _LockConnection:
-    """Minimal connection able to hold the constructor schema advisory lock."""
+    """Minimal connection able to hold a constructor schema advisory lock."""
 
     def __init__(self):
         self.autocommit = False
@@ -41,6 +41,7 @@ class _LockConnection:
     (pg_auth, pg_auth.PgAuthManager),
     (pg_report_store, pg_report_store.PgReportStore),
     (pg_token_store, pg_token_store.PgTokenStore),
+    (job_store, job_store.PgJobStore),
 ])
 def test_literal_connection_parameters_and_closure(monkeypatch, module, store):
     password = r"a synthetic 'quoted' value\with\slashes"
@@ -52,7 +53,7 @@ def test_literal_connection_parameters_and_closure(monkeypatch, module, store):
         monkeypatch.setattr(store, '_seed_admin', lambda self: None)
     connect = Mock()
     monkeypatch.setattr(module.psycopg2, 'connect', connect)
-    if store is pg_auth.PgAuthManager:
+    if store in (pg_auth.PgAuthManager, job_store.PgJobStore):
         lock_connection = _LockConnection()
         connect.return_value = lock_connection
         instance = store()
@@ -61,9 +62,12 @@ def test_literal_connection_parameters_and_closure(monkeypatch, module, store):
                                         user="host's user", password=password)
         assert lock_connection.autocommit is True
         assert lock_connection.closed == 1
+        expected_lock = ("SELECT pg_advisory_lock(hashtext('autocure_auth_schema'))"
+                         if store is pg_auth.PgAuthManager
+                         else "SELECT pg_advisory_lock(hashtext('autocure_job_schema'))")
         assert lock_connection.executed == [
-            "SELECT pg_advisory_lock(hashtext('autocure_auth_schema'))",
-            "SELECT pg_advisory_unlock(hashtext('autocure_auth_schema'))",
+            expected_lock,
+            expected_lock.replace('pg_advisory_lock', 'pg_advisory_unlock'),
         ]
         connect.reset_mock()
         connect.return_value = Mock()

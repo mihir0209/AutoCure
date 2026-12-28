@@ -191,9 +191,13 @@ def test_post_apply_fix_proposal_success(client, offline_server):
     assert resp_alias.status_code == 200
     assert resp_alias.json()["status"] == "queued"
     assert github.publish_fixes.await_count == 2
-    github.publish_fixes.assert_awaited_with('test-service', 'main', fix_payload['branch_name'],
-                                             fix_payload['fixes'], fix_payload['commit_message'],
-                                             REGISTRATION['repo_token'])
+    first_call, second_call = github.publish_fixes.await_args_list
+    for call in (first_call, second_call):
+        assert call.args == ('test-service', 'main', fix_payload['branch_name'],
+                             fix_payload['fixes'], fix_payload['commit_message'],
+                             REGISTRATION['repo_token'])
+        assert call.kwargs.get('replay_state') is None
+        assert callable(call.kwargs.get('on_expected'))
 
 
 def test_publish_from_saved_report_tracks_failures_retry_and_success(client, registered_report_id, offline_server):
@@ -220,6 +224,7 @@ def test_publish_from_saved_report_tracks_failures_retry_and_success(client, reg
     assert updated['branch_url'] == f'https://github.com/test/repo/tree/{branch}'
     assert updated['compare_url'] == f'https://github.com/test/repo/compare/main...{branch}'
     assert github.publish_fixes.await_args.args[3] == saved['proposals']
+    assert callable(github.publish_fixes.await_args.kwargs.get('on_expected'))
     assert client.post(endpoint, json=payload).status_code == 409
     assert github.publish_fixes.await_count == 2
 

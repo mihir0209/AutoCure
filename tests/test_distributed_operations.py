@@ -1138,7 +1138,7 @@ async def test_publication_lock_shared_flags_conflict_and_cleanup(offline_server
         report_id = _save_proposal_for(main, tmp_path, 'dist-lock')
         started, release = asyncio.Event(), asyncio.Event()
 
-        async def publish(user_id, base, branch, *args):
+        async def publish(user_id, base, branch, *args, **kwargs):
             started.set()
             await asyncio.wait_for(release.wait(), timeout=5)
             return 'abc123'
@@ -1150,7 +1150,8 @@ async def test_publication_lock_shared_flags_conflict_and_cleanup(offline_server
             try:
                 await asyncio.wait_for(started.wait(), timeout=5)
                 key = f'{main.PUBLISH_LOCK_PREFIX}{report_id}'
-                assert fake.locks.get(key) == main.WORKER_ORIGIN
+                assert fake.locks.get(key).startswith(main.WORKER_ORIGIN + ':')
+                assert fake.locks.get(key).split(':', 1)[0] == main.WORKER_ORIGIN
                 assert fake.ttls[key] == 300
                 assert report_id in main._publishing_reports
                 meta = (await http.get(f'/api/v1/reports/{report_id}')).json()
@@ -1194,8 +1195,8 @@ async def test_apply_post_acquire_failures_release_lock_claim_and_renewal(
     renewal_tasks = []
     original_start = main._start_lock_renewal
 
-    def capture_renewal(redis, report_id):
-        task = original_start(redis, report_id)
+    def capture_renewal(redis, report_id, owner=None):
+        task = original_start(redis, report_id, owner)
         renewal_tasks.append(task)
         return task
 
@@ -1219,10 +1220,15 @@ async def test_apply_post_acquire_failures_release_lock_claim_and_renewal(
             failed = await http.post('/api/v1/repo/dist-fail/apply-fix',
                                      json=dict(report_id=report_id,
                                                branch_name='review/fail'))
-        assert failed.status_code == 500
+        assert failed.status_code == 200 and failed.json()['status'] == 'queued'
         assert key not in fake.locks and report_id not in main._publishing_reports
         assert len(renewal_tasks) == 1 and renewal_tasks[-1].done()
         assert renewal_tasks[-1].cancelled()
+        jobs = main.get_job_store().list_jobs(kind=main.PUBLISH_JOB_KIND)
+        job = next(j for j in jobs if j.subject_id == report_id)
+        assert job.status == 'pending' and job.attempts == 1
+        assert job.last_error == 'OSError'
+        assert main.get_job_store().cancel(job.job_id) is True
 
         report_id2 = _save_proposal_for(main, tmp_path, 'dist-fail')
 
@@ -1239,6 +1245,9 @@ async def test_apply_post_acquire_failures_release_lock_claim_and_renewal(
         assert key2 not in fake.locks and report_id2 not in main._publishing_reports
         assert len(renewal_tasks) == 2 and renewal_tasks[-1].done()
         assert renewal_tasks[-1].cancelled()
+        job2 = next(j for j in main.get_job_store().list_jobs(
+            kind=main.PUBLISH_JOB_KIND) if j.subject_id == report_id2)
+        assert job2.status == 'cancelled'
 
 
 @pytest.mark.asyncio
@@ -1332,8 +1341,8 @@ async def test_publication_lock_redis_error_single_vs_multi_and_revalidation(
         report_race = _save_proposal_for(main, tmp_path, 'dist-errors')
         original_acquire = main._acquire_publication_lock
 
-        async def acquire_then_push(report_id, *, conflict_detail):
-            redis = await original_acquire(report_id, conflict_detail=conflict_detail)
+        async def acquire_then_push(report_id, *, conflict_detail, **kwargs):
+            redis = await original_acquire(report_id, conflict_detail=conflict_detail, **kwargs)
             main.get_report_store().update_branch_info(report_id, 'x', '', '', 'pushed')
             return redis
 
@@ -1349,8 +1358,8 @@ async def test_publication_lock_redis_error_single_vs_multi_and_revalidation(
         # Delete re-fetches after acquiring and releases on a concurrent disappearance.
         report_gone = _save_proposal_for(main, tmp_path, 'dist-errors')
 
-        async def acquire_then_delete(report_id, *, conflict_detail):
-            redis = await original_acquire(report_id, conflict_detail=conflict_detail)
+        async def acquire_then_delete(report_id, *, conflict_detail, **kwargs):
+            redis = await original_acquire(report_id, conflict_detail=conflict_detail, **kwargs)
             main.get_report_store().delete_with_file(report_id)
             return redis
 

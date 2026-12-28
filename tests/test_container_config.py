@@ -26,7 +26,7 @@ def test_build_context_is_an_allowlist():
     sources = {name for name in tracked.decode().split('\0')
                if runtime.fullmatch(name) and not name.endswith('.test.js')}
     assert {'src/main.py', 'src/static/js/app.js', 'src/database/schema.sql',
-            'src/distributed.py'} <= sources
+            'src/distributed.py', 'src/database/job_store.py'} <= sources
     expected = {'Dockerfile', 'requirements.txt', 'requirements/py312.txt', 'docker/entrypoint.py'} | sources
     assert rules[0] == '**' and len(rules) == len(expected) + 1
     assert set(rules[1:]) == {'!' + name for name in expected}

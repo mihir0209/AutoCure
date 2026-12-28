@@ -217,11 +217,15 @@ python scripts/verify_integration.py workload
 - `recovery` interrupts a real patch transaction. The supervisor must observe
   child exit 73 and confirm the process tree has stopped before the drill checks
   workspace exclusion, restores the exact bytes and mode and tries another rollback.
-- `operations` takes an offline backup of all three SQLite databases, report
-  files and checkout. It verifies the restored tree before reopening it. The
-  second of four servers exits with code 74 after creating a local review ref.
-  Two restarts check the stale report, a single conditional repair and duplicate
-  rejection (HTTP 409). Neither restart may try to publish again.
+- `operations` takes an offline backup of the SQLite databases (including
+  `jobs.db`), report files and checkout. It verifies the restored tree before
+  reopening it. The second of four servers exits with code 74 after creating a
+  local review ref and leaving a durable running job with checkpoint progress.
+  A read-only observer with publication guard verifies no early retry while
+  reporting remains pending/publishing. Lease expiry is then simulated, and the
+  fourth writable server recovers the job by replaying the checkpoint without
+  new pushes or ref changes, updates the report to pushed/job succeeded, and
+  rejects a duplicate apply (HTTP 409).
 - `workload` sends 400 ordered events from four simultaneous WebSocket clients
   and verifies delivery within 30 seconds. Ten interleaved health probes each
   have a five-second limit. Two services then have 45 seconds to receive their

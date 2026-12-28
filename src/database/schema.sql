@@ -381,6 +381,28 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     username TEXT NOT NULL,
     expires_at DOUBLE PRECISION NOT NULL
 );
+CREATE TABLE IF NOT EXISTS jobs (
+    job_id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    subject_id TEXT NOT NULL DEFAULT '',
+    scope_key TEXT NOT NULL DEFAULT '',
+    idempotency_key TEXT UNIQUE,
+    payload_json TEXT NOT NULL,
+    progress_json TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    available_at DOUBLE PRECISION NOT NULL,
+    lease_owner TEXT NOT NULL DEFAULT '',
+    lease_expires_at DOUBLE PRECISION,
+    last_error TEXT NOT NULL DEFAULT '',
+    result_json TEXT NOT NULL DEFAULT '',
+    created_at DOUBLE PRECISION NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL,
+    finished_at DOUBLE PRECISION
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, available_at);
+CREATE INDEX IF NOT EXISTS idx_jobs_subject ON jobs(kind, subject_id, status);
 
 -- Token registrations (mirrors tokens.db/registrations)
 CREATE TABLE IF NOT EXISTS token_registrations (

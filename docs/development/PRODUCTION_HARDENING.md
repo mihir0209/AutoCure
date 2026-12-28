@@ -9,14 +9,20 @@ Phase H1 is committed locally as `ec8e1d0847e422587e4d5e157c857b719f89d36d`
 `64ae9b9220d64a2dfc8b7222f83732a6abb290dd` (tree
 `80375cfc422b4118b825e01d0af0ddde364447d9`), H4 as
 `9b2e1bf85b92abb7da7b04335b1582a95d42d165` (tree
-`cfc52a938eac58e282783bcb884e3fe8f4ce09a9`), and H5 is specified in
-[H5_DISTRIBUTED](H5_DISTRIBUTED.md) and implemented locally on the hardening
-branch (persistent hashed DB sessions, scoped bootstrap revocation, Redis event
-bridge, distributed publication lock and explicit multi-worker guards). The
-completed trusted-local roadmap is in [ROADMAP](ROADMAP.md). These phases are
-bounded security checkpoints, not production-readiness claims; H5 does not
-add a durable job queue/outbox, Redis cluster support or cross-worker
-registration synchronization, and nothing in this branch is published remotely.
+`cfc52a938eac58e282783bcb884e3fe8f4ce09a9`), H5 is committed locally as
+`5d9f9425b0a72f8d4f85137ccfdb667998b02388` (tree
+`2ae6d930b8a49728d0fcdc4d2ed3bf124907feb3`), and H6 is specified in
+[H6_DURABLE_PUBLICATION](H6_DURABLE_PUBLICATION.md) and implemented locally on
+the hardening branch (durable SQLite/PostgreSQL publication outbox,
+lease/heartbeat/recovery, active-job visibility and checkpointed
+replay-idempotent Git branch publication). H5 added persistent hashed DB
+sessions, scoped bootstrap revocation, the Redis event bridge, distributed
+publication lock and explicit multi-worker guards. The completed trusted-local
+roadmap is in [ROADMAP](ROADMAP.md). These phases are bounded security
+checkpoints, not production-readiness claims; H6 durably queues explicit apply-
+fix publications only, and does not add durable jobs for analysis/review/clone/
+sync/periodic work, Redis cluster support or cross-worker registration
+synchronization, and nothing in this branch is published remotely.
 
 ## Why this smaller first slice
 
@@ -39,9 +45,15 @@ Deferred to later separately reviewed phases:
   webhook policy and deployment/container hardening — [H4_LIMITS_WEBHOOKS](H4_LIMITS_WEBHOOKS.md).
 - **H5:** persistent DB-backed sessions/scoped bootstrap, Redis event bridge,
   distributed publication lock and authenticated-Redis/PostgreSQL multi-worker
-  guards — [H5_DISTRIBUTED](H5_DISTRIBUTED.md). Explicit non-goals: no durable
-  job queue/outbox, no Redis cluster, no cross-worker registration/checkout/
-  active-status sync.
+  guards — [H5_DISTRIBUTED](H5_DISTRIBUTED.md). Explicit non-goals: no Redis
+  cluster and no cross-worker registration/checkout/active-status sync.
+- **H6:** durable SQLite/PostgreSQL publication outbox for explicit apply-fix
+  publications, lease/heartbeat/orphan recovery, active-job visibility,
+  checkpointed replay-idempotent Git publishing and four-server recovery drill
+  — [H6_DURABLE_PUBLICATION](H6_DURABLE_PUBLICATION.md). Explicit non-goals:
+  no durable queue for analysis, branch/PR/commit review, clone, sync or
+  periodic jobs; no cross-worker registration sync, Redis cluster, hosted CI or
+  live provider validation.
 
 ## Alternatives considered for H1
 
@@ -71,6 +83,25 @@ Deferred to later separately reviewed phases:
   hash without closing a new login's socket. Service ingestion
   `/ws/logs/{user_id}` remains a trusted-network endpoint without session
   revocation because it has no session auth.
+- **H6 durable publication limits:** only explicit apply-fix publication jobs
+  are persisted in SQLite `data/jobs.db` or PostgreSQL `jobs`; analysis,
+  branch/PR/commit review, clone, sync, periodic pulls and other notifications
+  remain in-process/ephemeral. Workers claim publication jobs only for their
+  locally loaded registrations (`scope_keys`), so a job for a newly registered
+  service waits until an eligible worker loads that registration (restart/reload
+  limit, no cross-worker registration sync). Orphan jobs older than 24 hours are
+  terminalized/ignored; expired running jobs at/past max attempts terminalize
+  regardless of scope. Broadcast/email have a persisted `notify_started` marker
+  and are at-most-once/best-effort: a crash before the marker can lose the
+  notification, and a crash after it never duplicates it. Recovery checks
+  exact origin/checkout identity, exact `ls-remote` refnames and candidate
+  commit identity (`tree`, first `parent`, SHA-256 commit-message digest)
+  without shared `FETCH_HEAD`; a mismatched existing branch fails safely
+  without overwriting. Job-store outages return HTTP 503
+  `Publication queue unavailable` for apply/delete while metadata/list fall
+  back; operators inspect/retry/cancel rows via `JobStore.list_jobs`/
+  `JobStore.cancel` using the runbook in `docs/OPERATIONS.md`. No hosted CI,
+  live provider or deployment validation is added by H6.
 - Password hashing upgrades only on successful login or `change_password`;
   inactive legacy rows stay legacy until used or explicitly changed. No password
   minimum/weak-list policy change is included in H1 (H2 scope).
@@ -344,7 +375,7 @@ healing suite). Sensitivity is verified by the exact archived-parent procedure
 in section 5. No container/Compose verification is required for H1 because no
 container, dependency, `.dockerignore` or Compose file changes; existing
 container config tests remain unchanged. A fresh independent implementation
-review is required before commit and push. H1 must not be combined with H2–H5.
+review is required before commit and push. H1 must not be combined with H2–H6.
 
 After H1, separately review H2 (profiles, startup guards, bootstrap/legacy
 accounts, access-control matrix, CSRF/CORS and WebSocket auth), H3 (token

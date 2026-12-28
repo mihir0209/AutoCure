@@ -387,7 +387,7 @@ async def test_concurrent_publication_cannot_overwrite_the_successful_branch(off
     main, github, _ = offline_server
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def publish(user_id, base, branch, *args):
+    async def publish(user_id, base, branch, *args, **kwargs):
         if branch != 'review/first':
             return None
         started.set()

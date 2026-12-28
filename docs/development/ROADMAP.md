@@ -34,8 +34,10 @@ Reviews are read-only; the lead records and resolves findings.
 - Publication is explicit, registration-bound, and creates a new review ref.
   It must preserve the base branch and unrelated checkout work.
 - Mock analysis and unexecuted suggested tests remain labeled as such.
-- SQLite and PostgreSQL remain supported. Background jobs, sockets and
-  publication reservations remain process-local; use one application worker.
+- SQLite and PostgreSQL remain supported. H5/H6 make auth sessions, publication
+  locks/jobs and publication recovery durable/multi-worker-aware; other
+  background jobs, sockets and checkouts remain process-local snapshots (see
+  architecture/operations limits).
 - Experimental healers remain explicit imports; cascading previews stay read-only.
 
 ## Delegation and integration
