@@ -119,6 +119,35 @@ class TokenStore:
             """, (user_id, email, repo_url, encoded_token, base_branch, notification_email, owner, created_at))
             conn.commit()
 
+    def create_registration(
+        self,
+        user_id: str,
+        email: str = "",
+        repo_url: str = "",
+        repo_token: str = "",
+        base_branch: str = "main",
+        notification_email: Optional[str] = None,
+        owner: str = "",
+        created_at: Optional[str] = None,
+    ) -> bool:
+        """Insert a registration only if the ID is absent (cross-worker conflict check)."""
+        encoded_token = self._encode_for_save(repo_token)
+        with closing(self._conn()) as conn:
+            try:
+                cur = conn.execute(
+                    """INSERT INTO registrations
+                           (user_id, email, repo_url, repo_token, base_branch,
+                            notification_email, owner, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))""",
+                    (user_id, email, repo_url, encoded_token, base_branch,
+                     notification_email, owner, created_at),
+                )
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                return False
+            conn.commit()
+            return cur.rowcount == 1
+
     def get_registration(self, user_id: str) -> Optional[Dict[str, Any]]:
         """Get a single user registration with decrypted token."""
         with closing(self._conn()) as conn:

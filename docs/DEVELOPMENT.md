@@ -4,6 +4,10 @@ Use a disposable environment with trusted source. These tests run Python, Git
 and Node processes as your user; they are not a sandbox for untrusted projects.
 The [development roadmap](development/ROADMAP.md) records the protected behavior
 and the separate authorization needed for live external checks or publication.
+H7 cross-worker registration/checkout synchronization adds authoritative
+token-store events/reconciliation and checkout maintenance locks; its focused
+coverage lives in `tests/test_distributed_state.py` and the existing lifespan,
+distributed, review and integration lanes.
 
 ## Full application lane
 

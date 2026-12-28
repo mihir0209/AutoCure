@@ -109,6 +109,31 @@ class PgTokenStore:
                         owner = EXCLUDED.owner
                 """, (user_id, email, repo_url, encoded_token, base_branch, notification_email, owner, created_at))
 
+    def create_registration(
+        self,
+        user_id: str,
+        email: str = "",
+        repo_url: str = "",
+        repo_token: str = "",
+        base_branch: str = "main",
+        notification_email: Optional[str] = None,
+        owner: str = "",
+        created_at: Optional[str] = None,
+    ) -> bool:
+        """Insert a registration only if the ID is absent (cross-worker conflict check)."""
+        encoded_token = self._encode_for_save(repo_token)
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute("""
+                    INSERT INTO token_registrations
+                        (user_id, email, repo_url, repo_token, base_branch, notification_email, owner, created_at)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s, now()::text))
+                    ON CONFLICT (user_id) DO NOTHING
+                    RETURNING user_id
+                """, (user_id, email, repo_url, encoded_token, base_branch,
+                      notification_email, owner, created_at))
+                return cur.fetchone() is not None
+
     def get_registration(self, user_id: str) -> Optional[Dict[str, Any]]:
         with self._conn() as conn:
             with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:

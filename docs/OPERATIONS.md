@@ -100,17 +100,62 @@ operator.
   return 503 `Publication lock unavailable`, and single-worker Redis lock errors
   log a bounded warning and use only the local claim. Delete/apply revalidate
   under the lock and release on failure/cancellation.
-- Explicit per-worker limits (no cross-worker registration sync): registrations,
-  owners, `user_repos`, active service connections/status and repository
-  checkouts are process-local snapshots loaded at startup. Job/update/apply
-  routes require the accepting worker to hold the registration: use sticky
-  routing or restart all workers after registration changes. Do not point
-  multiple workers at one checkout for writes; checkouts are per-worker/local.
-  Periodic pull runs per worker unless `GIT_PULL_INTERVAL=0`. Active status is
-  per-worker. Dashboard/list publishing flags consult local state, durable
-  active publication jobs and the Redis lock. Publication jobs are durable
-  (see H6 below); all other background jobs remain in-process/ephemeral. There
-  is no Redis cluster support.
+- Remaining per-worker live limits (H7 synchronizes persisted registrations,
+  owners and checkouts): active service connections/status and in-memory log
+  buffers remain process-local. Periodic pulls run per worker unless
+  `GIT_PULL_INTERVAL=0` and each uses the H7 checkout lock (busy skips).
+  Dashboard/list publishing flags consult local state, durable active
+  publication jobs and the Redis lock. Publication jobs are durable (see H6
+  below); all other background jobs remain in-process/ephemeral. There is no
+  Redis cluster support.
+
+## H7 cross-worker registration and checkout synchronization operations
+
+- Registration state: successful `POST /api/v1/register`, `DELETE
+  /api/v1/user/{user_id}`, remote `registration` events (`{action, user_id}`)
+  and periodic reconciliation read the shared token store authoritatively and
+  update local maps under a loop-local state lock (reset per lifespan/test
+  fixture). Create uses insert-only `create_registration` so duplicate creates
+  return 409 without overwriting tokens/owners; delete removes local row/maps,
+  clears log buffers and closes the local service socket without deleting
+  checkout files. Changed upserts replace object identity; token/email/owner
+  metadata-only updates with unchanged URL/base/created_at preserve the repo
+  mapping/socket/log buffers, while URL/base/created_at/other changes or
+  delete/removal clear repo mapping, logs/errors and close any stale service
+  socket. Malformed post-read rows, corrupt-token/snapshot read errors log
+  class/field-only warnings and leave local state unchanged; secret values,
+  URLs, tokens, emails and exception text are never logged.
+- Event/multi-worker reconciliation: workers publish secret-free registration
+  events and skip their own origin; each worker with `AUTOCURE_WORKERS>1` runs
+  a 10-second reconciliation loop (`REGISTRATION_SYNC_SECONDS`) that applies
+  missed/changed rows, removes absent rows and schedules missing checkouts.
+  `AUTOCURE_WORKERS=1` relies on startup load/events/local requests and runs no
+  background reconciliation task. Inspect server logs for bounded
+  `Registration sync failed`/`Stored registration validation failed`/
+  `Registration reconciliation failed` class-only warnings.
+- Checkout maintenance lock and retries: clone/inspect/pull operations acquire
+  Redis checkout lock `autocure:checkout:<user_id>`
+  (`CHECKOUT_LOCK_TTL=300`, renewal 100s, unique owner, owner-checked release)
+  plus a bounded-wait reference-counted per-user local lock (poisoned
+  tombstones retained until shutdown for cancelled holders). Busy waits
+  use `CHECKOUT_LOCK_WAIT_SECONDS=30`; busy/deferred never consumes failure
+  attempts and retries after `CHECKOUT_ATTACH_DEFER_SECONDS=5`. Real attach
+  failures retry at most 3 times with `CHECKOUT_ATTACH_RETRY_DELAYS` 5/30/120
+  seconds before stopping until registration change or manual `/sync`.
+  `POST /api/v1/repo/{user_id}/sync` resets failure state and schedules missing
+  repo attach independent of worker count. Redis errors fail closed for
+  multi-worker (deferred) and fall back to local lock for single-worker;
+  Redis key loss/restart during an active pre-bounded Git operation (clone +
+  inspect worst ~165s, pull ~120s vs 300s TTL) is a documented residual—do
+  not flush/evict lock keys during checkouts. H6 publication Git work is not
+  serialized by this lock; overlapping pull/attach/another publication can
+  cause Git lock contention—retry/reconcile unsafe outcomes per H6.
+- Deletion/readiness: `/status` and `/api/v1/repos/registered` reflect local
+  checkout mapping (eventually ready on workers after attachment); deleting a
+  registration closes local service sockets/clears logs but leaves checkout
+  files on disk. In-flight analysis/review tasks check registration identity
+  and stop; live connection/log buffers remain per-worker and are bridged by
+  H5 events when Redis is healthy.
 
 ## H6 durable publication outbox and recovery operations
 
@@ -252,20 +297,21 @@ operator.
 | Observation | Action |
 | --- | --- |
 | Quickstart or application startup fails | Check the selected interpreter, dependencies, free disk space, private directory permissions and occupied port. For PostgreSQL verify the original database, credentials and connectivity before restarting. A new empty database can hide missing data. |
-| Redis is unavailable | Single-worker apps run with cache misses, no event bridge and rate limits through the fail-closed local sliding-window limiter (never fail-open); publication logs a bounded warning and uses only the local claim (or defers recovery if a local claim is held); durable publication jobs remain pending and recover when Redis/worker processing is available. Multi-worker startup (`AUTOCURE_WORKERS>1`) fails closed because PostgreSQL + authenticated Redis are required; publication lock errors return 503 `Publication lock unavailable` or defer recovery. Pause senders if distributed buffering/counters/realtime delivery matters. Restore the intended authenticated instance and verify fresh writes/job recovery. Previous in-memory logs/counters and queued distributed events may be lost; local limiter state resets on restart. Compose requires healthy password-protected Redis and PostgreSQL for startup. |
+| Redis is unavailable | Single-worker apps run with cache misses, no event bridge and rate limits through the fail-closed local sliding-window limiter (never fail-open); publication logs a bounded warning and uses only the local claim (or defers recovery if a local claim is held); durable publication jobs remain pending and recover when Redis/worker processing is available. H7 checkout maintenance falls back to local lock for single-worker and defers fail-closed for multi-worker; multi-worker reconciliation converges registrations/checkouts once dependencies/workers recover. Multi-worker startup (`AUTOCURE_WORKERS>1`) fails closed because PostgreSQL + authenticated Redis are required; publication lock errors return 503 `Publication lock unavailable` or defer recovery. Pause senders if distributed buffering/counters/realtime delivery matters. Restore the intended authenticated instance and verify fresh writes/job recovery. Previous in-memory logs/counters and queued distributed events may be lost; local limiter state resets on restart. Compose requires healthy password-protected Redis and PostgreSQL for startup. |
 | A report is missing or its HTML cannot open | Check the database selection, absolute `file_path`, mounts, access and matching backup. Avoid deleting or recreating rows during diagnosis. |
 | A proposal or notification is missing | Check the selected provider, unavailable or low-confidence result, notification settings, saved report and `email_sent`. A successful report save does not guarantee delivery. Do not disable TLS or repeatedly resubmit errors. |
 | A service is detached after restart | Compare the saved registration and base branch to the actual checkout and original remote. Preserve local edits. Never point an old proposal at a replacement repository. |
 
-`auth_sessions` rows and publication outbox jobs survive restart/workers, while
-service connections, log buffers, registrations/owners/checkouts, active jobs
-for review/analysis/clone/sync and active status remain per-worker local state.
+`auth_sessions` rows, publication outbox jobs and persisted registrations/owners
+survive restart/workers, and H7 converges local registrations/owners/checkouts
+across workers; service connections, log buffers, active jobs for
+review/analysis/clone/sync and active status remain per-worker local state.
 Publication reservations use the Redis lock across workers when available plus
 durable job rows (single-worker falls back to local claim on Redis errors;
 multi-worker returns 503 on lock errors or defers recovery). Reconnect clients
-and check which worker holds a registration after a restart. Check for lost
-work before resubmitting. There is no durable outbox for non-publication jobs
-or automatic delivery guarantee.
+and verify checkout readiness with H7 reconciliation; check for lost work
+before resubmitting. There is no durable outbox for non-publication jobs or
+automatic delivery guarantee.
 
 ## Authentication data and H1 upgrade rollback
 

@@ -89,6 +89,16 @@ JOB_MAX_ATTEMPTS = 3
 JOB_RETRY_DELAYS = (5, 30, 120)
 JOB_LOCK_RETRY_SECONDS = 5
 JOB_ORPHAN_SECONDS = 86400
+REGISTRATION_EVENT_KIND = 'registration'
+REGISTRATION_SYNC_SECONDS = 10.0
+CHECKOUT_LOCK_PREFIX = 'autocure:checkout:'
+CHECKOUT_LOCK_TTL = 300
+CHECKOUT_RENEW_SECONDS = 100
+CHECKOUT_LOCK_WAIT_SECONDS = 30.0
+CHECKOUT_LOCK_POLL_SECONDS = 0.1
+CHECKOUT_ATTACH_MAX_ATTEMPTS = 3
+CHECKOUT_ATTACH_RETRY_DELAYS = (5.0, 30.0, 120.0)
+CHECKOUT_ATTACH_DEFER_SECONDS = 5.0
 
 
 class JobError(Exception):
@@ -404,6 +414,31 @@ _registration_owners: Dict[str, str] = {}
 # Repository info: user_id -> RepositoryInfo
 user_repos: Dict[str, RepositoryInfo] = {}
 
+# Registration state and checkout maintenance state (H7).
+_registration_state_lock: Optional[asyncio.Lock] = None
+_checkout_local_locks: Dict[str, dict] = {}
+_checkout_holder_tasks: set = set()
+_checkout_attach_requests: Dict[str, UserRegistration] = {}
+_checkout_attachment_tasks: Dict[str, asyncio.Task] = {}
+_checkout_attach_failures: Dict[str, dict] = {}
+_CHECKOUT_DEFERRED = object()
+
+
+def _registration_lock() -> asyncio.Lock:
+    global _registration_state_lock
+    if _registration_state_lock is None:
+        _registration_state_lock = asyncio.Lock()
+    return _registration_state_lock
+
+
+class _CheckoutAttachOutcome:
+    __slots__ = ('status', 'info')
+
+    def __init__(self, status: str, info: Optional[RepositoryInfo] = None):
+        self.status = status
+        self.info = info
+
+
 # Both publication routes run on the same application event loop.
 _publishing_reports: set[str] = set()
 _publishing_claim_owners: Dict[str, str] = {}
@@ -456,6 +491,24 @@ def _save_registration(reg: UserRegistration, owner: str = ""):
     )
 
 
+def _create_registration(reg: UserRegistration, owner: str = "") -> bool:
+    """Authoritative insert-only create across workers."""
+    return bool(get_token_store().create_registration(
+        user_id=reg.user_id,
+        email=reg.email,
+        repo_url=reg.repo_url,
+        repo_token=reg.repo_token,
+        base_branch=reg.base_branch,
+        notification_email=reg.notification_email,
+        owner=owner,
+        created_at=reg.created_at.isoformat(),
+    ))
+
+
+def _publish_registration_event(action: str, user_id: str):
+    manager._publish(REGISTRATION_EVENT_KIND, {'action': action, 'user_id': user_id})
+
+
 def _load_registrations():
     """Load persisted user registrations from token store."""
     token_store = get_token_store()
@@ -466,7 +519,8 @@ def _load_registrations():
     # Analysis, dashboard status and Git operations share one checkout per ID.
     get_github_service().repos = user_repos
     for uid, info in db_regs.items():
-        _registration_owners[uid] = info.pop("owner", "")
+        info = dict(info)
+        _registration_owners[uid] = info.pop("owner", "") or ""
         # Normalize datetime strings that Pydantic can't parse (e.g. '+00' → '+00:00')
         if "created_at" in info and isinstance(info["created_at"], str):
             info["created_at"] = _fix_datetime_str(info["created_at"])
@@ -474,16 +528,517 @@ def _load_registrations():
     logger.info(f"Loaded {len(db_regs)} registrations from token store")
 
 
-async def _attach_registered_checkout(registration: UserRegistration) -> Optional[RepositoryInfo]:
+def _normalize_stored_registration(user_id: str, info: dict):
+    info = dict(info)
+    owner = info.pop("owner", "") or ""
+    if "created_at" in info and isinstance(info["created_at"], str):
+        info["created_at"] = _fix_datetime_str(info["created_at"])
+    return UserRegistration(**info), owner
+
+
+def _registration_metadata_only(old: UserRegistration, new: UserRegistration,
+                                old_owner: str, new_owner: str) -> bool:
+    """True only for token/email/notification/owner-only updates to the same lifecycle."""
+    if old is None or new is None:
+        return False
+    before = old.model_dump()
+    after = new.model_dump()
+    if set(before) != set(after):
+        return False
+    allowed = {'repo_token', 'access_token', 'email', 'notification_email'}
+    for key in before:
+        if key in allowed:
+            continue
+        if before[key] != after[key]:
+            return False
+    return True
+
+
+async def _close_service_socket(socket) -> None:
+    if socket is None:
+        return
+    try:
+        await socket.close()
+    except Exception:
+        pass
+
+
+def _clear_local_registration_extras_locked(user_id: str) -> Optional[WebSocket]:
+    closure_task = _checkout_attachment_tasks.pop(user_id, None)
+    if closure_task is not None and not closure_task.done():
+        closure_task.cancel()
+    _checkout_attach_requests.pop(user_id, None)
+    _checkout_attach_failures.pop(user_id, None)
+    manager.log_buffers.pop(user_id, None)
+    manager._has_errors.pop(user_id, None)
+    return manager.websockets.get(user_id)
+
+
+def _remove_local_registration_locked(user_id: str):
+    """Synchronously remove local row/maps and capture the old service socket."""
+    changed = False
+    if user_id in user_registrations:
+        user_registrations.pop(user_id, None)
+        changed = True
+    if user_id in _registration_owners:
+        _registration_owners.pop(user_id, None)
+        changed = True
+    if user_id in user_repos:
+        user_repos.pop(user_id, None)
+        changed = True
+    if user_id in manager.log_buffers or user_id in manager._has_errors:
+        changed = True
+    had_task = user_id in _checkout_attachment_tasks or user_id in _checkout_attach_requests
+    had_failure = user_id in _checkout_attach_failures
+    socket = _clear_local_registration_extras_locked(user_id)
+    if had_task or had_failure or socket is not None:
+        changed = True
+    return changed, socket
+
+
+def _apply_registration_locked(user_id: str, info: dict):
+    """Apply authoritative stored row; returns (changed, socket, schedule, registration)."""
+    candidate, owner = _normalize_stored_registration(user_id, info)
+    old = user_registrations.get(user_id)
+    old_owner = _registration_owners.get(user_id, '')
+    if old is not None and old.model_dump() == candidate.model_dump() and old_owner == owner:
+        return False, None, False, old
+    preserve = _registration_metadata_only(old, candidate, old_owner, owner)
+    socket = None
+    user_registrations[user_id] = candidate
+    _registration_owners[user_id] = owner
+    _checkout_attach_failures.pop(user_id, None)
+    if not preserve:
+        user_repos.pop(user_id, None)
+        socket = _clear_local_registration_extras_locked(user_id)
+    should_schedule = user_id not in user_repos
+    return True, socket, should_schedule, candidate
+
+
+async def _sync_registration_from_store(user_id: str):
+    """Apply authoritative shared-store state for one ID; returns (changed, socket)."""
+    async with _registration_lock():
+        info = get_token_store().get_registration(user_id)
+        if info is None:
+            changed, socket = _remove_local_registration_locked(user_id)
+            new_registration = None
+            should_schedule = False
+        else:
+            try:
+                changed, socket, should_schedule, new_registration = (
+                    _apply_registration_locked(user_id, info))
+            except Exception as exc:
+                logger.warning("Stored registration validation failed for %s: %s",
+                               user_id, type(exc).__name__)
+                return False, None
+    if should_schedule and new_registration is not None:
+        if user_registrations.get(user_id) is new_registration:
+            _schedule_checkout_attach(new_registration)
+    return changed, socket
+
+
+async def _reconcile_registrations(*, attach_checkout: bool = True):
+    """Converge local registrations with the shared store snapshot."""
+    async with _registration_lock():
+        try:
+            snapshot = get_token_store().get_all_registrations()
+        except Exception as exc:
+            logger.warning("Registration reconciliation failed: %s", type(exc).__name__)
+            return
+        captured = []
+        schedules = []
+        for uid, info in snapshot.items():
+            try:
+                changed, socket, should_schedule, new_registration = (
+                    _apply_registration_locked(uid, info))
+            except Exception as exc:
+                logger.warning("Stored registration validation failed for %s: %s",
+                               uid, type(exc).__name__)
+                continue
+            if socket is not None:
+                captured.append((uid, socket))
+            if should_schedule and attach_checkout and new_registration is not None:
+                schedules.append(new_registration)
+        for uid in list(user_registrations.keys()):
+            if uid not in snapshot:
+                _changed, socket = _remove_local_registration_locked(uid)
+                if socket is not None:
+                    captured.append((uid, socket))
+        if attach_checkout:
+            for uid, registration in list(user_registrations.items()):
+                if uid in snapshot and uid not in user_repos:
+                    if registration not in schedules:
+                        schedules.append(registration)
+    for uid, socket in captured:
+        manager.disconnect(uid, socket)
+    if captured:
+        await asyncio.gather(
+            *(_close_service_socket(socket) for _uid, socket in captured),
+            return_exceptions=True)
+    if attach_checkout:
+        for registration in schedules:
+            if user_registrations.get(registration.user_id) is registration:
+                _schedule_checkout_attach(registration)
+
+
+async def _registration_sync_loop():
+    while True:
+        try:
+            await asyncio.sleep(max(0.001, float(REGISTRATION_SYNC_SECONDS)))
+            await _reconcile_registrations()
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None and current.cancelling() > 0:
+                raise
+            logger.warning("Registration sync iteration cancelled")
+        except Exception as exc:
+            logger.warning("Registration sync failed: %s", type(exc).__name__)
+
+
+def _checkout_local_entry(registry: Dict[str, dict], user_id: str) -> dict:
+    entry = registry.get(user_id)
+    if entry is None:
+        entry = {'lock': asyncio.Lock(), 'refs': 0, 'poisoned': False}
+        registry[user_id] = entry
+    return entry
+
+
+def _start_checkout_renewal(redis, key: str, owner: str, user_id: str):
+    async def _renew_loop():
+        while True:
+            await asyncio.sleep(max(0.001, float(CHECKOUT_RENEW_SECONDS)))
+            try:
+                renewed = await renew_lock(redis, key, owner, ttl=CHECKOUT_LOCK_TTL)
+            except Exception as exc:
+                logger.warning("Checkout lock renewal failed for %s: %s",
+                               user_id, type(exc).__name__)
+                return
+            if not renewed:
+                logger.warning("Checkout lock renewal lost for %s", user_id)
+                return
+    return asyncio.create_task(_renew_loop())
+
+
+@asynccontextmanager
+async def _checkout_lock(user_id: str, *, local_locks: Optional[Dict[str, dict]] = None):
+    registry = _checkout_local_locks if local_locks is None else local_locks
+    entry = _checkout_local_entry(registry, user_id)
+    if entry.get('poisoned'):
+        yield False
+        return
+    entry['refs'] = int(entry.get('refs', 0)) + 1
+    local_acquired = False
+    redis_held = False
+    redis = None
+    key = None
+    owner = None
+    renewal_task = None
+    skip_redis_release = False
+    try:
+        try:
+            await asyncio.wait_for(entry['lock'].acquire(),
+                                   timeout=max(0.001, float(CHECKOUT_LOCK_WAIT_SECONDS)))
+        except asyncio.TimeoutError:
+            yield False
+            return
+        local_acquired = True
+        if entry.get('poisoned'):
+            yield False
+            return
+        redis = _active_redis()
+        if redis is None:
+            if config.workers > 1:
+                logger.warning("Checkout lock unavailable for %s: Redis required", user_id)
+                yield False
+                return
+            try:
+                yield True
+            except asyncio.CancelledError:
+                entry['poisoned'] = True
+                skip_redis_release = True
+                raise
+            return
+        owner = f"{WORKER_ORIGIN}:{uuid4().hex}"
+        key = f"{CHECKOUT_LOCK_PREFIX}{user_id}"
+        deadline = asyncio.get_running_loop().time() + max(0.0, float(CHECKOUT_LOCK_WAIT_SECONDS))
+        while True:
+            try:
+                acquired = await acquire_lock(redis, key, owner, ttl=CHECKOUT_LOCK_TTL)
+            except Exception as exc:
+                if config.workers > 1:
+                    logger.warning("Checkout lock unavailable for %s: %s",
+                                   user_id, type(exc).__name__)
+                    yield False
+                    return
+                logger.warning("Checkout lock unavailable for %s: %s; using local lock only",
+                               user_id, type(exc).__name__)
+                try:
+                    yield True
+                except asyncio.CancelledError:
+                    entry['poisoned'] = True
+                    skip_redis_release = True
+                    raise
+                return
+            if acquired:
+                redis_held = True
+                break
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                yield False
+                return
+            await asyncio.sleep(min(max(0.001, float(CHECKOUT_LOCK_POLL_SECONDS)), remaining))
+        renewal_task = _start_checkout_renewal(redis, key, owner, user_id)
+        try:
+            yield True
+        except asyncio.CancelledError:
+            entry['poisoned'] = True
+            skip_redis_release = True
+            raise
+    finally:
+        if renewal_task is not None:
+            if not renewal_task.done():
+                renewal_task.cancel()
+            try:
+                await renewal_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        if redis is not None and redis_held and not skip_redis_release:
+            try:
+                await release_lock(redis, key, owner)
+            except Exception as exc:
+                logger.warning("Checkout lock release failed for %s: %s",
+                               user_id, type(exc).__name__)
+        if local_acquired:
+            try:
+                entry['lock'].release()
+            except RuntimeError:
+                pass
+        entry['refs'] = max(0, int(entry.get('refs', 0)) - 1)
+        if entry['refs'] == 0 and not entry.get('poisoned'):
+            if registry.get(user_id) is entry:
+                registry.pop(user_id, None)
+
+
+async def _checkout_holder(user_id: str, operation, local_locks):
+    async with _checkout_lock(user_id, local_locks=local_locks) as acquired:
+        if not acquired:
+            return _CHECKOUT_DEFERRED
+        return await operation()
+
+
+def _checkout_holder_done(task: asyncio.Task):
+    _checkout_holder_tasks.discard(task)
+    if not task.cancelled():
+        try:
+            task.exception()
+        except Exception:
+            pass
+
+
+async def _run_checkout_operation(user_id: str, operation, *,
+                                  local_locks: Optional[Dict[str, dict]] = None):
+    holder = asyncio.create_task(_checkout_holder(user_id, operation, local_locks))
+    _checkout_holder_tasks.add(holder)
+    holder.add_done_callback(_checkout_holder_done)
+    return await asyncio.shield(holder)
+
+
+def _current_checkout_failure(user_id: str, registration: UserRegistration):
+    rec = _checkout_attach_failures.get(user_id)
+    if rec and rec.get('registration') is registration:
+        return rec
+    return None
+
+
+def _record_checkout_failure(user_id: str, registration: UserRegistration):
+    if user_registrations.get(user_id) is not registration:
+        return
+    rec = _checkout_attach_failures.get(user_id)
+    if rec and rec.get('registration') is registration:
+        attempts = int(rec.get('attempts', 0)) + 1
+    else:
+        attempts = 1
+    delay = 0.0
+    if attempts < CHECKOUT_ATTACH_MAX_ATTEMPTS:
+        delays = tuple(CHECKOUT_ATTACH_RETRY_DELAYS) or (0.0,)
+        delay = max(0.0, float(delays[min(attempts - 1, len(delays) - 1)]))
+    try:
+        next_at = asyncio.get_running_loop().time() + delay
+    except RuntimeError:
+        next_at = 0.0
+    _checkout_attach_failures[user_id] = {
+        'registration': registration, 'attempts': attempts, 'next_at': next_at}
+
+
+async def _try_attach_registered_checkout(registration: UserRegistration, *,
+                                          local_locks: Optional[Dict[str, dict]] = None):
+    uid = registration.user_id
+    if user_registrations.get(uid) is not registration:
+        return _CheckoutAttachOutcome('skipped_identity')
+    existing = user_repos.get(uid)
+    if existing is not None:
+        _checkout_attach_failures.pop(uid, None)
+        return _CheckoutAttachOutcome('existing', existing)
+
+    async def operation():
+        if user_registrations.get(uid) is not registration:
+            return _CheckoutAttachOutcome('skipped_identity')
+        try:
+            info = await get_github_service().prepare_checkout(registration)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Checkout attach failed for %s: %s", uid, type(exc).__name__)
+            info = None
+        if user_registrations.get(uid) is not registration:
+            return _CheckoutAttachOutcome('skipped_identity')
+        if info:
+            user_repos[uid] = info
+            rec = _checkout_attach_failures.get(uid)
+            if rec and rec.get('registration') is registration:
+                _checkout_attach_failures.pop(uid, None)
+            return _CheckoutAttachOutcome('attached', info)
+        _record_checkout_failure(uid, registration)
+        return _CheckoutAttachOutcome('failed')
+
+    result = await _run_checkout_operation(uid, operation, local_locks=local_locks)
+    if result is _CHECKOUT_DEFERRED:
+        return _CheckoutAttachOutcome('deferred')
+    return result
+
+
+async def _attach_registered_checkout(registration: UserRegistration, *,
+                                      local_locks: Optional[Dict[str, dict]] = None
+                                      ) -> Optional[RepositoryInfo]:
+    outcome = await _try_attach_registered_checkout(registration, local_locks=local_locks)
+    return outcome.info if outcome.status in ('attached', 'existing') else None
+
+
+async def _initial_checkout_attach(registration: UserRegistration, *, broadcast: bool = False,
+                                   local_locks: Optional[Dict[str, dict]] = None
+                                   ) -> Optional[RepositoryInfo]:
+    uid = registration.user_id
+    try:
+        outcome = await _try_attach_registered_checkout(registration, local_locks=local_locks)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Checkout attach failed for %s: %s", uid, type(exc).__name__)
+        _record_checkout_failure(uid, registration)
+        return None
+    if outcome.status in ('attached', 'existing'):
+        if broadcast and outcome.status == 'attached' and outcome.info is not None:
+            try:
+                await manager.broadcast_dashboard({
+                    "type": "connection",
+                    "message": f"Repository cloned for {uid}",
+                    "user_id": uid,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+            except Exception:
+                pass
+        return outcome.info
+    if outcome.status in ('deferred', 'failed'):
+        _schedule_checkout_attach(registration, local_locks=local_locks)
+    return None
+
+
+def _checkout_attachment_task_done(user_id: str, task: asyncio.Task):
+    if _checkout_attachment_tasks.get(user_id) is task:
+        _checkout_attachment_tasks.pop(user_id, None)
+    if not task.cancelled():
+        try:
+            task.exception()
+        except Exception:
+            pass
+
+
+async def _checkout_attachment_worker(user_id: str,
+                                      local_locks: Optional[Dict[str, dict]] = None):
+    try:
+        while True:
+            registration = _checkout_attach_requests.pop(user_id, None)
+            if registration is None:
+                break
+            if user_registrations.get(user_id) is not registration:
+                continue
+            if user_id in user_repos:
+                _checkout_attach_failures.pop(user_id, None)
+                continue
+            rec = _current_checkout_failure(user_id, registration)
+            if rec is not None:
+                if int(rec.get('attempts', 0)) >= CHECKOUT_ATTACH_MAX_ATTEMPTS:
+                    continue
+                due = float(rec.get('next_at', 0.0)) - asyncio.get_running_loop().time()
+                if due > 0:
+                    await asyncio.sleep(due)
+                latest = _checkout_attach_requests.pop(user_id, None)
+                if latest is not None and user_registrations.get(user_id) is latest:
+                    registration = latest
+                    rec = _current_checkout_failure(user_id, registration)
+                    if rec is not None and int(rec.get('attempts', 0)) >= CHECKOUT_ATTACH_MAX_ATTEMPTS:
+                        continue
+                if user_registrations.get(user_id) is not registration or user_id in user_repos:
+                    continue
+            outcome = await _try_attach_registered_checkout(
+                registration, local_locks=local_locks)
+            if outcome.status == 'deferred':
+                await asyncio.sleep(max(0.0, float(CHECKOUT_ATTACH_DEFER_SECONDS)))
+                if user_registrations.get(user_id) is registration and user_id not in user_repos:
+                    _checkout_attach_requests.setdefault(user_id, registration)
+                continue
+            if outcome.status == 'failed':
+                rec = _current_checkout_failure(user_id, registration)
+                if rec is not None and int(rec.get('attempts', 0)) < CHECKOUT_ATTACH_MAX_ATTEMPTS:
+                    _checkout_attach_requests.setdefault(user_id, registration)
+                continue
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Checkout attachment failed for %s: %s", user_id, type(exc).__name__)
+    finally:
+        me = asyncio.current_task()
+        if _checkout_attachment_tasks.get(user_id) is me:
+            _checkout_attachment_tasks.pop(user_id, None)
+
+
+def _schedule_checkout_attach(registration: UserRegistration, *,
+                              local_locks: Optional[Dict[str, dict]] = None):
     uid = registration.user_id
     if user_registrations.get(uid) is not registration:
         return None
-    info = await get_github_service().prepare_checkout(registration)
-    # A slow clone can outlive removal and re-registration of the same ID.
-    if not info or user_registrations.get(uid) is not registration:
-        return None
-    user_repos[uid] = info
-    return info
+    _checkout_attach_requests[uid] = registration
+    task = _checkout_attachment_tasks.get(uid)
+    if task is None or task.done():
+        task = asyncio.create_task(_checkout_attachment_worker(uid, local_locks))
+        _checkout_attachment_tasks[uid] = task
+        task.add_done_callback(
+            lambda done, user_id=uid: _checkout_attachment_task_done(user_id, done))
+    return task
+
+
+async def _pull_registered_checkout(registration: UserRegistration) -> bool:
+    uid = registration.user_id
+    if user_registrations.get(uid) is not registration:
+        return False
+
+    async def operation():
+        if user_registrations.get(uid) is not registration:
+            return False
+        try:
+            success = await get_github_service().pull_repository(
+                uid, token=registration.repo_token)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Repository pull failed for %s: %s", uid, type(exc).__name__)
+            return False
+        return bool(success) and user_registrations.get(uid) is registration
+
+    result = await _run_checkout_operation(uid, operation)
+    if result is _CHECKOUT_DEFERRED:
+        return False
+    return bool(result)
 
 
 def _publication_target(registration: UserRegistration) -> str:
@@ -920,6 +1475,19 @@ async def _apply_remote_event(kind: str, payload) -> None:
         hashes = payload.get("token_hashes")
         if isinstance(hashes, list) and all(isinstance(h, str) for h in hashes):
             await manager.close_dashboard_for_token_hashes(hashes)
+    elif kind == REGISTRATION_EVENT_KIND:
+        action = payload.get('action')
+        user_id = payload.get('user_id')
+        if (action not in ('upsert', 'delete')
+                or not isinstance(user_id, str)
+                or not 1 <= len(user_id) <= 128
+                or not re.fullmatch(r'[\w-][\w.-]*', user_id)):
+            logger.warning("Distributed registration event ignored: invalid payload")
+            return
+        _changed, socket = await _sync_registration_from_store(user_id)
+        if socket is not None:
+            manager.disconnect(user_id, socket)
+            await _close_service_socket(socket)
     else:
         logger.warning("Unknown distributed event ignored: %s", truncate_text(kind, 64))
 
@@ -982,7 +1550,14 @@ async def _event_subscriber():
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Application lifespan manager."""
+    global _registration_state_lock
     config = get_config()
+    _registration_state_lock = asyncio.Lock()
+    _checkout_local_locks.clear()
+    _checkout_holder_tasks.clear()
+    _checkout_attach_requests.clear()
+    _checkout_attachment_tasks.clear()
+    _checkout_attach_failures.clear()
     logger.info(r"""
     ╔═══════════════════════════════════════════════════════════════╗
     ║                                                               ║
@@ -1053,15 +1628,21 @@ async def lifespan(app: FastAPI):
     if redis_service is not None and redis_service._initialized and redis_service.redis is not None:
         event_task = asyncio.create_task(_event_subscriber())
 
-    # Load persisted registrations and re-attach repos
+    # Load persisted registrations and re-attach repos (snapshot for concurrent events).
     _load_registrations()
-    for uid, reg in user_registrations.items():
+    for uid, reg in list(user_registrations.items()):
+        if user_registrations.get(uid) is not reg:
+            continue
         try:
-            result = await _attach_registered_checkout(reg)
+            result = await _initial_checkout_attach(reg)
             if result:
                 logger.info(f"  Repo ready: {uid} -> {result.local_path}")
-        except Exception as e:
-            logger.warning(f"  Repo unavailable for {uid}: {e}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("  Repo unavailable for %s: %s", uid, type(exc).__name__)
+    registration_task = (asyncio.create_task(_registration_sync_loop())
+                         if config.workers > 1 else None)
 
     # Periodic log-cache flush (every 10 minutes)
     async def _flush_loop():
@@ -1078,22 +1659,24 @@ async def lifespan(app: FastAPI):
     async def _periodic_pull_loop():
         while True:
             await asyncio.sleep(pull_interval)
-            github_service = get_github_service()
             for uid in list(user_registrations.keys()):
+                registration = user_registrations.get(uid)
                 repo_info = user_repos.get(uid)
-                if repo_info and repo_info.local_path:
+                if registration and repo_info and repo_info.local_path:
                     try:
                         commit = repo_info.latest_commit or 'head'
-                        success = await github_service.pull_repository(uid, user_registrations[uid].repo_token)
-                        if success:
-                            # Invalidate visualization cache for this repo
+                        success = await _pull_registered_checkout(registration)
+                        if success and user_registrations.get(uid) is registration:
                             from utils.cache import delete_cached
                             await delete_cached(f"ast:repo:{uid}:{commit}")
                             logger.info(f"Cron pull: {uid} updated")
-                        else:
-                            logger.warning(f"Cron pull: {uid} failed")
-                    except Exception as e:
-                        logger.warning(f"Cron pull error for {uid}: {e}")
+                        elif not success:
+                            logger.warning(f"Cron pull: {uid} skipped or deferred")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        logger.warning("Cron pull error for %s: %s",
+                                       uid, type(exc).__name__)
             logger.info(f"Periodic pull completed for {len(user_repos)} repo(s)")
 
     pull_task = asyncio.create_task(_periodic_pull_loop()) if pull_interval > 0 else None
@@ -1128,13 +1711,17 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        tasks = [flush_task, log_broadcast_task, *manager.tasks]
+        tasks = {flush_task, log_broadcast_task, *manager.tasks,
+                 *list(_checkout_attachment_tasks.values()),
+                 *list(_checkout_holder_tasks)}
         if pull_task:
-            tasks.append(pull_task)
+            tasks.add(pull_task)
         if event_task:
-            tasks.append(event_task)
+            tasks.add(event_task)
         if job_task:
-            tasks.append(job_task)
+            tasks.add(job_task)
+        if registration_task:
+            tasks.add(registration_task)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -1148,6 +1735,12 @@ async def lifespan(app: FastAPI):
         manager._has_errors.clear()
         _publishing_reports.clear()
         _publishing_claim_owners.clear()
+        _checkout_local_locks.clear()
+        _checkout_holder_tasks.clear()
+        _checkout_attach_requests.clear()
+        _checkout_attachment_tasks.clear()
+        _checkout_attach_failures.clear()
+        _registration_state_lock = None
         analyzer = get_log_analyzer()
         analyzer.recent_logs.clear()
         analyzer.detected_errors.clear()
@@ -1757,20 +2350,27 @@ async def register_user(registration: UserRegistration, request: Request, backgr
     if not registration.base_branch.strip():
         raise HTTPException(status_code=400, detail="base_branch is required. Provide the branch to analyze.")
 
-    if user_id in user_registrations:
-        raise HTTPException(status_code=409, detail="User already registered")
-    
     # Track which authenticated user created this registration
     caller = _get_user(request)
     owner = caller.username if caller else ""
-    try:
-        _save_registration(registration, owner=owner)
-    except Exception as exc:
-        logger.exception('Failed to persist registration')
-        raise HTTPException(status_code=503, detail='Registration could not be saved') from exc
-    _registration_owners[user_id] = owner
-
-    user_registrations[user_id] = registration
+    old_socket = None
+    async with _registration_lock():
+        try:
+            created = _create_registration(registration, owner=owner)
+        except Exception as exc:
+            logger.warning("Failed to persist registration: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail='Registration could not be saved') from None
+        if not created:
+            raise HTTPException(status_code=409, detail="User already registered")
+        old_socket = _clear_local_registration_extras_locked(user_id)
+        user_repos.pop(user_id, None)
+        _checkout_attach_failures.pop(user_id, None)
+        _registration_owners[user_id] = owner
+        user_registrations[user_id] = registration
+    if old_socket is not None:
+        manager.disconnect(user_id, old_socket)
+        await _close_service_socket(old_socket)
+    _publish_registration_event('upsert', user_id)
     
     # Trusted-local creates a viewer account so the user appears in the logs filter.
     if PROFILE == "trusted-local":
@@ -1781,29 +2381,24 @@ async def register_user(registration: UserRegistration, request: Request, backgr
             # May already exist
             pass
     
-    # Clone the repository in the background
+    # Clone the repository in the background (first attempt awaited for compatibility).
     async def _clone():
         try:
-            result = await _attach_registered_checkout(registration)
+            result = await _initial_checkout_attach(registration, broadcast=True)
             if result:
                 logger.info(f"Repository cloned for {user_id}: {result.local_path}")
-                # Broadcast to dashboard
-                await manager.broadcast_dashboard({
-                    "type": "connection",
-                    "message": f"Repository cloned for {user_id}",
-                    "user_id": user_id,
-                    "timestamp": datetime.now(timezone.utc).isoformat(),
-                })
             else:
                 logger.warning("No checkout attached for %s. Check the remote and base branch.", user_id)
-        except Exception as e:
-            logger.error(f"Clone failed for {user_id}: {e}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.error("Clone failed for %s: %s", user_id, type(exc).__name__)
 
     background_tasks.add_task(_clone)
     
     ws_url = str(request.url_for('websocket_logs', user_id=user_id))
     
-    logger.info(f"User registered: {user_id} - {registration.repo_url}")
+    logger.info(f"User registered: {user_id}")
     
     return {
         "status": "success",
@@ -1834,28 +2429,23 @@ async def get_user(user_id: str):
 @app.delete("/api/v1/user/{user_id}")
 async def unregister_user(user_id: str):
     """Unregister a user and clean up their data."""
-    if user_id not in user_registrations:
-        raise HTTPException(status_code=404, detail="User not found")
-    
-    try:
-        deleted = get_token_store().delete_registration(user_id)
-    except Exception as exc:
-        logger.exception('Failed to delete registration')
-        raise HTTPException(status_code=503, detail='Registration could not be deleted') from exc
-    if not deleted:
-        raise HTTPException(status_code=409, detail='Registration is missing from storage')
-    del user_registrations[user_id]
-    _registration_owners.pop(user_id, None)
-    user_repos.pop(user_id, None)
-    manager.log_buffers.pop(user_id, None)
-    manager._has_errors.pop(user_id, None)
-    socket = manager.websockets.get(user_id)
+    socket = None
+    async with _registration_lock():
+        try:
+            deleted = get_token_store().delete_registration(user_id)
+        except Exception as exc:
+            logger.warning("Failed to delete registration: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail='Registration could not be deleted') from None
+        if deleted:
+            _changed, socket = _remove_local_registration_locked(user_id)
+        elif user_id in user_registrations:
+            raise HTTPException(status_code=409, detail='Registration is missing from storage')
+        else:
+            raise HTTPException(status_code=404, detail="User not found")
     if socket is not None:
         manager.disconnect(user_id, socket)
-        try:
-            await socket.close()
-        except (RuntimeError, WebSocketDisconnect, OSError):
-            pass
+        await _close_service_socket(socket)
+    _publish_registration_event('delete', user_id)
         
     logger.info(f"✓ User unregistered: {user_id}")
     
@@ -1875,29 +2465,30 @@ async def sync_repository(user_id: str, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=404, detail="User not found")
 
     registration = user_registrations[user_id]
-    github_service = get_github_service()
 
     async def _sync():
         try:
             if user_registrations.get(user_id) is not registration:
                 return
+            if _current_checkout_failure(user_id, registration) is not None:
+                _checkout_attach_failures.pop(user_id, None)
             repo_info = user_repos.get(user_id)
             if repo_info and repo_info.local_path:
-                # Pull existing repo
-                success = await github_service.pull_repository(user_id, registration.repo_token)
+                success = await _pull_registered_checkout(registration)
                 if success:
                     logger.info(f"Repository pulled for {user_id}")
                 else:
-                    logger.warning(f"Pull failed for {user_id}, preserving the existing checkout")
+                    logger.warning(f"Pull skipped for {user_id}, preserving the existing checkout")
             else:
-                # Fresh clone
-                result = await _attach_registered_checkout(registration)
+                result = await _initial_checkout_attach(registration)
                 if result:
                     logger.info(f"Repository cloned for {user_id}: {result.local_path}")
                 else:
-                    logger.error(f"Clone failed for {user_id}")
-        except Exception as e:
-            logger.error(f"Sync failed for {user_id}: {e}")
+                    logger.warning("No checkout attached for %s. Check the remote and base branch.", user_id)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Sync failed for %s: %s", user_id, type(exc).__name__)
 
     background_tasks.add_task(_sync)
     return {"status": "queued", "message": "Repository sync started in background"}
@@ -3000,9 +3591,15 @@ async def _review_changes(registration: UserRegistration, diff: dict, pr_info: P
         return None
     repo = user_repos.get(uid)
     if repo and repo.local_path:
-        await get_github_service().pull_repository(uid, token=registration.repo_token)
+        await _pull_registered_checkout(registration)
     else:
-        repo = await _attach_registered_checkout(registration)
+        outcome = await _try_attach_registered_checkout(registration)
+        if outcome.status in ('attached', 'existing'):
+            repo = outcome.info
+        else:
+            if outcome.status in ('deferred', 'failed'):
+                _schedule_checkout_attach(registration)
+            repo = None
     if user_registrations.get(uid) is not registration:
         return None
     review = await get_ai_analyzer().review_pull_request(

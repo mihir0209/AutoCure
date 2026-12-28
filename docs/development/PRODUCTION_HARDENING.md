@@ -11,18 +11,24 @@ Phase H1 is committed locally as `ec8e1d0847e422587e4d5e157c857b719f89d36d`
 `9b2e1bf85b92abb7da7b04335b1582a95d42d165` (tree
 `cfc52a938eac58e282783bcb884e3fe8f4ce09a9`), H5 is committed locally as
 `5d9f9425b0a72f8d4f85137ccfdb667998b02388` (tree
-`2ae6d930b8a49728d0fcdc4d2ed3bf124907feb3`), and H6 is specified in
-[H6_DURABLE_PUBLICATION](H6_DURABLE_PUBLICATION.md) and implemented locally on
-the hardening branch (durable SQLite/PostgreSQL publication outbox,
+`2ae6d930b8a49728d0fcdc4d2ed3bf124907feb3`), H6 is committed locally as
+`a689b8e25fb5b662c370ae1103b75bf9940ba4a1` (tree
+`8514921f276c55d822ee4baa2c6b21c654310764`), and H7 is specified in
+[H7_DISTRIBUTED_STATE](H7_DISTRIBUTED_STATE.md) and implemented locally on the
+hardening branch (cross-worker registration/owner/checkout synchronization via
+authoritative token-store events, reconciliation and checkout maintenance
+locks). H6 added the durable SQLite/PostgreSQL publication outbox,
 lease/heartbeat/recovery, active-job visibility and checkpointed
-replay-idempotent Git branch publication). H5 added persistent hashed DB
+replay-idempotent Git branch publication. H5 added persistent hashed DB
 sessions, scoped bootstrap revocation, the Redis event bridge, distributed
 publication lock and explicit multi-worker guards. The completed trusted-local
 roadmap is in [ROADMAP](ROADMAP.md). These phases are bounded security
 checkpoints, not production-readiness claims; H6 durably queues explicit apply-
-fix publications only, and does not add durable jobs for analysis/review/clone/
-sync/periodic work, Redis cluster support or cross-worker registration
-synchronization, and nothing in this branch is published remotely.
+fix publications only, H7 synchronizes persisted registrations/owners/checkouts
+while live sockets/log buffers remain per-worker and H6 publication Git work is
+not serialized by the checkout lock; neither adds durable jobs for
+analysis/review/clone/sync/periodic work or Redis cluster support, and nothing
+in this branch is published remotely.
 
 ## Why this smaller first slice
 
@@ -46,14 +52,22 @@ Deferred to later separately reviewed phases:
 - **H5:** persistent DB-backed sessions/scoped bootstrap, Redis event bridge,
   distributed publication lock and authenticated-Redis/PostgreSQL multi-worker
   guards — [H5_DISTRIBUTED](H5_DISTRIBUTED.md). Explicit non-goals: no Redis
-  cluster and no cross-worker registration/checkout/active-status sync.
+  cluster and no cross-worker registration/checkout/active-status sync (H7
+  later adds registration/owner/checkout sync).
 - **H6:** durable SQLite/PostgreSQL publication outbox for explicit apply-fix
   publications, lease/heartbeat/orphan recovery, active-job visibility,
   checkpointed replay-idempotent Git publishing and four-server recovery drill
   — [H6_DURABLE_PUBLICATION](H6_DURABLE_PUBLICATION.md). Explicit non-goals:
   no durable queue for analysis, branch/PR/commit review, clone, sync or
-  periodic jobs; no cross-worker registration sync, Redis cluster, hosted CI or
-  live provider validation.
+  periodic jobs; no cross-worker registration sync (H7 later), Redis cluster,
+  hosted CI or live provider validation.
+- **H7:** cross-worker registration/owner/checkout synchronization via
+  authoritative token-store events, insert-only conflict-safe create/delete,
+  10-second multi-worker reconciliation and checkout maintenance lock/retry
+  bounds — [H7_DISTRIBUTED_STATE](H7_DISTRIBUTED_STATE.md). Explicit non-goals:
+  no durable queue for non-publication jobs, no cross-worker live service
+  sockets/log buffers, no publication Git serialization, Redis cluster, hosted
+  CI or live provider validation.
 
 ## Alternatives considered for H1
 
@@ -86,10 +100,12 @@ Deferred to later separately reviewed phases:
 - **H6 durable publication limits:** only explicit apply-fix publication jobs
   are persisted in SQLite `data/jobs.db` or PostgreSQL `jobs`; analysis,
   branch/PR/commit review, clone, sync, periodic pulls and other notifications
-  remain in-process/ephemeral. Workers claim publication jobs only for their
-  locally loaded registrations (`scope_keys`), so a job for a newly registered
-  service waits until an eligible worker loads that registration (restart/reload
-  limit, no cross-worker registration sync). Orphan jobs older than 24 hours are
+  remain in-process/ephemeral. H7 synchronizes registrations/owners/checkouts
+  (insert-only conflict-safe create/delete, authoritative token-store events,
+  10-second multi-worker reconciliation, checkout maintenance lock and bounded
+  retries), so publication `scope_keys` follow local registrations after
+  convergence; a job for a newly registered service on another worker waits
+  until that worker receives the event/reconciles. Orphan jobs older than 24 hours are
   terminalized/ignored; expired running jobs at/past max attempts terminalize
   regardless of scope. Broadcast/email have a persisted `notify_started` marker
   and are at-most-once/best-effort: a crash before the marker can lose the
@@ -102,6 +118,20 @@ Deferred to later separately reviewed phases:
   back; operators inspect/retry/cancel rows via `JobStore.list_jobs`/
   `JobStore.cancel` using the runbook in `docs/OPERATIONS.md`. No hosted CI,
   live provider or deployment validation is added by H6.
+- **H7 distributed registration/checkout limits:** token-store `registration`
+  events carry no secrets and workers apply authoritative shared-store state;
+  multi-worker reconciliation runs every 10 seconds, while live service/
+  dashboard sockets, active connection status and in-memory log buffers remain
+  per-worker (H5 bridges events). Checkout clone/inspect/pull maintenance uses
+  a 300-second Redis lock with 100-second renewal and local poisoning/tombstone
+  on holder cancellation; busy/deferred waits do not consume failure attempts,
+  real attach failures stop after 3 attempts with 5/30/120s backoff until
+  registration change/manual sync, and Redis key loss/restart during a bounded
+  active Git operation is a documented residual. H6 publication Git work is not
+  serialized by this lock; overlapping pull/attach or another publication can
+  cause Git-lock contention. Registration deletion closes local sockets/clears
+  logs without deleting checkout files. No hosted CI/live provider checks are
+  added by H7.
 - Password hashing upgrades only on successful login or `change_password`;
   inactive legacy rows stay legacy until used or explicitly changed. No password
   minimum/weak-list policy change is included in H1 (H2 scope).

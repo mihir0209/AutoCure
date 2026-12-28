@@ -99,6 +99,12 @@ def offline_server(tmp_path_factory):
     main._registration_owners.clear()
     main._publishing_reports.clear()
     main._publishing_claim_owners.clear()
+    main._registration_state_lock = None
+    main._checkout_local_locks.clear()
+    main._checkout_holder_tasks.clear()
+    main._checkout_attach_requests.clear()
+    main._checkout_attachment_tasks.clear()
+    main._checkout_attach_failures.clear()
     job_store.reset_job_store_for_tests()
 
 

@@ -56,7 +56,7 @@ def test_registration_survives_restart_and_store_failures(offline_server):
     with TestClient(main.app, base_url='https://testserver:8123') as http:
         assert http.post('/login', data={'username': 'admin', 'password': 'admin'},
                          follow_redirects=False).status_code == 302
-        with patch.object(store, 'save_registration', side_effect=OSError('disk full')):
+        with patch.object(store, 'create_registration', side_effect=OSError('disk full')):
             assert http.post('/api/v1/register', json=REG).status_code == 503
         assert 'lifecycle' not in main.user_registrations and 'lifecycle' not in main._registration_owners
         github.prepare_checkout.assert_not_awaited()

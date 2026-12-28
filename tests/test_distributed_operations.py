@@ -1370,8 +1370,8 @@ async def test_publication_lock_redis_error_single_vs_multi_and_revalidation(
 
 
 @pytest.mark.asyncio
-async def test_multi_worker_registration_state_is_process_local(offline_server, tmp_path,
-                                                                 monkeypatch):
+async def test_multi_worker_registration_sync_converges(offline_server, tmp_path,
+                                                        monkeypatch):
     import main
     main, _, _ = offline_server
     monkeypatch.setattr(main, '_active_redis', lambda: None)
@@ -1381,7 +1381,7 @@ async def test_multi_worker_registration_state_is_process_local(offline_server, 
                    repo_url='https://github.com/example/dist-missing')
         assert (await http.post('/api/v1/register', json=reg)).is_success
         report_id = _save_proposal_for(main, tmp_path, 'dist-missing')
-        # Simulate another worker that did not accept this registration.
+        # Simulate another worker that missed the registration event, then reconcile.
         main.user_registrations.pop('dist-missing', None)
         main.user_repos.pop('dist-missing', None)
         apply_response = await http.post('/api/v1/repo/dist-missing/apply-fix',
@@ -1392,3 +1392,8 @@ async def test_multi_worker_registration_state_is_process_local(offline_server, 
         branches = await http.get('/api/v1/repo/dist-missing/branches')
         assert branches.status_code == 404
         assert branches.json()['detail'] == 'User not found'
+        await main._sync_registration_from_store('dist-missing')
+        assert main.user_registrations['dist-missing'].repo_url == reg['repo_url']
+        assert main.user_registrations['dist-missing'].repo_token == reg['repo_token']
+        restored = await http.get('/api/v1/user/dist-missing')
+        assert restored.status_code == 200 and restored.json()['repo_url'] == reg['repo_url']
