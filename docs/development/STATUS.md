@@ -26,8 +26,17 @@ the former lock. All service data and Git remotes for these checks were local
 and disposable. The release-candidate scope remains trusted-local; post-H6
 hardening H1-H6 are committed locally (latest H6 `a689b8e`), H7
 cross-worker registration/checkout synchronization is committed locally
-(`9ee1ded`) per [H7_DISTRIBUTED_STATE](H7_DISTRIBUTED_STATE.md), and H8 durable
-non-publication jobs are implemented locally per
-[H8_DURABLE_JOBS](H8_DURABLE_JOBS.md). Live service sockets/log buffers and H9
-security residuals remain local limits; no hosted CI or hosted publication is
-authorized or claimed.
+(`9ee1ded`) per [H7_DISTRIBUTED_STATE](H7_DISTRIBUTED_STATE.md), H8 durable
+non-publication jobs are committed locally (`42ee5e4`) per
+[H8_DURABLE_JOBS](H8_DURABLE_JOBS.md), and H9 security residuals are complete
+locally per [H9_SECURITY_RESIDUALS](H9_SECURITY_RESIDUALS.md): production
+`/ws/logs/{user_id}` requires session auth, visible service ownership, same-host
+Origin and token-hash socket revocation, while production logout is a
+CSRF-protected `POST /logout` form (GET 405). H9 verification artifacts:
+[full](../../test-results/verification/20261229T172211.296302Z-525046f530e2486fa0776e37df8aa263/verification.json)
+(1389 passed, 4 skipped, 9 warnings; Node 3 passed),
+[healing](../../test-results/verification/20261229T172211.485930Z-77d534d03ac843188c408720316635d1/verification.json)
+(165 passed, 1 skipped), and
+[all 10 integration lanes](../../test-results/integration/20261229T173351Z-a046b763eaa64749b5b89b1f33144631/integration.json).
+Live service sockets/log buffers remain per-worker local limits; no hosted CI
+or hosted publication is authorized or claimed.

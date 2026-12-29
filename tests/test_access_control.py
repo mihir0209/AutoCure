@@ -369,7 +369,9 @@ def test_production_auth_csrf_cookie_and_public_paths(offline_server, monkeypatc
         assert client.post('/api/v1/users', json={'username': 'x', 'password': 'Strong pass 123!'}).status_code == 403
         assert client.post('/api/v1/users', headers={'X-CSRF-Token': 'wrong'},
                            json={'username': 'x', 'password': 'Strong pass 123!'}).status_code == 403
-        logout = client.get('/logout', follow_redirects=False)
+        csrf = client.cookies.get('csrf_token')
+        logout = client.post('/logout', data={'csrf_token': csrf},
+                             follow_redirects=False)
         assert logout.status_code == 302
         logout_cookie = '; '.join(logout.headers.get_list('set-cookie')).lower()
         assert 'session_token=' in logout_cookie and 'max-age=0' in logout_cookie
@@ -585,7 +587,9 @@ def test_production_dashboard_ws_authorization_and_logout(offline_server, monkey
                 assert len(main.manager.dashboard_sockets) == 1
                 client.portal.call(main.manager.broadcast_dashboard, {'type': 'probe'})
                 assert ws.receive_json() == {'type': 'probe'}
-                client.get('/logout', follow_redirects=False)
+                logout_csrf = client.cookies.get('csrf_token')
+                client.post('/logout', data={'csrf_token': logout_csrf},
+                            follow_redirects=False)
                 assert main.manager.dashboard_sockets == []
             # Re-login admin, create viewer, verify viewer/cross-origin/missing-cookie rejection.
             csrf, _ = _login(client, 'admin', 'admin')

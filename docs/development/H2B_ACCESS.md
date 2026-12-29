@@ -22,12 +22,14 @@ H2b does not encrypt repository tokens (H3), add request/upload/rate-limit
 bounds or webhook signature policy (H4), or make sessions/jobs/sockets
 distributed (H5). Trusted-local API permissions, CSRF, signup and viewer
 creation stay unchanged so quickstart, existing tests and integration lanes
-keep working. Production log-ingestion WebSocket `/ws/logs/{user_id}` remains a
-service endpoint without session auth (H4 bounds/H5 distributed); it is
-documented as requiring a trusted service network. Accepted residual:
-`GET /logout` is a safe method that clears the session and can be forced
-cross-site; it changes no server data beyond logging the user out, is
-documented, and is not converted to POST in H2b.
+keep working. Production log-ingestion WebSocket `/ws/logs/{user_id}` was
+initially left as a service endpoint without session auth (H4 bounds/H5
+distributed), and `GET /logout` was initially accepted as a safe-method residual.
+H9 closed both: production `/ws/logs/{user_id}` now requires a session cookie or
+`Authorization: Bearer <session_token>`, registered/visible service ownership,
+same-host Origin when present, and token-hash socket binding/revocation; logout
+is a CSRF-protected `POST /logout` form (GET returns 405). Trusted-local remains
+permissive.
 
 ## 1. Pure access-control helpers
 
@@ -167,14 +169,18 @@ Production request order:
 3. If production and path `/signup` (GET/POST): return 404
    `{"detail": "Not Found"}` before CSRF/auth.
 4. CSRF validation: for unsafe methods (`not SAFE_METHODS`) except public
-   `/api/v1/webhook/github` and form routes `/login`, `/signup` (login route
-   validates form token; `/signup` production already returned 404), require
-   `X-CSRF-Token` header matching request cookie via `csrf_matches`; failure
-   JSON 403 `{"detail": "CSRF token missing or invalid"}`.
+   `/api/v1/webhook/github` and form routes `/login`, `/signup`, `/logout` (each
+   route validates its own form CSRF token; `/signup` production already returned
+   404), require `X-CSRF-Token` header matching request cookie via `csrf_matches`;
+   failure JSON 403 `{"detail": "CSRF token missing or invalid"}`.
 5. For `is_public_path(path)` continue without auth/admin/ownership (webhook,
    health, login GET, logout, static, trusted-local signup). `/login` POST
    validates form `csrf_token` in production inside the route (failure renders
-   login template HTTP 403 `Invalid CSRF token`), then authenticates.
+   login template HTTP 403 `Invalid CSRF token`), then authenticates. H9 adds
+   POST `/logout` with the same 403 template on missing/invalid/duplicate form
+   CSRF (GET returns 405), and production `/ws/logs/{user_id}` validates session,
+   ownership and Origin before accepting and binds service sockets to token
+   hashes for revocation.
 6. Resolve session from `session_token` cookie via `_auth.get_session`. If
    missing/invalid: API paths (`is_api_path`) return JSON 401
    `{"detail": "Authentication required"}`; other paths redirect 302 `/login`.
@@ -299,6 +305,20 @@ clears socket and tracking maps (`dashboard_users`/`dashboard_tokens`).
 Trusted-local keeps any-session/anonymous behavior existing tests expect;
 handshake denial does not broadcast connection events.
 
+H9 extends the same revocation model to production service ingestion:
+`ConnectionManager` tracks socket-keyed `service_tokens` (hash only),
+`service_users` (account username) and `service_ids` (service ID), installed
+only for production authenticated sockets; `close_service_for(username)` matches
+only `service_users`, while `close_service_for_token_hashes`/`close_service_for_token`
+close token-bound service sockets with code 1008 and preserve log buffers.
+`close_dashboard_tokens` remote events close matching dashboard and service
+sockets; `page_logout`, login rotation, signup and user deletion close both
+socket classes. Lifespan shutdown clears the service metadata maps too.
+Production `/ws/logs/{user_id}` pre-validates Origin (`valid_websocket_origin`),
+session cookie or strict Bearer header, and `_visible_user_ids` ownership,
+revalidates after `accept()` before synchronous map/metadata registration, and
+rejects with 1008 before accept on any failure. See `H9_SECURITY_RESIDUALS.md`.
+
 Pages/templates/frontend:
 
 - `page_visualizer` validates optional `repo` query against the service-ID
@@ -364,10 +384,11 @@ assert no viewer auto-created; trusted-local assertions unchanged. Extend its
 - `README.md`: replace H2a deferred-production wording with H2b production
   controls (auth/ownership, admin viewer provisioning, CSRF, CORS same-origin
   default, Secure cookies require HTTPS/reverse proxy, docs disabled, admin-only
-  dashboard WS) and remaining limits: repository tokens reversibly encoded
-  until H3, input/rate/webhook bounds H4, distributed sessions/Redis/multi-worker
-  H5, service ingestion WS trusted network, forced logout GET residual.
-  Trusted-local quickstart behavior unchanged.
+  dashboard WS). H3 closed token encoding, H4 added input/rate/webhook bounds,
+  H5 added distributed sessions/Redis/multi-worker, H7 added distributed state,
+  H8 added durable non-publication jobs, and H9 closed service-ingestion WS
+  auth/ownership/Origin/revocation binding plus POST+CSRF logout. Trusted-local
+  quickstart behavior unchanged.
 - `docs/ARCHITECTURE.md`: H2b section with middleware order, public/admin/
   viewer matrix, CSRF double-submit, cookie policy, CORS, ownership/scoping,
   admin WS, visualizer CSRF wrapper, viewer Reports/Logs template behavior

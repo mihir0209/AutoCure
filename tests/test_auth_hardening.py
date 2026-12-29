@@ -479,7 +479,7 @@ def test_http_login_rotation_logout_and_signup_cookie_contract(offline_server):
         assert unauthorized.status_code in (302, 303, 307)
         assert "/login" in unauthorized.headers.get("location", "")
 
-        logout = second.get("/logout", follow_redirects=False)
+        logout = second.post("/logout", follow_redirects=False)
         assert logout.status_code == 302
         logout_header = cookie_header(logout)
         assert "Path=/" in logout_header and main._auth.get_session(new_cookie) is None

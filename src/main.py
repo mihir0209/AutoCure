@@ -23,6 +23,7 @@ from urllib.parse import quote
 from datetime import datetime, timezone
 from uuid import uuid4
 from contextlib import asynccontextmanager
+from collections.abc import Mapping
 import json
 import re
 
@@ -177,6 +178,9 @@ class ConnectionManager:
         self.dashboard_sockets: list[WebSocket] = []
         self.dashboard_users: Dict[WebSocket, str] = {}
         self.dashboard_tokens: Dict[WebSocket, str] = {}
+        self.service_tokens: Dict[WebSocket, str] = {}
+        self.service_users: Dict[WebSocket, str] = {}
+        self.service_ids: Dict[WebSocket, str] = {}
         self.tasks: set[asyncio.Task] = set()
 
     def schedule(self, coroutine):
@@ -189,13 +193,19 @@ class ConnectionManager:
         task.add_done_callback(self.tasks.discard)
         return task
         
-    async def connect(self, websocket: WebSocket, user_id: str):
-        """Accept a new WebSocket connection from a user's service."""
-        await websocket.accept()
-        
+    def _remove_service_metadata(self, websocket: WebSocket):
+        self.service_tokens.pop(websocket, None)
+        self.service_users.pop(websocket, None)
+        self.service_ids.pop(websocket, None)
+
+    def register_connection(self, websocket: WebSocket, user_id: str, *,
+                            username: Optional[str] = None,
+                            token: Optional[str] = None):
+        """Install connection maps/metadata synchronously (no await)."""
         connection_id = str(uuid4())
-        
         previous = self.websockets.get(user_id)
+        if previous is not None:
+            self._remove_service_metadata(previous)
         self.websockets[user_id] = websocket
         self.active_connections[user_id] = WebSocketConnection(
             connection_id=connection_id,
@@ -203,16 +213,31 @@ class ConnectionManager:
             connected_at=datetime.now(timezone.utc),
         )
         self.log_buffers.setdefault(user_id, [])
+        if (isinstance(username, str) and username
+                and isinstance(token, str) and token):
+            self.service_users[websocket] = username
+            self.service_tokens[websocket] = _token_hash(token)
+            self.service_ids[websocket] = user_id
+        return previous, connection_id
+
+    async def connect(self, websocket: WebSocket, user_id: str, *,
+                      username: Optional[str] = None,
+                      token: Optional[str] = None):
+        """Accept a new WebSocket connection from a user's service."""
+        await websocket.accept()
+        previous, connection_id = self.register_connection(
+            websocket, user_id, username=username, token=token)
         if previous is not None:
             try:
                 await previous.close(code=1000)
             except (RuntimeError, WebSocketDisconnect, OSError):
                 pass
-        
-        logger.info(f"✓ WebSocket connected: user={user_id}, conn={connection_id[:8]}")
+        if self.websockets.get(user_id) is websocket:
+            logger.info(f"✓ WebSocket connected: user={user_id}, conn={connection_id[:8]}")
         
     def disconnect(self, user_id: str, websocket: WebSocket):
         """An older connection's cleanup must leave its replacement alone."""
+        self._remove_service_metadata(websocket)
         if self.websockets.get(user_id) is not websocket:
             return False
         self.active_connections.pop(user_id, None)
@@ -292,6 +317,51 @@ class ConnectionManager:
     async def close_dashboard_for_token(self, token: str):
         if isinstance(token, str) and token:
             await self.close_dashboard_for_token_hashes({_token_hash(token)})
+
+    async def close_service_for(self, username: str):
+        if not isinstance(username, str) or not username:
+            return
+        for websocket in list(self.service_users):
+            if self.service_users.get(websocket) != username:
+                continue
+            user_id = self.service_ids.get(websocket)
+            if isinstance(user_id, str) and user_id:
+                self.disconnect(user_id, websocket)
+            else:
+                self._remove_service_metadata(websocket)
+            try:
+                await websocket.close(code=1008)
+            except Exception:
+                pass
+            self._remove_service_metadata(websocket)
+
+    async def close_service_for_token_hashes(self, hashes):
+        if isinstance(hashes, (str, bytes, bytearray, Mapping)):
+            return
+        try:
+            values = list(hashes)
+        except TypeError:
+            return
+        wanted = {h for h in values if isinstance(h, str) and h}
+        if not wanted:
+            return
+        for websocket in list(self.service_tokens):
+            if self.service_tokens.get(websocket) not in wanted:
+                continue
+            user_id = self.service_ids.get(websocket)
+            if isinstance(user_id, str) and user_id:
+                self.disconnect(user_id, websocket)
+            else:
+                self._remove_service_metadata(websocket)
+            try:
+                await websocket.close(code=1008)
+            except Exception:
+                pass
+            self._remove_service_metadata(websocket)
+
+    async def close_service_for_token(self, token: str):
+        if isinstance(token, str) and token:
+            await self.close_service_for_token_hashes({_token_hash(token)})
 
     def _bound_dashboard_data(self, data: dict) -> dict:
         serialized = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
@@ -1811,6 +1881,7 @@ async def _apply_remote_event(kind: str, payload) -> None:
         hashes = payload.get("token_hashes")
         if isinstance(hashes, list) and all(isinstance(h, str) for h in hashes):
             await manager.close_dashboard_for_token_hashes(hashes)
+            await manager.close_service_for_token_hashes(hashes)
     elif kind == REGISTRATION_EVENT_KIND:
         action = payload.get('action')
         user_id = payload.get('user_id')
@@ -2077,6 +2148,9 @@ async def lifespan(app: FastAPI):
         manager.dashboard_sockets.clear()
         manager.dashboard_users.clear()
         manager.dashboard_tokens.clear()
+        manager.service_tokens.clear()
+        manager.service_users.clear()
+        manager.service_ids.clear()
         manager.log_buffers.clear()
         manager._has_errors.clear()
         _publishing_reports.clear()
@@ -2158,7 +2232,7 @@ class SecurityMiddleware:
             await respond(JSONResponse({"detail": "Not Found"}, status_code=404))
             return
         if (method not in SAFE_METHODS and path != "/api/v1/webhook/github"
-                and path not in ("/login", "/signup")):
+                and path not in ("/login", "/signup", "/logout")):
             supplied = request.headers.get("X-CSRF-Token", "")
             if not csrf_matches(request.cookies.get("csrf_token", ""), supplied):
                 await respond(JSONResponse({"detail": "CSRF token missing or invalid"}, status_code=403))
@@ -2346,7 +2420,9 @@ async def page_login_submit(request: Request, username: str = Form(...), passwor
     revoked = _auth.revoked_session_hashes(user.username)
     _auth.delete_user_sessions(user.username)
     await manager.close_dashboard_for(user.username)
+    await manager.close_service_for(user.username)
     await manager.close_dashboard_for_token_hashes(revoked)
+    await manager.close_service_for_token_hashes(revoked)
     _publish_revoked(revoked)
     token = _auth.create_session(user)
     resp = RedirectResponse("/", status_code=302)
@@ -2354,13 +2430,25 @@ async def page_login_submit(request: Request, username: str = Form(...), passwor
     return resp
 
 
-@app.get("/logout", include_in_schema=False)
+@app.post("/logout", include_in_schema=False)
 async def page_logout(request: Request):
+    try:
+        form = await request.form()
+    except Exception:
+        form = None
+    tokens = form.getlist("csrf_token") if form is not None else []
+    if PROFILE == "production":
+        supplied = tokens[0] if len(tokens) == 1 else ""
+        if (not isinstance(supplied, str)
+                or not csrf_matches(request.cookies.get("csrf_token", ""), supplied)):
+            return _render_template("login.html", {
+                "request": request, "error": "Invalid CSRF token"}, status_code=403)
     token = request.cookies.get("session_token")
     if token:
         token_hash = _token_hash(token)
         _auth.delete_session(token)
         await manager.close_dashboard_for_token_hashes({token_hash})
+        await manager.close_service_for_token_hashes({token_hash})
         _publish_revoked([token_hash])
     resp = RedirectResponse("/login", status_code=302)
     _clear_session_cookie(resp)
@@ -2400,7 +2488,9 @@ async def page_signup_submit(request: Request, username: str = Form(...), passwo
     revoked = _auth.revoked_session_hashes(user.username)
     _auth.delete_user_sessions(user.username)
     await manager.close_dashboard_for(user.username)
+    await manager.close_service_for(user.username)
     await manager.close_dashboard_for_token_hashes(revoked)
+    await manager.close_service_for_token_hashes(revoked)
     _publish_revoked(revoked)
     token = _auth.create_session(user)
     resp = RedirectResponse("/", status_code=302)
@@ -2546,6 +2636,38 @@ async def page_visualizer(request: Request, repo: Optional[str] = Query(None)):
 # WebSocket Endpoint - Log Streaming
 # ============================================================================
 
+def _log_websocket_token(websocket: WebSocket) -> Optional[str]:
+    headers = websocket.headers
+    try:
+        auth_values = headers.getlist("authorization")
+    except Exception:
+        raw = headers.get("authorization")
+        auth_values = [] if raw is None else [raw]
+    if auth_values:
+        if len(auth_values) != 1:
+            return None
+        value = auth_values[0]
+        if not isinstance(value, str):
+            return None
+        match = re.fullmatch(
+            r'[ \t]*[Bb][Ee][Aa][Rr][Ee][Rr][ \t]+(\S+)[ \t]*', value)
+        if not match:
+            return None
+        token = match.group(1)
+        if not token or any(ch.isspace() for ch in token):
+            return None
+        return token
+    cookie = websocket.cookies.get("session_token")
+    return cookie if isinstance(cookie, str) and cookie else None
+
+
+async def _close_log_websocket(websocket: WebSocket, code: int = 1008) -> None:
+    try:
+        await websocket.close(code=code)
+    except Exception:
+        pass
+
+
 @app.websocket("/ws/logs/{user_id}")
 async def websocket_logs(websocket: WebSocket, user_id: str):
     """
@@ -2554,7 +2676,38 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
     User services connect here and stream their logs in real-time.
     When an error is detected, it triggers the analysis pipeline.
     """
-    await manager.connect(websocket, user_id)
+    if PROFILE == "production":
+        origin = websocket.headers.get("origin")
+        host = websocket.headers.get("host", "")
+        if not valid_websocket_origin(origin, host):
+            await _close_log_websocket(websocket, 1008)
+            return
+        session_token = _log_websocket_token(websocket)
+        session_user = _auth.get_session(session_token) if session_token else None
+        if session_user is None or user_id not in _visible_user_ids(session_user):
+            await _close_log_websocket(websocket, 1008)
+            return
+        try:
+            await websocket.accept()
+        except Exception:
+            return
+        session_user = _auth.get_session(session_token) if session_token else None
+        if session_user is None or user_id not in _visible_user_ids(session_user):
+            await _close_log_websocket(websocket, 1008)
+            return
+        previous, connection_id = manager.register_connection(
+            websocket, user_id, username=session_user.username,
+            token=session_token)
+        if previous is not None:
+            try:
+                await previous.close(code=1000)
+            except (RuntimeError, WebSocketDisconnect, OSError):
+                pass
+        if manager.websockets.get(user_id) is not websocket:
+            return
+        logger.info(f"✓ WebSocket connected: user={user_id}, conn={connection_id[:8]}")
+    else:
+        await manager.connect(websocket, user_id)
 
     # Broadcast connection event to dashboard watchers
     manager.schedule(manager.broadcast_dashboard({
@@ -5356,7 +5509,9 @@ async def delete_dashboard_user(username: str, request: Request):
     if not _auth.delete_user(user.id):
         raise HTTPException(status_code=409, detail="User could not be deleted")
     await manager.close_dashboard_for(username)
+    await manager.close_service_for(username)
     await manager.close_dashboard_for_token_hashes(revoked)
+    await manager.close_service_for_token_hashes(revoked)
     _publish_revoked(revoked)
     return {"status": "deleted", "username": username}
 

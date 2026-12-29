@@ -41,12 +41,16 @@ as private. Keep access to their directories restricted to the operator.
   username or service id; legacy empty-owner registrations are hidden and
   return 404. Viewers are read-only except allowed parse/visualize computation
   calls; reports/logs list pages rely on backend scoping. Admin dashboard
-  WebSocket sessions close on logout and login rotation. The service
-  ingestion WebSocket `/ws/logs/{user_id}` still has no session auth and must
-  stay on a trusted service network; `GET /logout` can be forced cross-site
-  but only clears the session in this process; H5 persists sessions in the auth
-  database and bridges dashboard revocation events across workers using token
-  hashes when authenticated Redis is healthy.
+  WebSocket sessions close on logout and login rotation. Production service
+  ingestion `/ws/logs/{user_id}` requires a valid session cookie or
+  `Authorization: Bearer <session_token>`, a registered/visible service ID for
+  the caller's account, and a same-host Origin when Origin is present; service
+  sockets are bound to token hashes and close on logout, login rotation, user
+  deletion and cross-worker revocation events. Production logout is
+  `POST /logout` with a form CSRF token (GET returns 405); H5 persists sessions
+  in the auth database and bridges dashboard and service-socket revocation
+  events across workers using token hashes when authenticated Redis is healthy.
+  Trusted-local keeps permissive WebSocket/logout behavior.
 
 ## H4 limits, webhooks and container operations
 

@@ -43,9 +43,12 @@
           <i class="ph ph-user-circle"></i>
           <span>{{ user.username }} <small class="text-xs">({{ user.role }})</small></span>
         </div>
-        <a href="/logout" class="sidebar-link">
-          <i class="ph ph-sign-out"></i><span>Logout</span>
-        </a>
+        <form method="post" action="/logout" class="logout-form">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <button type="submit" class="sidebar-link logout-button">
+            <i class="ph ph-sign-out"></i><span>Logout</span>
+          </button>
+        </form>
       </div>
     </aside>
 

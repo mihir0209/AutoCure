@@ -1,6 +1,6 @@
 # What AutoCure verifies
 
-An analysis report records a diagnosis, its confidence score and any proposed edits. A review branch adds a check against the current source and its syntax. Only the [local healing workflow](HEALING.md) runs the target project's tests. A test shown in a report as **Suggested test (not run)** still needs to be executed.
+An analysis report records a diagnosis, its confidence score and any proposed edits. A review branch adds a check against the current source and its syntax. Only the [local healing workflow](HEALING.md) runs the target project's tests. A test shown in a report as **Suggested test (not run)** still needs to be executed. Production `/ws/logs/{user_id}` ingestion requires an authenticated session (same-origin cookie or `Authorization: Bearer <session_token>`), registered/visible service ownership, same-host Origin when present, and binds sockets to session token hashes for revocation; production logout is a CSRF-protected `POST /logout` form (GET 405). Trusted-local keeps permissive behavior; H9 coverage is in `tests/test_h9_security_residuals.py`.
 
 ## Startup and input checks
 

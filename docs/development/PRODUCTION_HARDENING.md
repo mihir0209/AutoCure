@@ -101,10 +101,13 @@ Deferred to later separately reviewed phases:
   PostgreSQL `auth_sessions` rows with the same eight-hour absolute TTL, shared
   across restarts and workers, and prunes expired/deleted entries. Logout/login
   rotation/password change/user deletion/bootstrap revoke affected DB rows only;
-  delayed Redis revocation events close matching dashboard sockets by token
-  hash without closing a new login's socket. Service ingestion
-  `/ws/logs/{user_id}` remains a trusted-network endpoint without session
-  revocation because it has no session auth.
+  delayed Redis revocation events close matching dashboard and service-ingestion
+  sockets by token hash without closing a new login's socket. Production
+  `/ws/logs/{user_id}` requires a same-origin session cookie or
+  `Authorization: Bearer <session_token>`, registered/visible service ownership
+  and same-host Origin when present; service sockets are bound to token hashes
+  and closed with 1008 on revocation. Production logout is a CSRF-protected
+  `POST /logout` form (GET 405); trusted-local remains permissive.
 - **H6/H8 durable job limits:** H6 persists explicit apply-fix publication jobs
   and H8 extends the same SQLite `data/jobs.db`/PostgreSQL `jobs` outbox to
   analysis, branch/PR/commit review, clone, sync and periodic pulls with
@@ -152,10 +155,11 @@ Deferred to later separately reviewed phases:
   delay other recovery on that worker; live notifications remain best-effort.
   Periodic pulls are deduplicated per interval bucket and can still contend for
   the H7 checkout lock; missing checkout mappings or poisoned locks defer until
-  the bounded deferral timeout starts consuming retry attempts. H9 security
-  residuals (`/ws/logs/{user_id}` service-ingestion auth/ownership and GET
-  logout) remain open after H8. No hosted CI, live provider or deployment
-  validation is added by H8.
+  the bounded deferral timeout starts consuming retry attempts. H9 closes the
+  remaining security residuals: production `/ws/logs/{user_id}` service
+  ingestion auth/ownership/Origin/token-hash revocation binding and
+  POST+CSRF-form logout (see [H9_SECURITY_RESIDUALS](H9_SECURITY_RESIDUALS.md)).
+  No hosted CI, live provider or deployment validation is added by H8/H9.
 - Password hashing upgrades only on successful login or `change_password`;
   inactive legacy rows stay legacy until used or explicitly changed. No password
   minimum/weak-list policy change is included in H1 (H2 scope).

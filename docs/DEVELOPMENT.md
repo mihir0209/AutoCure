@@ -12,7 +12,12 @@ automatic/manual analysis, branch/PR/commit reviews, explicit clone/sync and
 periodic pulls with deterministic report IDs, strict payloads, bounded
 deferrals and privacy-safe logs; focused coverage lives in
 `tests/test_durable_nonpublication.py` and `tests/test_durable_jobs.py`, with
-lifespan, delivery/logging, stress/load and integration coverage retained.
+lifespan, delivery/logging, stress/load and integration coverage retained. H9
+secures production log-ingestion `/ws/logs/{user_id}` with session auth
+(cookie or Bearer), ownership/Origin checks and token-hash socket revocation,
+and replaces GET `/logout` with a CSRF-protected POST form; focused coverage
+lives in `tests/test_h9_security_residuals.py` with updated auth/access/
+distributed tests and existing lifecycle/log-WS coverage retained.
 
 ## Full application lane
 

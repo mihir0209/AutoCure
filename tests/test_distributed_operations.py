@@ -1085,7 +1085,7 @@ def test_login_logout_revocation_hashes_and_publish_failure(offline_server, monk
                              follow_redirects=False)
         assert second.status_code == 302
         new_token = client.cookies.get('session_token')
-        logout = client.get('/logout', follow_redirects=False)
+        logout = client.post('/logout', follow_redirects=False)
         assert logout.status_code == 302
     revoked_payloads = [payload for kind, payload in recorded
                         if kind == 'close_dashboard_tokens']
@@ -1104,7 +1104,7 @@ def test_login_logout_revocation_hashes_and_publish_failure(offline_server, monk
         login = client.post('/login', data={'username': 'admin', 'password': 'admin'},
                             follow_redirects=False)
         assert login.status_code == 302
-        logout = client.get('/logout', follow_redirects=False)
+        logout = client.post('/logout', follow_redirects=False)
         assert logout.status_code == 302
 
 

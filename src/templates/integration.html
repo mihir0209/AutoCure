@@ -94,7 +94,7 @@
       </tbody>
     </table>
     </div>
-    <p>Set <code>AUTOCURE_ENABLED=1</code> in the demo terminal to stream all four services. For simulated errors, also set <code>AUTOCURE_INJECT_ERRORS=1</code>. To point the demos at this server, set <code>AUTOCURE_WS_BASE={{ ws_url }}/ws/logs</code>.</p>
+    <p>Set <code>AUTOCURE_ENABLED=1</code> in the demo terminal to stream all four services. For simulated errors, also set <code>AUTOCURE_INJECT_ERRORS=1</code>. To point the demos at this server, set <code>AUTOCURE_WS_BASE={{ ws_url }}/ws/logs</code>. These demos are trusted-local examples; in production every <code>/ws/logs/{user_id}</code> handshake requires a same-origin session cookie or <code>Authorization: Bearer &lt;session_token&gt;</code>, a registered service ID visible to that account, and a same-host Origin when present.</p>
     <p class="mt-4">Run <code>python demo_services/start_all.py</code> from the project root. Each demo’s <code>/health</code> endpoint shows whether it has connected. Press Ctrl+C to stop the group.</p>
   </div>
 </div>
@@ -106,7 +106,7 @@
     <table>
       <tbody>
         <tr><td class="text-muted" style="width:180px">API Base URL</td><td class="mono text-sm">{{ server_url }}/api/v1</td></tr>
-        <tr><td class="text-muted">WebSocket URL</td><td class="mono text-sm">{{ ws_url }}/ws/logs/&lt;user_id&gt;</td></tr>
+        <tr><td class="text-muted">WebSocket URL</td><td class="mono text-sm">{{ ws_url }}/ws/logs/&lt;user_id&gt; <span class="text-muted">(production requires session auth/ownership/Origin)</span></td></tr>
         <tr><td class="text-muted">Health Check</td><td class="mono text-sm">{{ server_url }}/health</td></tr>
       </tbody>
     </table>

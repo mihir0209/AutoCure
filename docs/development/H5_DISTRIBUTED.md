@@ -145,15 +145,17 @@ not owner/error. `lock_exists(redis,key)->bool` catches errors False.
   `service_message` payload `{user_id, message: message.model_dump(mode='json')}`;
   remote applies local-only send_message.
 - Revocation uses token hashes: publish kind `close_dashboard_tokens` payload
-  `{token_hashes:[...]}`; remote closes matching local sockets; no raw tokens/
-  payloads logged. `page_logout` computes hash of token before delete, local
-  close token, publish hash; login rotation/delete collect revoked token hashes
-  returned by auth helper `revoked_session_hashes(username)` before
-  delete_user_sessions/delete_user, close local user/token, publish hashes.
-  Delayed events only close sockets whose token hash was revoked, never a new
-  login's token. Publish failures never fail logout/login/delete. Multiple call
-  sites include login route, signup route, dashboard login rotation, logout,
-  delete user.
+  `{token_hashes:[...]}`; remote closes matching local dashboard sockets and,
+  since H9, matching production service-log sockets; no raw tokens/payloads
+  logged. `page_logout` (now POST+CSRF in production, GET 405) computes hash of
+  token before delete, local-closes both socket classes for that hash, publish
+  hash; login rotation/delete collect revoked token hashes returned by auth
+  helper `revoked_session_hashes(username)` before
+  delete_user_sessions/delete_user, close local user/token for dashboard and
+  service sockets, publish hashes. Delayed events only close sockets whose token
+  hash was revoked, never a new login's token. Publish failures never fail
+  logout/login/delete. Multiple call sites include login route, signup route,
+  dashboard login rotation, logout, delete user.
 - Subscriber: lifespan when Redis available (or workers>1 required) starts one
   dedicated task with `redis_service.redis.pubsub(ignore_subscribe_messages=
   True)` subscribing EVENTS_CHANNEL; parse JSON, validate envelope dict/origin/
