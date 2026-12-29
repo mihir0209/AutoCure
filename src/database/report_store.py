@@ -7,6 +7,7 @@ Reports themselves are full HTML files on the filesystem; this DB just indexes t
 """
 
 import os
+import re
 import sqlite3
 import uuid
 from datetime import datetime, timezone
@@ -29,18 +30,52 @@ REPORTS_DIR = Path(_cfg.logs_path).parent / "reports"
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def save_html_report(path: Path, html: str, **metadata) -> str:
+_REPORT_ID_RE = re.compile(r'^[0-9a-f]{12}$')
+
+
+def validate_report_id(report_id: Optional[str]) -> str:
+    if report_id is None:
+        return uuid.uuid4().hex[:12]
+    if not isinstance(report_id, str) or not _REPORT_ID_RE.fullmatch(report_id):
+        raise ValueError('Invalid report ID')
+    return report_id
+
+
+def _check_existing_owner(record, user_id, report_type) -> None:
+    if record.user_id != user_id or record.report_type != report_type:
+        raise ValueError('Report ID conflict')
+
+
+def save_html_report(path: Path, html: str, *, report_id: Optional[str] = None, **metadata) -> str:
     """Only index a flushed file. Remove our new file if indexing fails."""
+    if report_id is not None:
+        report_id = validate_report_id(report_id)
     store = get_report_store()
+    user_id = metadata.get('user_id', '')
+    report_type = metadata.get('report_type', 'analysis')
+    if report_id is not None:
+        existing = store.get(report_id)
+        if existing is not None:
+            _check_existing_owner(existing, user_id, report_type)
+            return existing.report_id
     report = path.open('x', encoding='utf-8')
     try:
         with report:
             report.write(html)
             report.flush()
             os.fsync(report.fileno())
-        return store.insert(file_path=str(path), file_name=path.name, **metadata)
-    except Exception:
+        return store.insert(file_path=str(path), file_name=path.name,
+                            report_id=report_id, **metadata)
+    except Exception as original:
         path.unlink(missing_ok=True)
+        if report_id is not None:
+            try:
+                existing = store.get(report_id)
+            except Exception:
+                raise original
+            if existing is not None:
+                _check_existing_owner(existing, user_id, report_type)
+                return existing.report_id
         raise
 
 
@@ -165,9 +200,10 @@ class ReportStore:
         proposals_count: int = 0,
         proposals_json: str = "",
         publication_target: str = "",
+        report_id: Optional[str] = None,
     ) -> str:
-        """Insert a new report record. Returns the generated report_id."""
-        report_id = uuid.uuid4().hex[:12]
+        """Insert a new report record. Returns the report_id."""
+        report_id = validate_report_id(report_id)
         now = datetime.now(timezone.utc).isoformat()
 
         conn = self._get_conn()

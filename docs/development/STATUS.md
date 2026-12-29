@@ -24,8 +24,10 @@ No hosted CI run or hosted publication is authorized or claimed.
 Node `ws` was updated to 8.23.0 after fresh installation exposed advisories in
 the former lock. All service data and Git remotes for these checks were local
 and disposable. The release-candidate scope remains trusted-local; post-H6
-hardening H1-H6 are committed locally (latest H6 `a689b8e`), and H7
-cross-worker registration/checkout synchronization is implemented locally per
-[H7_DISTRIBUTED_STATE](H7_DISTRIBUTED_STATE.md). Live service sockets/log
-buffers and non-publication job durability remain local limits; no hosted CI or
-hosted publication is authorized or claimed.
+hardening H1-H6 are committed locally (latest H6 `a689b8e`), H7
+cross-worker registration/checkout synchronization is committed locally
+(`9ee1ded`) per [H7_DISTRIBUTED_STATE](H7_DISTRIBUTED_STATE.md), and H8 durable
+non-publication jobs are implemented locally per
+[H8_DURABLE_JOBS](H8_DURABLE_JOBS.md). Live service sockets/log buffers and H9
+security residuals remain local limits; no hosted CI or hosted publication is
+authorized or claimed.

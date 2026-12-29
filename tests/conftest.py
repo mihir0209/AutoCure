@@ -42,6 +42,29 @@ def _reset_local_rate_limits():
     reset_local_rate_limiter()
 
 
+@pytest.fixture(autouse=True)
+def _clear_active_job_store_rows():
+    def clear_rows():
+        import sys
+        job_store = sys.modules.get('database.job_store')
+        if job_store is None:
+            return
+        store = getattr(job_store, '_store', None)
+        if not isinstance(store, getattr(job_store, 'JobStore', ())):
+            return
+        try:
+            import sqlite3
+            with sqlite3.connect(store.db_path) as conn:
+                conn.execute('DELETE FROM jobs')
+                conn.commit()
+        except Exception:
+            pass
+
+    clear_rows()
+    yield
+    clear_rows()
+
+
 def pytest_unconfigure(config):
     # Windows requires log handles to close before the temporary directory is removed.
     for logger in list(logging.Logger.manager.loggerDict.values()):

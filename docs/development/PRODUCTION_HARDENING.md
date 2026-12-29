@@ -17,18 +17,20 @@ Phase H1 is committed locally as `ec8e1d0847e422587e4d5e157c857b719f89d36d`
 [H7_DISTRIBUTED_STATE](H7_DISTRIBUTED_STATE.md) and implemented locally on the
 hardening branch (cross-worker registration/owner/checkout synchronization via
 authoritative token-store events, reconciliation and checkout maintenance
-locks). H6 added the durable SQLite/PostgreSQL publication outbox,
+locks); H8 is specified in [H8_DURABLE_JOBS](H8_DURABLE_JOBS.md) and implemented
+locally on the hardening branch (durable SQLite/PostgreSQL non-publication jobs
+for analysis, branch/PR/commit review, explicit clone/sync and periodic pulls).
+H6 added the durable SQLite/PostgreSQL publication outbox,
 lease/heartbeat/recovery, active-job visibility and checkpointed
 replay-idempotent Git branch publication. H5 added persistent hashed DB
 sessions, scoped bootstrap revocation, the Redis event bridge, distributed
 publication lock and explicit multi-worker guards. The completed trusted-local
 roadmap is in [ROADMAP](ROADMAP.md). These phases are bounded security
-checkpoints, not production-readiness claims; H6 durably queues explicit apply-
-fix publications only, H7 synchronizes persisted registrations/owners/checkouts
-while live sockets/log buffers remain per-worker and H6 publication Git work is
-not serialized by the checkout lock; neither adds durable jobs for
-analysis/review/clone/sync/periodic work or Redis cluster support, and nothing
-in this branch is published remotely.
+checkpoints, not production-readiness claims; H8 extends durable recovery to
+non-publication jobs while live sockets/log buffers remain per-worker and
+publication Git work is not serialized by the checkout lock; Redis cluster
+support and hosted validation remain out of scope, and nothing in this branch
+is published remotely.
 
 ## Why this smaller first slice
 
@@ -65,9 +67,15 @@ Deferred to later separately reviewed phases:
   authoritative token-store events, insert-only conflict-safe create/delete,
   10-second multi-worker reconciliation and checkout maintenance lock/retry
   bounds — [H7_DISTRIBUTED_STATE](H7_DISTRIBUTED_STATE.md). Explicit non-goals:
-  no durable queue for non-publication jobs, no cross-worker live service
-  sockets/log buffers, no publication Git serialization, Redis cluster, hosted
-  CI or live provider validation.
+  no cross-worker live service sockets/log buffers, no publication Git
+  serialization, Redis cluster, hosted CI or live provider validation.
+- **H8:** durable SQLite/PostgreSQL non-publication jobs for automatic/manual
+  analysis, branch/PR/commit reviews, explicit clone/sync and periodic pulls,
+  reusing the H6 outbox/worker with deterministic report IDs, strict payloads,
+  bounded deferrals, scoped claims and privacy-safe errors — [H8_DURABLE_JOBS](H8_DURABLE_JOBS.md).
+  Explicit non-goals: no change to H6 publication semantics or H7 sync
+  guarantees, no guaranteed email/dashboard/WS delivery, no durable live
+  sockets/log buffers, no Redis cluster, hosted CI or live provider validation.
 
 ## Alternatives considered for H1
 
@@ -97,27 +105,30 @@ Deferred to later separately reviewed phases:
   hash without closing a new login's socket. Service ingestion
   `/ws/logs/{user_id}` remains a trusted-network endpoint without session
   revocation because it has no session auth.
-- **H6 durable publication limits:** only explicit apply-fix publication jobs
-  are persisted in SQLite `data/jobs.db` or PostgreSQL `jobs`; analysis,
-  branch/PR/commit review, clone, sync, periodic pulls and other notifications
-  remain in-process/ephemeral. H7 synchronizes registrations/owners/checkouts
-  (insert-only conflict-safe create/delete, authoritative token-store events,
-  10-second multi-worker reconciliation, checkout maintenance lock and bounded
-  retries), so publication `scope_keys` follow local registrations after
-  convergence; a job for a newly registered service on another worker waits
-  until that worker receives the event/reconciles. Orphan jobs older than 24 hours are
-  terminalized/ignored; expired running jobs at/past max attempts terminalize
-  regardless of scope. Broadcast/email have a persisted `notify_started` marker
-  and are at-most-once/best-effort: a crash before the marker can lose the
-  notification, and a crash after it never duplicates it. Recovery checks
-  exact origin/checkout identity, exact `ls-remote` refnames and candidate
-  commit identity (`tree`, first `parent`, SHA-256 commit-message digest)
-  without shared `FETCH_HEAD`; a mismatched existing branch fails safely
-  without overwriting. Job-store outages return HTTP 503
-  `Publication queue unavailable` for apply/delete while metadata/list fall
-  back; operators inspect/retry/cancel rows via `JobStore.list_jobs`/
-  `JobStore.cancel` using the runbook in `docs/OPERATIONS.md`. No hosted CI,
-  live provider or deployment validation is added by H6.
+- **H6/H8 durable job limits:** H6 persists explicit apply-fix publication jobs
+  and H8 extends the same SQLite `data/jobs.db`/PostgreSQL `jobs` outbox to
+  analysis, branch/PR/commit review, clone, sync and periodic pulls with
+  scoped claims (H7 synchronizes registrations/owners/checkouts, insert-only
+  conflict-safe create/delete, authoritative token-store events, 10-second
+  multi-worker reconciliation and checkout maintenance lock/bounded retries;
+  jobs for a newly registered service wait until that worker converges).
+  Unregistered analysis and other empty-scope non-publication jobs are
+  claimable by any worker while publication empty-scope jobs remain blocked.
+  Orphan jobs older than 24 hours are terminalized/ignored; expired running jobs
+  at/past max attempts terminalize regardless of scope. H8 analysis/review
+  reports use deterministic job-derived IDs and resume existing matching rows;
+  conflicting report ownership/type fails with `Report ID conflict`. H8
+  handlers re-check captured registration identity at side-effect checkpoints;
+  deferred checkout work refunds attempts and past `JOB_DEFER_TIMEOUT_SECONDS`
+  retries as `Job deferral timeout` until terminal. Email/dashboard/WS
+  notifications remain best-effort; H6 publication broadcast/email retain their
+  at-most-once marker. Job-store outages return HTTP 503
+  `Publication queue unavailable` for apply/delete, `Job queue unavailable` for
+  review/webhook/sync triggers and `Clone job queue unavailable` for clone
+  triggers while metadata/list fall back; operators inspect/retry/cancel rows
+  via `JobStore.list_jobs`/`JobStore.cancel` using the runbook in
+  `docs/OPERATIONS.md`. No hosted CI, live provider or deployment validation is
+  added by H6/H8.
 - **H7 distributed registration/checkout limits:** token-store `registration`
   events carry no secrets and workers apply authoritative shared-store state;
   multi-worker reconciliation runs every 10 seconds, while live service/
@@ -132,6 +143,19 @@ Deferred to later separately reviewed phases:
   cause Git-lock contention. Registration deletion closes local sockets/clears
   logs without deleting checkout files. No hosted CI/live provider checks are
   added by H7.
+- **H8 non-publication durability limits:** job payloads/progress/results/errors
+  are bounded and intentionally exclude registration tokens, session tokens and
+  registration emails; declared service input text can still appear inside its
+  bounded payload field (such as log message, PR/commit text), and H8 logs use
+  static text/counts/user IDs/class names only. H8 jobs execute sequentially
+  inline in the existing worker, so a long AI/review/clone/pull recovery job can
+  delay other recovery on that worker; live notifications remain best-effort.
+  Periodic pulls are deduplicated per interval bucket and can still contend for
+  the H7 checkout lock; missing checkout mappings or poisoned locks defer until
+  the bounded deferral timeout starts consuming retry attempts. H9 security
+  residuals (`/ws/logs/{user_id}` service-ingestion auth/ownership and GET
+  logout) remain open after H8. No hosted CI, live provider or deployment
+  validation is added by H8.
 - Password hashing upgrades only on successful login or `change_password`;
   inactive legacy rows stay legacy until used or explicitly changed. No password
   minimum/weak-list policy change is included in H1 (H2 scope).

@@ -1169,11 +1169,20 @@ async def test_manual_sync_deferred_attach_retries_independent_of_workers(
         main.user_registrations[uid] = reg
         response = await http.post(f'/api/v1/repo/{uid}/sync')
         assert response.status_code == 200 and response.json()['status'] == 'queued'
-        await _wait_until(lambda: uid in main._checkout_attachment_tasks)
+        store = main.get_job_store()
+        jobs = [j for j in store.list_jobs(kind=main.CHECKOUT_ATTACH_JOB_KIND)
+                if j.scope_key == uid]
+        assert len(jobs) == 1
+        assert jobs[0].status == 'pending' and jobs[0].attempts == 0
+        assert jobs[0].payload.get('reason') == 'sync'
+        assert jobs[0].payload.get('broadcast') is False
+        assert uid not in main._checkout_attachment_tasks
         assert github.prepare_checkout.await_count == 0
         assert uid not in main._checkout_attach_failures
         fake.locks.pop(key, None)
         await _wait_until(lambda: main.user_repos.get(uid) is info, timeout=5)
+        await _wait_until(
+            lambda: store.get(jobs[0].job_id).status == 'succeeded', timeout=5)
         assert github.prepare_checkout.await_count == 1
         assert uid not in main._checkout_attach_failures
     main.user_registrations.pop(uid, None)

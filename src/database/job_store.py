@@ -28,6 +28,7 @@ _STATUSES = ("pending", "running", "succeeded", "failed", "cancelled")
 _RESULT_MAX_BYTES = 16384
 _ERROR_MAX_BYTES = 1024
 _STALE_ERROR = "Publication job expired"
+_NON_PUBLICATION_STALE_ERROR = "Job expired"
 _EXHAUSTED_ERROR = "Lease expired; retries exhausted"
 
 
@@ -322,10 +323,12 @@ class JobStore:
         with self._write_tx() as conn:
             cur = conn.execute(
                 """UPDATE jobs
-                   SET status = 'failed', last_error = ?, lease_owner = '',
-                       lease_expires_at = NULL, finished_at = ?, updated_at = ?
+                   SET status = 'failed',
+                       last_error = CASE WHEN kind = 'publish_review' THEN ? ELSE ? END,
+                       lease_owner = '', lease_expires_at = NULL,
+                       finished_at = ?, updated_at = ?
                    WHERE status IN ('pending', 'running') AND updated_at <= ?""",
-                (_STALE_ERROR, now, now, stale_before),
+                (_STALE_ERROR, _NON_PUBLICATION_STALE_ERROR, now, now, stale_before),
             )
             count = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
             cur = conn.execute(
@@ -369,13 +372,14 @@ class JobStore:
             clauses.append("kind IN (" + ",".join("?" for _ in kinds) + ")")
             params.extend(kinds)
         if scope_keys is not None:
-            keys = [k for k in scope_keys if isinstance(k, str)]
+            keys = [k for k in scope_keys if isinstance(k, str) and k]
             if keys:
-                clauses.append("(kind != 'publish_review' OR scope_key IN ("
-                               + ",".join("?" for _ in keys) + "))")
+                clauses.append("((kind != 'publish_review' AND scope_key = '')"
+                               " OR (scope_key != '' AND scope_key IN ("
+                               + ",".join("?" for _ in keys) + ")))")
                 params.extend(keys)
             else:
-                clauses.append("kind != 'publish_review'")
+                clauses.append("kind != 'publish_review' AND scope_key = ''")
         where = " AND ".join(clauses)
         with self._write_tx() as conn:
             row = conn.execute(
@@ -810,10 +814,12 @@ class PgJobStore:
             with conn.cursor() as cur:
                 cur.execute(
                     """UPDATE jobs
-                       SET status='failed', last_error=%s, lease_owner='',
-                           lease_expires_at=NULL, finished_at=%s, updated_at=%s
+                       SET status='failed',
+                           last_error=CASE WHEN kind='publish_review' THEN %s ELSE %s END,
+                           lease_owner='', lease_expires_at=NULL,
+                           finished_at=%s, updated_at=%s
                        WHERE status IN ('pending','running') AND updated_at <= %s""",
-                    (_STALE_ERROR, now, now, stale_before),
+                    (_STALE_ERROR, _NON_PUBLICATION_STALE_ERROR, now, now, stale_before),
                 )
                 count = cur.rowcount if cur.rowcount and cur.rowcount > 0 else 0
                 cur.execute(
@@ -858,13 +864,14 @@ class PgJobStore:
             clauses.append("kind IN (" + ",".join("%s" for _ in kinds) + ")")
             params.extend(kinds)
         if scope_keys is not None:
-            keys = [k for k in scope_keys if isinstance(k, str)]
+            keys = [k for k in scope_keys if isinstance(k, str) and k]
             if keys:
-                clauses.append("(kind != 'publish_review' OR scope_key IN ("
-                               + ",".join("%s" for _ in keys) + "))")
+                clauses.append("((kind != 'publish_review' AND scope_key = '')"
+                               " OR (scope_key != '' AND scope_key IN ("
+                               + ",".join("%s" for _ in keys) + ")))")
                 params.extend(keys)
             else:
-                clauses.append("kind != 'publish_review'")
+                clauses.append("kind != 'publish_review' AND scope_key = ''")
         where = " AND ".join(clauses)
         sql = f"""
             UPDATE jobs

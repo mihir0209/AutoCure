@@ -36,8 +36,9 @@ Reviews are read-only; the lead records and resolves findings.
 - Mock analysis and unexecuted suggested tests remain labeled as such.
 - SQLite and PostgreSQL remain supported. H5/H6 make auth sessions, publication
   locks/jobs and publication recovery durable/multi-worker-aware; H7 converges
-  registrations, owners and checkouts across workers while other background
-  jobs, live sockets/status and log buffers remain process-local snapshots (see
+  registrations, owners and checkouts across workers; H8 extends durable
+  outbox/recovery to analysis, review, clone/sync and periodic-pull jobs while
+  live sockets/status and log buffers remain process-local snapshots (see
   architecture/operations limits).
 - Experimental healers remain explicit imports; cascading previews stay read-only.
 

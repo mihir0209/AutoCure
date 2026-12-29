@@ -7,7 +7,12 @@ and the separate authorization needed for live external checks or publication.
 H7 cross-worker registration/checkout synchronization adds authoritative
 token-store events/reconciliation and checkout maintenance locks; its focused
 coverage lives in `tests/test_distributed_state.py` and the existing lifespan,
-distributed, review and integration lanes.
+distributed, review and integration lanes. H8 reuses the durable job outbox for
+automatic/manual analysis, branch/PR/commit reviews, explicit clone/sync and
+periodic pulls with deterministic report IDs, strict payloads, bounded
+deferrals and privacy-safe logs; focused coverage lives in
+`tests/test_durable_nonpublication.py` and `tests/test_durable_jobs.py`, with
+lifespan, delivery/logging, stress/load and integration coverage retained.
 
 ## Full application lane
 

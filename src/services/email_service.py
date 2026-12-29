@@ -32,7 +32,9 @@ from utils.models import (
     CodeReviewResult, ASTVisualization, DetectedError, ASTNode,
 )
 from utils.logger import setup_colored_logger
-from database.report_store import REPORTS_DIR, save_html_report
+from database.report_store import (
+    REPORTS_DIR, get_report_store, save_html_report, validate_report_id,
+)
 
 if TYPE_CHECKING:
     from services.ast_trace_service import ASTTraceContext, Reference, ProjectRequirements
@@ -1124,6 +1126,7 @@ class EmailService:
         user_id: str = "",
         branch_info: Optional[dict] = None,
         publication_target: str = "",
+        report_id: Optional[str] = None,
     ) -> dict:
         """
         Send an error-analysis email with embedded AST parser trace.
@@ -1162,6 +1165,7 @@ class EmailService:
             proposals=proposals,
             confidence=confidence_score / 100,
             publication_target=publication_target,
+            report_id=report_id,
         )
 
         # 2. Build the email HTML (light theme, email-safe)
@@ -1234,8 +1238,19 @@ class EmailService:
         proposals: Optional[List[FixProposal]] = None,
         confidence: Optional[float] = None,
         publication_target: str = "",
+        report_id: Optional[str] = None,
     ) -> tuple:
         """Save and index the HTML report. Returns (path, report_id)."""
+        if report_id is not None:
+            report_id = validate_report_id(report_id)
+        store = get_report_store()
+        if report_id is not None:
+            existing = store.get(report_id)
+            if existing is not None:
+                if existing.user_id != user_id or existing.report_type != 'analysis':
+                    raise ValueError('Report ID conflict')
+                logger.info(f"Report saved (id={existing.report_id})")
+                return existing.file_path, existing.report_id
         ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
         safe_name = "".join(c if c.isalnum() else "_" for c in error_type)[:40]
         filename = f"report_{ts}_{safe_name}_{uuid.uuid4().hex[:6]}.html"
@@ -1250,17 +1265,22 @@ class EmailService:
             )
         if confidence is None:
             confidence = analysis.confidence if analysis else 0.0
-        report_id = save_html_report(
+        saved_id = save_html_report(
             path, html_content, report_type='analysis', user_id=user_id,
             error_type=error_type, severity=analysis.severity if analysis else 'medium',
             confidence=confidence, root_cause=(analysis.root_cause if analysis else '')[:500],
             source_file=str(error.source_file or '') if error else '',
             line_number=(error.line_number or 0) if error else 0,
             proposals_count=len(proposals) if proposals else 0, proposals_json=proposals_json,
-            publication_target=publication_target,
+            publication_target=publication_target, report_id=report_id,
         )
-        logger.info(f"Report saved -> {path} (id={report_id})")
-        return str(path), report_id
+        record = store.get(saved_id)
+        if record is None:
+            raise RuntimeError('Saved report record missing')
+        if record.user_id != user_id or record.report_type != 'analysis':
+            raise ValueError('Report ID conflict')
+        logger.info(f"Report saved (id={record.report_id})")
+        return record.file_path, record.report_id
 
     # ══════════════════════════════════════════════════════════
     #  HIGH-confidence email template

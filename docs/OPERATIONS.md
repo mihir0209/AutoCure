@@ -14,10 +14,13 @@ requests/uploads/ZIPs/logs/WebSockets, fail-closed rate limiting, persistent
 DB-backed auth sessions, the Redis event bridge and distributed publication
 lock. H5 adds explicit multi-worker guards and per-worker limits; H6 adds a
 durable publication outbox with crash recovery and replay-idempotent Git
-publishing. There is still no hosted production-readiness claim, durable queue
-for analysis/review/clone/sync jobs or Redis cluster support. Treat backups, logs, reports, error payloads
-and source as private. Keep access to their directories restricted to the
-operator.
+publishing; H7 synchronizes persisted registrations/owners/checkouts; H8 reuses
+the durable outbox for automatic/manual analysis, branch/PR/commit reviews,
+explicit clone/sync and periodic pulls with deterministic report IDs and
+privacy-safe payload/logging. There is still no hosted production-readiness
+claim, Redis cluster support, durable live sockets/log buffers, or guaranteed
+notification delivery. Treat backups, logs, reports, error payloads and source
+as private. Keep access to their directories restricted to the operator.
 
 ## Production access-control operations (H2b)
 
@@ -102,12 +105,13 @@ operator.
   under the lock and release on failure/cancellation.
 - Remaining per-worker live limits (H7 synchronizes persisted registrations,
   owners and checkouts): active service connections/status and in-memory log
-  buffers remain process-local. Periodic pulls run per worker unless
-  `GIT_PULL_INTERVAL=0` and each uses the H7 checkout lock (busy skips).
+  buffers remain process-local. Periodic pulls (when `GIT_PULL_INTERVAL>0`)
+  enqueue deduplicated durable `checkout_pull` jobs per interval bucket and the
+  job worker performs them; they no longer pull directly from the loop.
   Dashboard/list publishing flags consult local state, durable active
-  publication jobs and the Redis lock. Publication jobs are durable (see H6
-  below); all other background jobs remain in-process/ephemeral. There is no
-  Redis cluster support.
+  publication jobs and the Redis lock. Publication and non-publication H8 jobs
+  are durable (see H6/H8 below); live notifications and local buffers remain
+  best-effort/process-local. There is no Redis cluster support.
 
 ## H7 cross-worker registration and checkout synchronization operations
 
@@ -142,8 +146,10 @@ operator.
   attempts and retries after `CHECKOUT_ATTACH_DEFER_SECONDS=5`. Real attach
   failures retry at most 3 times with `CHECKOUT_ATTACH_RETRY_DELAYS` 5/30/120
   seconds before stopping until registration change or manual `/sync`.
-  `POST /api/v1/repo/{user_id}/sync` resets failure state and schedules missing
-  repo attach independent of worker count. Redis errors fail closed for
+  `POST /api/v1/repo/{user_id}/sync` resets matching attach failure/pending
+  markers and enqueues a durable `checkout_attach`/`checkout_pull` H8 job
+  (handlers share the H7 lock; running local attachment tasks are left alone).
+  Redis errors fail closed for
   multi-worker (deferred) and fall back to local lock for single-worker;
   Redis key loss/restart during an active pre-bounded Git operation (clone +
   inspect worst ~165s, pull ~120s vs 300s TTL) is a documented residual—do
@@ -153,9 +159,59 @@ operator.
 - Deletion/readiness: `/status` and `/api/v1/repos/registered` reflect local
   checkout mapping (eventually ready on workers after attachment); deleting a
   registration closes local service sockets/clears logs but leaves checkout
-  files on disk. In-flight analysis/review tasks check registration identity
-  and stop; live connection/log buffers remain per-worker and are bridged by
-  H5 events when Redis is healthy.
+  files on disk. In-flight analysis/review/checkout jobs check registration
+  identity and stop; live connection/log buffers remain per-worker and are
+  bridged by H5 events when Redis is healthy.
+
+## H8 durable non-publication job operations
+
+- Job kinds and scope: the H6 `jobs` table/outbox now also carries
+  `analyze_log`, `review_branch`, `review_pr`, `review_commit`,
+  `checkout_attach` and `checkout_pull` alongside `publish_review` (no schema
+  change). Registered jobs set `scope_key=user_id`; unregistered WebSocket
+  analysis uses `scope_key=''` and is claimable by any worker; publication
+  never claims empty scope. Workers with loaded registrations claim matching
+  scoped jobs plus empty-scope non-publication jobs; deleted services leave
+  queued jobs unclaimable until orphan cleanup marks them failed.
+- Triggers and responses: WebSocket error ingestion enqueues a claimed analysis
+  job before sending `error_received` (enqueue/validation failure sends static
+  `analysis_failed` with no `error_received`); manual `POST /api/v1/analyze`
+  persists one job per actionable error (up to 5) and returns `job_ids`,
+  cancelling already-claimed jobs on 400/503; branch/PR review endpoints and
+  GitHub push/PR webhooks enqueue reviews with idempotency keys/target checks
+  (malformed/oversize webhook payloads still return 200 with no job; store
+  failure returns 503 `Job queue unavailable`); registration clone enqueue
+  failure returns 503 `Clone job queue unavailable` after the registration was
+  saved (manual/event sync can recover); manual sync resets matching local
+  attach failure/pending markers before enqueuing.
+- Payload/identity/privacy: payloads are bounded and strictly normalized on
+  stored reads; no registration tokens, session tokens or registration email
+  fields are stored in job payloads/results/progress/errors. Review/analysis
+  handlers check the 64-hex registration target and re-check captured object
+  identity at side-effect checkpoints (same-target metadata/token rotation
+  before an attempt is eligible; in-flight replacement skips as
+  `registration_changed`/`registration_replaced`). H8 logs are static/class
+  only; declared service input text remains only inside bounded payload fields.
+- Report idempotency: report-producing jobs use
+  `report_id=sha256(job_id)[:12]`. An existing matching analysis/review report
+  resumes completed without repeating AI/GitHub/notification work; wrong
+  user/type collisions fail non-retryably as `Report ID conflict`; report
+  stores/email save helpers reuse matching rows and log only report IDs.
+- Deferral/retries/recovery: busy checkout work or periodic pulls with no
+  loaded checkout mapping raise `JobDeferred`; the executor refunds attempts via
+  `store.defer` without writing a failure/result until `JOB_DEFER_TIMEOUT_SECONDS`
+  (3600s), after which it records retryable `Job deferral timeout` and
+  eventually terminal-fails with that static `last_error` (missing mappings or
+  poisoned locks cannot stay pending forever). Checkout kinds use
+  `CHECKOUT_ATTACH_RETRY_DELAYS`/max attempts; analysis/review use
+  `JOB_RETRY_DELAYS`/`JOB_MAX_ATTEMPTS`. Unexpected errors store only the
+  exception class; task cancellation defers immediately, handler cancellation
+  records `Job cancelled`/`Publication cancelled`. Response-abort claimed jobs
+  recover after their 120-second lease expires; periodic pulls enqueue one
+  pending job per user/interval bucket and never call Git directly.
+- Notification caveat: email/dashboard/WS notifications after durable job
+  completion remain best-effort; a crash after report persistence may skip
+  them, and GitHub comments rely on existing dedupe markers.
 
 ## H6 durable publication outbox and recovery operations
 
@@ -297,21 +353,22 @@ operator.
 | Observation | Action |
 | --- | --- |
 | Quickstart or application startup fails | Check the selected interpreter, dependencies, free disk space, private directory permissions and occupied port. For PostgreSQL verify the original database, credentials and connectivity before restarting. A new empty database can hide missing data. |
-| Redis is unavailable | Single-worker apps run with cache misses, no event bridge and rate limits through the fail-closed local sliding-window limiter (never fail-open); publication logs a bounded warning and uses only the local claim (or defers recovery if a local claim is held); durable publication jobs remain pending and recover when Redis/worker processing is available. H7 checkout maintenance falls back to local lock for single-worker and defers fail-closed for multi-worker; multi-worker reconciliation converges registrations/checkouts once dependencies/workers recover. Multi-worker startup (`AUTOCURE_WORKERS>1`) fails closed because PostgreSQL + authenticated Redis are required; publication lock errors return 503 `Publication lock unavailable` or defer recovery. Pause senders if distributed buffering/counters/realtime delivery matters. Restore the intended authenticated instance and verify fresh writes/job recovery. Previous in-memory logs/counters and queued distributed events may be lost; local limiter state resets on restart. Compose requires healthy password-protected Redis and PostgreSQL for startup. |
+| Redis is unavailable | Single-worker apps run with cache misses, no event bridge and rate limits through the fail-closed local sliding-window limiter (never fail-open); publication logs a bounded warning and uses only the local claim (or defers recovery if a local claim is held); durable publication jobs remain pending and recover when Redis/worker processing is available. H7 checkout maintenance falls back to local lock for single-worker and defers fail-closed for multi-worker; multi-worker reconciliation converges registrations/checkouts once dependencies/workers recover. H8 non-publication jobs remain durable in SQLite/PostgreSQL and recover when worker processing/dependencies are available (checkout jobs defer/bound via H7 lock and deferral timeout). Multi-worker startup (`AUTOCURE_WORKERS>1`) fails closed because PostgreSQL + authenticated Redis are required; publication lock errors return 503 `Publication lock unavailable` or defer recovery. Pause senders if distributed buffering/counters/realtime delivery matters. Restore the intended authenticated instance and verify fresh writes/job recovery. Previous in-memory logs/counters and queued distributed events may be lost; local limiter state resets on restart. Compose requires healthy password-protected Redis and PostgreSQL for startup. |
 | A report is missing or its HTML cannot open | Check the database selection, absolute `file_path`, mounts, access and matching backup. Avoid deleting or recreating rows during diagnosis. |
 | A proposal or notification is missing | Check the selected provider, unavailable or low-confidence result, notification settings, saved report and `email_sent`. A successful report save does not guarantee delivery. Do not disable TLS or repeatedly resubmit errors. |
 | A service is detached after restart | Compare the saved registration and base branch to the actual checkout and original remote. Preserve local edits. Never point an old proposal at a replacement repository. |
 
-`auth_sessions` rows, publication outbox jobs and persisted registrations/owners
-survive restart/workers, and H7 converges local registrations/owners/checkouts
-across workers; service connections, log buffers, active jobs for
-review/analysis/clone/sync and active status remain per-worker local state.
-Publication reservations use the Redis lock across workers when available plus
-durable job rows (single-worker falls back to local claim on Redis errors;
-multi-worker returns 503 on lock errors or defers recovery). Reconnect clients
-and verify checkout readiness with H7 reconciliation; check for lost work
-before resubmitting. There is no durable outbox for non-publication jobs or
-automatic delivery guarantee.
+`auth_sessions` rows, publication/non-publication outbox jobs and persisted
+registrations/owners survive restart/workers, and H7 converges local
+registrations/owners/checkouts across workers; service connections, log
+buffers, live notification tasks and active status remain per-worker local
+state, while pending H8 jobs recover through durable job rows. Publication
+reservations use the Redis lock across workers when available plus durable job
+rows (single-worker falls back to local claim on Redis errors; multi-worker
+returns 503 on lock errors or defers recovery). Reconnect clients and verify
+checkout readiness with H7 reconciliation; check pending/failed H8 jobs and
+reports before resubmitting. There is no guaranteed automatic email/dashboard
+delivery or Redis cluster support.
 
 ## Authentication data and H1 upgrade rollback
 

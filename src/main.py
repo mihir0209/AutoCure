@@ -11,6 +11,7 @@ Live analysis produces proposals. The dashboard has a separate apply action.
 
 import asyncio
 import sys
+import time
 import hmac
 import hashlib
 import os
@@ -69,7 +70,9 @@ from services import (
     get_log_analyzer, get_ast_service, get_ai_analyzer, get_email_service,
     get_github_service, LogAnalyzer, get_ast_trace_service, get_confidence_validator,
 )
-from database.report_store import get_report_store, REPORTS_DIR, save_html_report
+from database.report_store import (
+    get_report_store, REPORTS_DIR, save_html_report, validate_report_id,
+)
 from database.token_store import get_token_store
 from database.job_store import get_job_store
 from services.github_service import PublicationCheckpointError
@@ -82,11 +85,23 @@ PROFILE = runtime.profile
 COOKIE_SECURE = config.cookie_secure
 WORKER_ORIGIN = worker_origin()
 PUBLISH_JOB_KIND = 'publish_review'
+ANALYSIS_JOB_KIND = 'analyze_log'
+REVIEW_BRANCH_JOB_KIND = 'review_branch'
+REVIEW_PR_JOB_KIND = 'review_pr'
+REVIEW_COMMIT_JOB_KIND = 'review_commit'
+CHECKOUT_ATTACH_JOB_KIND = 'checkout_attach'
+CHECKOUT_PULL_JOB_KIND = 'checkout_pull'
+DURABLE_JOB_KINDS = (
+    PUBLISH_JOB_KIND, ANALYSIS_JOB_KIND, REVIEW_BRANCH_JOB_KIND,
+    REVIEW_PR_JOB_KIND, REVIEW_COMMIT_JOB_KIND, CHECKOUT_ATTACH_JOB_KIND,
+    CHECKOUT_PULL_JOB_KIND,
+)
 JOB_LEASE_SECONDS = 120
 JOB_HEARTBEAT_SECONDS = 30
 JOB_POLL_SECONDS = 1.0
 JOB_MAX_ATTEMPTS = 3
 JOB_RETRY_DELAYS = (5, 30, 120)
+JOB_DEFER_TIMEOUT_SECONDS = 3600.0
 JOB_LOCK_RETRY_SECONDS = 5
 JOB_ORPHAN_SECONDS = 86400
 REGISTRATION_EVENT_KIND = 'registration'
@@ -105,6 +120,15 @@ class JobError(Exception):
     def __init__(self, message: str, retryable: bool = False):
         super().__init__(message)
         self.retryable = retryable
+
+
+class JobDeferred(Exception):
+    def __init__(self, delay: float = 0.0):
+        super().__init__('Job deferred')
+        try:
+            self.delay = max(0.0, float(delay or 0.0))
+        except (TypeError, ValueError):
+            self.delay = 0.0
 
 
 class JobStoreUnavailable(Exception):
@@ -291,49 +315,7 @@ class ConnectionManager:
 
     def add_log(self, user_id: str, log_entry: LogEntry, *, publish: bool = True):
         """Add a bounded log entry to the user's buffer (UTF-8 byte limits)."""
-        limit = config.max_log_message_bytes
-        entry_limit = config.max_ws_message_bytes
-        entry = log_entry.model_copy()
-        entry.user_id = truncate_text(user_id, 128)
-        for field in ("message", "source", "source_file", "stack_trace", "raw_line",
-                      "api_endpoint", "http_method"):
-            value = getattr(entry, field, None)
-            setattr(entry, field, truncate_text(value, limit))
-        try:
-            entry.line_number = min(1_000_000_000, max(0, int(entry.line_number or 0)))
-        except (TypeError, ValueError):
-            entry.line_number = 0
-        try:
-            entry.response_status = min(999, max(0, int(entry.response_status or 0)))
-        except (TypeError, ValueError):
-            entry.response_status = 0
-        for field in ("payload", "metadata"):
-            value = getattr(entry, field, None)
-            if value is not None:
-                try:
-                    encoded = json.dumps(value, ensure_ascii=False, default=str,
-                                         separators=(",", ":")).encode("utf-8")
-                    if len(encoded) > limit:
-                        setattr(entry, field, {"truncated": True})
-                except Exception:
-                    setattr(entry, field, {"truncated": True})
-        try:
-            encoded = json.dumps(entry.model_dump(mode="json"), ensure_ascii=False, default=str).encode("utf-8")
-            if len(encoded) > entry_limit:
-                minimal = LogEntry(
-                    level=entry.level,
-                    user_id=truncate_text(entry.user_id, 128),
-                    timestamp=entry.timestamp,
-                    message=truncate_text(entry.message, max(0, entry_limit - 512)),
-                )
-                encoded = json.dumps(minimal.model_dump(mode="json"), ensure_ascii=False,
-                                     default=str).encode("utf-8")
-                if len(encoded) > entry_limit:
-                    minimal.message = truncate_text(minimal.message, max(0, entry_limit // 2))
-                entry = minimal
-        except Exception:
-            entry = LogEntry(level=log_entry.level, user_id=truncate_text(user_id, 128),
-                             message=truncate_text(log_entry.message, min(limit, entry_limit // 2)))
+        entry = _bounded_entry_copy(user_id, log_entry)
         log_entry = entry
         if user_id not in self.log_buffers:
             self.log_buffers[user_id] = []
@@ -351,7 +333,7 @@ class ConnectionManager:
 
         # Persist/publish to Redis (fire-and-forget) only for local ingress events.
         if not publish:
-            return
+            return entry
         try:
             entry_dict = {
                 "level": log_entry.level,
@@ -364,6 +346,7 @@ class ConnectionManager:
             pass
         self._publish("log", {"user_id": truncate_text(user_id, 128),
                               "entry": log_entry.model_dump(mode="json")})
+        return entry
 
     async def _redis_buffer(self, user_id: str, entry: dict):
         from utils.cache import buffer_log
@@ -1047,6 +1030,351 @@ def _publication_target(registration: UserRegistration) -> str:
     return hashlib.sha256(target.encode()).hexdigest()
 
 
+_SERVICE_ID_JOB_RE = re.compile(r'^[\w-][\w.-]{0,127}$')
+_TARGET_HASH_RE = re.compile(r'^[0-9a-f]{64}$')
+_ACTIONABLE_LEVELS = frozenset({'ERROR', 'FATAL', 'CRITICAL'})
+_REVIEW_PR_STRING_BOUNDS = {
+    'pr_id': 256, 'title': 500, 'description': 10000,
+    'source_branch': 255, 'target_branch': 255, 'author': 256,
+    'repo_url': 2048,
+}
+
+
+def _job_registration_target(registration: UserRegistration) -> str:
+    target = json.dumps([
+        registration.user_id, registration.repo_url,
+        registration.base_branch, registration.created_at.isoformat(),
+    ], ensure_ascii=True, separators=(',', ':'), sort_keys=True)
+    return hashlib.sha256(target.encode('utf-8')).hexdigest()
+
+
+def _job_report_id(job) -> str:
+    return hashlib.sha256(str(job.job_id).encode('utf-8')).hexdigest()[:12]
+
+
+def _registration_skip_reason(user_id: str, captured_registration) -> str:
+    current = user_registrations.get(user_id)
+    if captured_registration is None:
+        return '' if current is None else 'registration_changed'
+    if current is None:
+        return 'registration_changed'
+    if current is not captured_registration:
+        if _job_registration_target(current) == _job_registration_target(captured_registration):
+            return 'registration_replaced'
+        return 'registration_changed'
+    return ''
+
+
+def _existing_job_report(job, user_id: str, expected_type: str):
+    record = get_report_store().get(_job_report_id(job))
+    if record is None:
+        return None
+    if record.user_id != user_id or record.report_type != expected_type:
+        raise JobError('Report ID conflict', retryable=False)
+    return record
+
+
+def _bounded_entry_copy(user_id: str, entry: LogEntry) -> LogEntry:
+    limit = config.max_log_message_bytes
+    entry_limit = config.max_ws_message_bytes
+    bound = entry.model_copy()
+    bound.user_id = truncate_text(user_id, 128)
+    for field in ("message", "source", "source_file", "stack_trace", "raw_line",
+                  "api_endpoint", "http_method"):
+        value = getattr(bound, field, None)
+        setattr(bound, field, truncate_text(value, limit))
+    try:
+        bound.line_number = min(1_000_000_000, max(0, int(bound.line_number or 0)))
+    except (TypeError, ValueError):
+        bound.line_number = 0
+    try:
+        bound.response_status = min(999, max(0, int(bound.response_status or 0)))
+    except (TypeError, ValueError):
+        bound.response_status = 0
+    for field in ("payload", "metadata"):
+        value = getattr(bound, field, None)
+        if value is not None:
+            try:
+                encoded = json.dumps(value, ensure_ascii=False, default=str,
+                                     separators=(",", ":")).encode("utf-8")
+                if len(encoded) > limit:
+                    setattr(bound, field, {"truncated": True})
+            except Exception:
+                setattr(bound, field, {"truncated": True})
+    try:
+        encoded = json.dumps(bound.model_dump(mode="json"), ensure_ascii=False,
+                             default=str).encode("utf-8")
+        if len(encoded) > entry_limit:
+            minimal = LogEntry(
+                level=bound.level, user_id=truncate_text(bound.user_id, 128),
+                timestamp=bound.timestamp,
+                message=truncate_text(bound.message, max(0, entry_limit - 512)),
+            )
+            encoded = json.dumps(minimal.model_dump(mode="json"), ensure_ascii=False,
+                                 default=str).encode("utf-8")
+            if len(encoded) > entry_limit:
+                minimal.message = truncate_text(minimal.message, max(0, entry_limit // 2))
+                encoded = json.dumps(minimal.model_dump(mode="json"), ensure_ascii=False,
+                                     default=str).encode("utf-8")
+            if len(encoded) > entry_limit:
+                minimal.message = ""
+            bound = minimal
+    except Exception:
+        bound = LogEntry(level=entry.level, user_id=truncate_text(user_id, 128),
+                         message=truncate_text(entry.message, min(limit, entry_limit // 2)))
+    return bound
+
+
+def _normalize_job_payload(kind: str, payload, *, truncate: bool) -> dict:
+    """Validate/normalize a non-publication job payload (strict on stored reads)."""
+    def bad():
+        raise ValueError('Invalid job payload')
+
+    if isinstance(payload, dict) and isinstance(kind, str) and not truncate:
+        try:
+            raw_encoded = json.dumps(
+                payload, ensure_ascii=True, separators=(',', ':'),
+                sort_keys=True).encode('utf-8')
+        except (TypeError, ValueError):
+            bad()
+        if len(raw_encoded) > int(config.max_request_bytes):
+            raise ValueError('Job payload exceeds limits')
+
+    def text_field(data, key, max_len, *, allow_empty=True, optional=False,
+                   default="", truncate_overlong=True, missing_ok=False):
+        if key not in data:
+            if optional or missing_ok:
+                return default
+            bad()
+        value = data.get(key)
+        if optional and not isinstance(value, str):
+            if truncate:
+                return default
+            bad()
+        if not isinstance(value, str):
+            bad()
+        if len(value) > max_len:
+            if truncate and truncate_overlong:
+                value = value[:max_len]
+            else:
+                bad()
+        if not allow_empty and not value.strip():
+            bad()
+        return value
+
+    if not isinstance(payload, dict) or not isinstance(kind, str):
+        bad()
+    user_id = payload.get('user_id')
+    if not isinstance(user_id, str) or not _SERVICE_ID_JOB_RE.fullmatch(user_id):
+        bad()
+    if 'registration_target' not in payload:
+        bad()
+    target = payload.get('registration_target')
+    if not isinstance(target, str):
+        bad()
+    if kind == ANALYSIS_JOB_KIND:
+        if target != '' and not _TARGET_HASH_RE.fullmatch(target):
+            bad()
+    elif not _TARGET_HASH_RE.fullmatch(target):
+        bad()
+
+    normalized = {'user_id': user_id, 'registration_target': target}
+    if kind == ANALYSIS_JOB_KIND:
+        raw = payload.get('log_entry')
+        if not isinstance(raw, dict):
+            bad()
+        try:
+            if truncate:
+                entry = _bounded_entry_copy(user_id, LogEntry.model_validate(raw))
+            else:
+                entry = LogEntry.model_validate(raw)
+        except Exception:
+            bad()
+        if not truncate:
+            if entry.user_id != user_id:
+                bad()
+            limit = config.max_log_message_bytes
+            entry_limit = config.max_ws_message_bytes
+            for field in ("message", "source", "source_file", "stack_trace", "raw_line",
+                          "api_endpoint", "http_method"):
+                value = getattr(entry, field, None)
+                if value is not None and len(str(value).encode('utf-8')) > limit:
+                    bad()
+            for field in ("payload", "metadata"):
+                value = getattr(entry, field, None)
+                if value is not None:
+                    encoded = json.dumps(value, ensure_ascii=False, default=str,
+                                         separators=(",", ":")).encode("utf-8")
+                    if len(encoded) > limit:
+                        bad()
+            if entry.line_number is not None and not 0 <= entry.line_number <= 1_000_000_000:
+                bad()
+            if entry.response_status is not None and not 0 <= entry.response_status <= 999:
+                bad()
+            try:
+                encoded = json.dumps(entry.model_dump(mode='json'), ensure_ascii=False,
+                                     default=str).encode('utf-8')
+            except Exception:
+                bad()
+            if len(encoded) > entry_limit:
+                bad()
+        else:
+            entry.user_id = user_id
+        level_value = getattr(entry.level, 'value', entry.level)
+        if not isinstance(level_value, str) or level_value.upper() not in _ACTIONABLE_LEVELS:
+            bad()
+        normalized['log_entry'] = entry.model_dump(mode='json')
+    elif kind == REVIEW_BRANCH_JOB_KIND:
+        normalized['branch'] = text_field(
+            payload, 'branch', 255, allow_empty=False, truncate_overlong=False)
+        normalized['base_branch'] = text_field(
+            payload, 'base_branch', 255, allow_empty=False, truncate_overlong=False)
+    elif kind == REVIEW_PR_JOB_KIND:
+        pr = payload.get('pr')
+        if not isinstance(pr, dict):
+            bad()
+        norm_pr = {}
+        for key, bound in _REVIEW_PR_STRING_BOUNDS.items():
+            missing_ok = key in ('description', 'repo_url')
+            norm_pr[key] = text_field(
+                pr, key, bound, optional=False, missing_ok=missing_ok,
+                truncate_overlong=True)
+        if 'created_at' not in pr or pr.get('created_at') is None:
+            if not truncate:
+                bad()
+            norm_pr['created_at'] = datetime.now(timezone.utc).isoformat()
+        else:
+            created_at = text_field(pr, 'created_at', 64)
+            norm_pr['created_at'] = created_at
+        pr_number = pr.get('pr_number')
+        if (not isinstance(pr_number, int) or isinstance(pr_number, bool)
+                or not 0 <= pr_number <= 2**63 - 1):
+            bad()
+        norm_pr['pr_number'] = pr_number
+        for key in ('files_changed', 'additions', 'deletions'):
+            value = pr.get(key, 0)
+            if truncate:
+                if not isinstance(value, int) or isinstance(value, bool):
+                    value = 0
+                value = max(0, value)
+            elif (not isinstance(value, int) or isinstance(value, bool) or value < 0):
+                bad()
+            norm_pr[key] = value
+        try:
+            validated = PRInfo.model_validate(norm_pr)
+        except Exception:
+            bad()
+        normalized['pr'] = validated.model_dump(mode='json')
+    elif kind == REVIEW_COMMIT_JOB_KIND:
+        normalized['repo_url'] = text_field(
+            payload, 'repo_url', 2048, allow_empty=False, truncate_overlong=False)
+        normalized['ref'] = text_field(
+            payload, 'ref', 2048, allow_empty=False, truncate_overlong=False)
+        normalized['commit_sha'] = text_field(
+            payload, 'commit_sha', 128, allow_empty=False, truncate_overlong=False)
+        normalized['commit_message'] = text_field(
+            payload, 'commit_message', 10000, truncate_overlong=True)
+        normalized['before_sha'] = text_field(
+            payload, 'before_sha', 128, optional=True, truncate_overlong=True)
+        normalized['author'] = text_field(
+            payload, 'author', 2048, optional=True, truncate_overlong=True)
+    elif kind == CHECKOUT_ATTACH_JOB_KIND:
+        reason = payload.get('reason')
+        if reason not in ('register', 'sync', 'attach'):
+            bad()
+        broadcast = payload.get('broadcast')
+        if not isinstance(broadcast, bool):
+            bad()
+        normalized['reason'] = reason
+        normalized['broadcast'] = broadcast
+    elif kind == CHECKOUT_PULL_JOB_KIND:
+        reason = payload.get('reason')
+        if reason not in ('sync', 'periodic'):
+            bad()
+        normalized['reason'] = reason
+    else:
+        bad()
+
+    try:
+        encoded = json.dumps(normalized, ensure_ascii=True, separators=(',', ':'),
+                             sort_keys=True).encode('utf-8')
+    except (TypeError, ValueError):
+        bad()
+    if len(encoded) > int(config.max_request_bytes):
+        raise ValueError('Job payload exceeds limits')
+    return normalized
+
+
+def _normalize_stored_job_payload(kind: str, payload) -> dict:
+    try:
+        return _normalize_job_payload(kind, payload, truncate=False)
+    except ValueError as exc:
+        message = str(exc)
+        if message not in ('Invalid job payload', 'Job payload exceeds limits'):
+            message = 'Invalid job payload'
+        raise JobError(message, retryable=False) from None
+
+
+def _job_retry_delays(kind: str):
+    if kind in (CHECKOUT_ATTACH_JOB_KIND, CHECKOUT_PULL_JOB_KIND):
+        return CHECKOUT_ATTACH_RETRY_DELAYS
+    return JOB_RETRY_DELAYS
+
+
+def _job_max_attempts(kind: str) -> int:
+    if kind in (CHECKOUT_ATTACH_JOB_KIND, CHECKOUT_PULL_JOB_KIND):
+        return CHECKOUT_ATTACH_MAX_ATTEMPTS
+    return JOB_MAX_ATTEMPTS
+
+
+def _job_subject_id(kind: str, payload: dict) -> str:
+    if kind == REVIEW_BRANCH_JOB_KIND:
+        return hashlib.sha256(str(payload.get('branch', '')).encode('utf-8')).hexdigest()[:16]
+    if kind == REVIEW_COMMIT_JOB_KIND:
+        return hashlib.sha256(str(payload.get('commit_sha', '')).encode('utf-8')).hexdigest()[:16]
+    if kind == REVIEW_PR_JOB_KIND:
+        pr = payload.get('pr', {})
+        return str(pr.get('pr_number', '')) if isinstance(pr, dict) else ''
+    return ''
+
+
+def _new_job_owner() -> str:
+    return f"{WORKER_ORIGIN}:{uuid4().hex}"
+
+
+def _job_claim_matches(job, claim_owner: str) -> bool:
+    return (job is not None and job.status == 'running'
+            and job.lease_owner == claim_owner)
+
+
+def _schedule_claimed_job(background_tasks, job, claim_owner: str):
+    if not _job_claim_matches(job, claim_owner):
+        return
+    attempted = [False]
+    background_tasks.add_task(_run_claimed_job, job.job_id, claim_owner, attempted)
+
+
+def _cancel_claimed_jobs(claimed):
+    if not claimed:
+        return
+    try:
+        store = get_job_store()
+    except Exception:
+        return
+    for job_id, claim_owner in claimed:
+        try:
+            store.cancel(job_id, claim_owner)
+        except Exception:
+            pass
+
+
+def _job_payload_error_detail(exc: Exception) -> str:
+    message = str(exc)
+    if message in ('Invalid job payload', 'Job payload exceeds limits'):
+        return message
+    return 'Invalid job payload'
+
+
 def _publication_blocker(record) -> str:
     if record.fix_status == 'pushed' or not (record.proposals_count or record.proposals_json):
         return ''
@@ -1179,7 +1507,7 @@ async def _analyze_if_current(user_id: str, log_entry: LogEntry, registration: O
         await analyze_error(user_id, log_entry)
 
 
-async def analyze_error(user_id: str, log_entry: LogEntry):
+async def analyze_error(user_id: str, log_entry: LogEntry, *, report_id: Optional[str] = None):
     """
     Full error analysis pipeline:
     1. Parse error and extract details
@@ -1192,7 +1520,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
     config = get_config()
     registration = user_registrations.get(user_id)
     
-    logger.info(f"Starting analysis for user {user_id}: {log_entry.message[:80]}...")
+    logger.info("Starting analysis for user %s", user_id)
     
     try:
         # Get services
@@ -1218,7 +1546,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
                 original_payload=log_entry.payload,
             )
         
-        logger.info(f"Detected error: {detected_error.error_type} - {detected_error.message[:50]}")
+        logger.info("Detected error for user %s", user_id)
 
         # Normalize source_file to repo-relative path
         repo_info = user_repos.get(user_id)
@@ -1226,17 +1554,14 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             detected_error.source_file = _normalize_source_file(
                 detected_error.source_file, str(repo_info.local_path)
             )
-            logger.info(f"Normalised source file: {detected_error.source_file}")
+            logger.info("Normalized source file for user %s", user_id)
 
         # Compute repo_path early — used by AST trace AND AI tool-calling
         repo_path = str(repo_info.local_path) if repo_info and repo_info.local_path else ""
 
         # If the source file cannot be mapped to the cloned repo, skip auto-fixing.
         if repo_path and not _is_repo_relative_file(detected_error.source_file or "", repo_path):
-            logger.info(
-                "Skipping analysis for non-repo source file: "
-                f"{detected_error.source_file or 'unknown'}"
-            )
+            logger.info("Skipping analysis for non-repo source file for user %s", user_id)
             await manager.send_message(user_id, WebSocketMessage(
                 type="error_ignored",
                 user_id=user_id,
@@ -1246,7 +1571,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
                     "message": "Error source is outside tracked repository; analysis skipped.",
                 },
             ))
-            return
+            return {'status': 'skipped', 'reason': 'non_repo_source'}
 
         # Broadcast to dashboard watchers
         manager.schedule(manager.broadcast_dashboard({
@@ -1268,8 +1593,8 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
                     repo_path=repo_path,
                     source_code=None,  # Will read from file
                 )
-                logger.info(f"AST trace built: {len(ast_trace.error_path)} nodes in path, "
-                           f"{len(ast_trace.references)} references")
+                logger.info("AST trace built: %d nodes, %d references",
+                            len(ast_trace.error_path), len(ast_trace.references))
 
                 # Populate call chain from stack trace so rich context can use it
                 if detected_error.stack_trace and repo_info and repo_info.local_path:
@@ -1278,11 +1603,10 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
                         str(repo_info.local_path),
                     )
                     if ast_trace.call_chain:
-                        logger.info(f"Call chain ({len(ast_trace.call_chain)} frames): "
-                                   f"{' → '.join(f'{f}:{l}' for f, l, _ in ast_trace.call_chain[:5])}")
+                        logger.info("Call chain frames: %d", len(ast_trace.call_chain))
 
             except Exception as e:
-                logger.warning(f"AST trace failed (continuing without it): {e}")
+                logger.warning("AST trace failed (continuing without it): %s", type(e).__name__)
                 ast_trace = None
         
         # 3. Get root cause analysis from AI
@@ -1300,7 +1624,7 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
                     repo_path=str(repo_info.local_path) if repo_info and repo_info.local_path else "",
                 )
             except Exception as e:
-                logger.warning(f"Failed to build AI context from AST trace: {e}")
+                logger.warning("Failed to build AI context from AST trace: %s", type(e).__name__)
         
         # Chat history — shared between analysis and fix generation (saves tokens)
         conversation = []
@@ -1314,9 +1638,10 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             conversation=conversation,
         )
         if user_registrations.get(user_id) is not registration:
-            return
+            return {'status': 'skipped',
+                    'reason': _registration_skip_reason(user_id, registration) or 'registration_changed'}
         
-        logger.info(f"AI Analysis complete - Initial Confidence: {analysis.confidence:.0%}")
+        logger.info("AI analysis complete for user %s", user_id)
 
         # If AI pinpointed a different root-cause location, trace AST for that file too
         if analysis.error_pin_file and analysis.error_pin_line:
@@ -1349,10 +1674,11 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
         # 4. Record whether any replay evidence was available.
         validation_result = await get_confidence_validator().validate_error(detected_error, analysis)
         if user_registrations.get(user_id) is not registration:
-            return
+            return {'status': 'skipped',
+                    'reason': _registration_skip_reason(user_id, registration) or 'registration_changed'}
         confidence_score = validation_result.confidence_score
         confidence_met = validation_result.confidence_met
-        logger.info('Confidence %.1f%%. %s', confidence_score, validation_result.evidence)
+        logger.info('Confidence validation completed for user %s', user_id)
         
         # 5. Generate proposals only above the confidence threshold.
         fix_proposals = []
@@ -1368,10 +1694,11 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
                 conversation=conversation,
             )
             if user_registrations.get(user_id) is not registration:
-                return
+                return {'status': 'skipped',
+                        'reason': _registration_skip_reason(user_id, registration) or 'registration_changed'}
             
             if fix_proposals:
-                logger.info(f"Generated {len(fix_proposals)} fix proposal(s)")
+                logger.info("Generated %d fix proposal(s)", len(fix_proposals))
                 manager.schedule(manager.broadcast_dashboard({
                     "type": "fix",
                     "message": f"[{user_id}] {len(fix_proposals)} fix proposal(s) generated",
@@ -1396,10 +1723,14 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             validation_result=validation_result,
             user_id=user_id,
             publication_target=_publication_target(registration) if registration and repo_info else '',
+            report_id=report_id,
         )
         if user_registrations.get(user_id) is not registration:
-            return
-        report_id = email_result.get("report_id", "")
+            return {'status': 'skipped',
+                    'reason': _registration_skip_reason(user_id, registration) or 'registration_changed'}
+        if not isinstance(email_result, dict):
+            email_result = {}
+        report_id = email_result.get("report_id") or report_id or ""
         report_url = email_result.get("report_url", "")
         email_sent = email_result.get("email_sent", False)
 
@@ -1424,21 +1755,26 @@ async def analyze_error(user_id: str, log_entry: LogEntry):
             payload=ws_payload,
         ))
 
-        logger.info(f"Analysis complete for user {user_id}")
+        logger.info("Analysis complete for user %s", user_id)
+        return {'status': 'completed', 'report_id': report_id}
         
     except Exception as e:
-        logger.error(f"Error in analysis pipeline: {e}")
-        import traceback
-        traceback.print_exc()
-        
         if user_registrations.get(user_id) is not registration:
-            return
-        # Notify user of failure
-        await manager.send_message(user_id, WebSocketMessage(
-            type="analysis_failed",
-            user_id=user_id,
-            payload={"error": str(e)},
-        ))
+            return {'status': 'skipped',
+                    'reason': _registration_skip_reason(user_id, registration) or 'registration_changed'}
+        logger.error("Error in analysis pipeline: %s", type(e).__name__)
+
+        # Notify user of failure (best-effort; never let notification block return).
+        try:
+            await manager.send_message(user_id, WebSocketMessage(
+                type="analysis_failed",
+                user_id=user_id,
+                payload={"error": "Analysis failed"},
+            ))
+        except Exception as notify_exc:
+            logger.warning("Analysis failure notification failed: %s",
+                           type(notify_exc).__name__)
+        return {'status': 'failed', 'retryable': True, 'reason': 'analysis_error'}
 
 
 async def _apply_remote_event(kind: str, payload) -> None:
@@ -1659,25 +1995,35 @@ async def lifespan(app: FastAPI):
     async def _periodic_pull_loop():
         while True:
             await asyncio.sleep(pull_interval)
+            interval_seconds = pull_interval
             for uid in list(user_registrations.keys()):
                 registration = user_registrations.get(uid)
                 repo_info = user_repos.get(uid)
                 if registration and repo_info and repo_info.local_path:
                     try:
-                        commit = repo_info.latest_commit or 'head'
-                        success = await _pull_registered_checkout(registration)
-                        if success and user_registrations.get(uid) is registration:
-                            from utils.cache import delete_cached
-                            await delete_cached(f"ast:repo:{uid}:{commit}")
-                            logger.info(f"Cron pull: {uid} updated")
-                        elif not success:
-                            logger.warning(f"Cron pull: {uid} skipped or deferred")
+                        target = _job_registration_target(registration)
+                        payload = _normalize_job_payload(
+                            CHECKOUT_PULL_JOB_KIND,
+                            {
+                                'user_id': uid,
+                                'registration_target': target,
+                                'reason': 'periodic',
+                            },
+                            truncate=True,
+                        )
+                        bucket = int(time.time() // max(1, interval_seconds))
+                        key = (f'periodic_pull:{uid}:{target}:'
+                               f'{int(interval_seconds)}:{bucket}')
+                        get_job_store().enqueue(
+                            CHECKOUT_PULL_JOB_KIND, payload, subject_id='',
+                            scope_key=uid, idempotency_key=key,
+                            max_attempts=CHECKOUT_ATTACH_MAX_ATTEMPTS)
                     except asyncio.CancelledError:
                         raise
                     except Exception as exc:
-                        logger.warning("Cron pull error for %s: %s",
-                                       uid, type(exc).__name__)
-            logger.info(f"Periodic pull completed for {len(user_repos)} repo(s)")
+                        logger.warning("Periodic pull enqueue failed: %s",
+                                       type(exc).__name__)
+            logger.info("Periodic pull jobs enqueued for %d repo(s)", len(user_repos))
 
     pull_task = asyncio.create_task(_periodic_pull_loop()) if pull_interval > 0 else None
     if pull_task:
@@ -2237,42 +2583,83 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
                 data = json.loads(frame_text or frame.get('bytes') or '')
                 log_entry = LogEntry.model_validate(data)
                 log_entry.user_id = user_id
-                manager.add_log(user_id, log_entry)
+                bounded_entry = manager.add_log(user_id, log_entry)
 
                 # Broadcast ALL logs to dashboard so the Logs page shows live data
                 manager.schedule(manager.broadcast_dashboard({
                     "type": "log",
                     "user_id": truncate_text(user_id, 128),
-                    "level": log_entry.level,
-                    "message": truncate_text(log_entry.message, min(300, config.max_log_message_bytes)),
-                    "timestamp": log_entry.timestamp.isoformat(),
-                    "source_file": truncate_text(log_entry.source_file, 256),
+                    "level": bounded_entry.level,
+                    "message": truncate_text(bounded_entry.message, min(300, config.max_log_message_bytes)),
+                    "timestamp": bounded_entry.timestamp.isoformat(),
+                    "source_file": truncate_text(bounded_entry.source_file, 256),
                 }))
                 
                 # Check if this is an error
-                if log_entry.level.upper() in ["ERROR", "FATAL", "CRITICAL"]:
-                    if _is_non_actionable_log(log_entry):
-                        logger.info(
-                            f"Ignoring non-actionable error from user {user_id}: "
-                            f"{log_entry.message[:100]}"
-                        )
+                if bounded_entry.level.upper() in ["ERROR", "FATAL", "CRITICAL"]:
+                    if _is_non_actionable_log(bounded_entry):
+                        logger.info("Ignoring non-actionable error for user %s",
+                                    truncate_text(user_id, 128))
                         continue
-                    logger.warning(f"Error detected from user {user_id}: {log_entry.message[:100]}")
+                    logger.warning("Error detected for user %s",
+                                   truncate_text(user_id, 128))
                     
                     registration = user_registrations.get(user_id)
+                    target = _job_registration_target(registration) if registration else ''
+                    scope_key = user_id if registration else ''
+                    try:
+                        payload = _normalize_job_payload(
+                            ANALYSIS_JOB_KIND,
+                            {
+                                'user_id': user_id,
+                                'registration_target': target,
+                                'log_entry': bounded_entry.model_dump(mode='json'),
+                            },
+                            truncate=True,
+                        )
+                    except Exception as exc:
+                        logger.warning("Analysis job payload rejected for %s: %s",
+                                       truncate_text(user_id, 128), type(exc).__name__)
+                        await manager.send_message(user_id, WebSocketMessage(
+                            type="analysis_failed",
+                            user_id=user_id,
+                            payload={"error": "Analysis failed"},
+                        ))
+                        continue
+                    claim_owner = _new_job_owner()
+                    try:
+                        job = get_job_store().enqueue_claimed(
+                            ANALYSIS_JOB_KIND, payload, subject_id='',
+                            scope_key=scope_key, idempotency_key=None,
+                            owner=claim_owner, lease_seconds=JOB_LEASE_SECONDS,
+                            max_attempts=JOB_MAX_ATTEMPTS)
+                    except Exception as exc:
+                        logger.warning("Analysis job enqueue failed for %s: %s",
+                                       truncate_text(user_id, 128), type(exc).__name__)
+                        await manager.send_message(user_id, WebSocketMessage(
+                            type="analysis_failed",
+                            user_id=user_id,
+                            payload={"error": "Analysis failed"},
+                        ))
+                        continue
                     await manager.send_message(user_id, WebSocketMessage(
                         type="error_received",
                         user_id=user_id,
                         payload={"message": "Error logged and queued for analysis"},
                     ))
-                    manager.schedule(_analyze_if_current(user_id, log_entry, registration))
+                    if job.status == 'running' and job.lease_owner == claim_owner:
+                        attempted = [False]
+                        manager.schedule(_run_claimed_job(
+                            job.job_id, claim_owner, attempted))
                     
             except (ValidationError, json.JSONDecodeError, UnicodeDecodeError) as e:
-                logger.warning(f"Invalid log format from {user_id}: {e}")
+                logger.warning("Invalid log format from %s: %s",
+                               truncate_text(user_id, 128), type(e).__name__)
                 await manager.send_message(user_id, WebSocketMessage(
                     type="error",
                     user_id=user_id,
-                    payload={"message": "Invalid log format", "details": str(e)},
+                    payload={"message": "Invalid log format",
+                             "details": type(e).__name__},
                 ))
                 
     except WebSocketDisconnect:
@@ -2381,20 +2768,31 @@ async def register_user(registration: UserRegistration, request: Request, backgr
             # May already exist
             pass
     
-    # Clone the repository in the background (first attempt awaited for compatibility).
-    async def _clone():
-        try:
-            result = await _initial_checkout_attach(registration, broadcast=True)
-            if result:
-                logger.info(f"Repository cloned for {user_id}: {result.local_path}")
-            else:
-                logger.warning("No checkout attached for %s. Check the remote and base branch.", user_id)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.error("Clone failed for %s: %s", user_id, type(exc).__name__)
-
-    background_tasks.add_task(_clone)
+    target = _job_registration_target(registration)
+    try:
+        payload = _normalize_job_payload(
+            CHECKOUT_ATTACH_JOB_KIND,
+            {
+                'user_id': user_id,
+                'registration_target': target,
+                'reason': 'register',
+                'broadcast': True,
+            },
+            truncate=True,
+        )
+        claim_owner = _new_job_owner()
+        job = get_job_store().enqueue_claimed(
+            CHECKOUT_ATTACH_JOB_KIND, payload, subject_id='',
+            scope_key=user_id,
+            idempotency_key=f'checkout_attach:{user_id}:{target}:{uuid4().hex}',
+            owner=claim_owner, lease_seconds=JOB_LEASE_SECONDS,
+            max_attempts=CHECKOUT_ATTACH_MAX_ATTEMPTS)
+    except Exception as exc:
+        logger.warning("Clone job enqueue failed for %s: %s",
+                       truncate_text(user_id, 128), type(exc).__name__)
+        raise HTTPException(status_code=503,
+                            detail='Clone job queue unavailable') from None
+    _schedule_claimed_job(background_tasks, job, claim_owner)
     
     ws_url = str(request.url_for('websocket_logs', user_id=user_id))
     
@@ -2465,32 +2863,46 @@ async def sync_repository(user_id: str, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=404, detail="User not found")
 
     registration = user_registrations[user_id]
+    if _current_checkout_failure(user_id, registration) is not None:
+        _checkout_attach_failures.pop(user_id, None)
+    _checkout_attach_requests.pop(user_id, None)
 
-    async def _sync():
-        try:
-            if user_registrations.get(user_id) is not registration:
-                return
-            if _current_checkout_failure(user_id, registration) is not None:
-                _checkout_attach_failures.pop(user_id, None)
-            repo_info = user_repos.get(user_id)
-            if repo_info and repo_info.local_path:
-                success = await _pull_registered_checkout(registration)
-                if success:
-                    logger.info(f"Repository pulled for {user_id}")
-                else:
-                    logger.warning(f"Pull skipped for {user_id}, preserving the existing checkout")
-            else:
-                result = await _initial_checkout_attach(registration)
-                if result:
-                    logger.info(f"Repository cloned for {user_id}: {result.local_path}")
-                else:
-                    logger.warning("No checkout attached for %s. Check the remote and base branch.", user_id)
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.warning("Sync failed for %s: %s", user_id, type(exc).__name__)
-
-    background_tasks.add_task(_sync)
+    target = _job_registration_target(registration)
+    repo_info = user_repos.get(user_id)
+    if repo_info and repo_info.local_path:
+        kind = CHECKOUT_PULL_JOB_KIND
+        raw_payload = {
+            'user_id': user_id,
+            'registration_target': target,
+            'reason': 'sync',
+        }
+        idempotency_key = None
+    else:
+        kind = CHECKOUT_ATTACH_JOB_KIND
+        raw_payload = {
+            'user_id': user_id,
+            'registration_target': target,
+            'reason': 'sync',
+            'broadcast': False,
+        }
+        idempotency_key = f'checkout_attach:{user_id}:{target}:{uuid4().hex}'
+    try:
+        payload = _normalize_job_payload(kind, raw_payload, truncate=True)
+    except Exception as exc:
+        raise HTTPException(status_code=400,
+                            detail=_job_payload_error_detail(exc)) from None
+    claim_owner = _new_job_owner()
+    try:
+        job = get_job_store().enqueue_claimed(
+            kind, payload, subject_id='', scope_key=user_id,
+            idempotency_key=idempotency_key, owner=claim_owner,
+            lease_seconds=JOB_LEASE_SECONDS,
+            max_attempts=_job_max_attempts(kind))
+    except Exception as exc:
+        logger.warning("Repository sync enqueue failed for %s: %s",
+                       truncate_text(user_id, 128), type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Job queue unavailable") from None
+    _schedule_claimed_job(background_tasks, job, claim_owner)
     return {"status": "queued", "message": "Repository sync started in background"}
 
 
@@ -2772,13 +3184,46 @@ async def trigger_analysis(user_id: str, request: Request, background_tasks: Bac
     if not errors:
         return {"status": "no_errors", "message": "No errors found in recent logs"}
     
+    target = _job_registration_target(registration)
+    queued = []
+    claimed = []
     for error_log in errors[-5:]:  # Analyse last 5 errors
-        background_tasks.add_task(_analyze_if_current, user_id, error_log, registration)
+        try:
+            payload = _normalize_job_payload(
+                ANALYSIS_JOB_KIND,
+                {
+                    'user_id': user_id,
+                    'registration_target': target,
+                    'log_entry': error_log.model_dump(mode='json'),
+                },
+                truncate=True,
+            )
+        except Exception as exc:
+            _cancel_claimed_jobs(claimed)
+            raise HTTPException(status_code=400,
+                                detail=_job_payload_error_detail(exc)) from None
+        claim_owner = _new_job_owner()
+        try:
+            job = get_job_store().enqueue_claimed(
+                ANALYSIS_JOB_KIND, payload, subject_id='', scope_key=user_id,
+                idempotency_key=None, owner=claim_owner,
+                lease_seconds=JOB_LEASE_SECONDS, max_attempts=JOB_MAX_ATTEMPTS)
+        except Exception as exc:
+            _cancel_claimed_jobs(claimed)
+            logger.warning("Analysis job enqueue failed for %s: %s",
+                           truncate_text(user_id, 128), type(exc).__name__)
+            raise HTTPException(status_code=503,
+                                detail="Job queue unavailable") from None
+        claimed.append((job.job_id, claim_owner))
+        queued.append((job, claim_owner))
+    for job, claim_owner in queued:
+        _schedule_claimed_job(background_tasks, job, claim_owner)
 
     return {
         "status": "queued",
         "message": f"Analysis started for {min(len(errors), 5)} error(s)",
         "error_count": len(errors),
+        "job_ids": [job.job_id for job, _ in queued],
     }
 
 
@@ -2955,7 +3400,7 @@ class _JobContext:
         try:
             renewed = self.store.renew_lease(self.job_id, self.owner, JOB_LEASE_SECONDS)
         except Exception as exc:
-            logger.warning("Publication lease fence failed: %s", type(exc).__name__)
+            logger.warning("Job lease fence failed: %s", type(exc).__name__)
             self.lease_lost = True
             return False
         if not renewed:
@@ -3131,9 +3576,451 @@ async def _execute_publication_payload(payload: dict, *, context: _JobContext) -
     return {'status': 'failed'}
 
 
+def _resolve_eligible_job_registration(user_id: str, target: str):
+    current = user_registrations.get(user_id)
+    if current is None:
+        return None, 'registration_changed'
+    if _job_registration_target(current) != target:
+        return None, 'registration_changed'
+    return current, ''
+
+
+def _save_review_job_report(job, user_id, title, repository, review, email_service):
+    try:
+        return _save_review(
+            user_id, title, repository, review, email_service,
+            report_id=_job_report_id(job),
+        )
+    except ValueError as exc:
+        if str(exc) == 'Report ID conflict':
+            raise JobError('Report ID conflict', retryable=False) from None
+        raise
+
+
+async def _execute_analysis_payload(job, *, context: _JobContext) -> dict:
+    payload = _normalize_stored_job_payload(ANALYSIS_JOB_KIND, job.payload)
+    user_id = payload['user_id']
+    target = payload['registration_target']
+    current = user_registrations.get(user_id)
+    if target == '':
+        if current is not None:
+            return {'status': 'skipped', 'reason': 'registration_changed'}
+    else:
+        if current is None or _job_registration_target(current) != target:
+            return {'status': 'skipped', 'reason': 'registration_changed'}
+
+    existing = _existing_job_report(job, user_id, 'analysis')
+    if existing is not None:
+        return {'status': 'completed', 'report_id': existing.report_id,
+                'resumed': True}
+    try:
+        entry = LogEntry.model_validate(payload['log_entry'])
+    except Exception:
+        raise JobError('Invalid job payload', retryable=False) from None
+    result = await analyze_error(user_id, entry, report_id=_job_report_id(job))
+    if not isinstance(result, dict):
+        return {'status': 'skipped', 'reason': 'analysis_no_result'}
+    status = result.get('status')
+    if status == 'completed':
+        report_id = result.get('report_id') or _job_report_id(job)
+        return {'status': 'completed', 'report_id': report_id}
+    if status == 'skipped':
+        reason = result.get('reason')
+        if not isinstance(reason, str) or not reason:
+            reason = 'analysis_skipped'
+        return {'status': 'skipped', 'reason': reason}
+    existing = _existing_job_report(job, user_id, 'analysis')
+    if existing is not None:
+        return {'status': 'completed', 'report_id': existing.report_id,
+                'resumed': True}
+    retryable = result.get('retryable', True) if status == 'failed' else True
+    if not isinstance(retryable, bool):
+        retryable = True
+    raise JobError('Analysis failed', retryable=retryable)
+
+
+async def _execute_review_branch_payload(job, *, context: _JobContext) -> dict:
+    payload = _normalize_stored_job_payload(REVIEW_BRANCH_JOB_KIND, job.payload)
+    user_id = payload['user_id']
+    branch = payload['branch']
+    base_branch = payload['base_branch']
+    registration, reason = _resolve_eligible_job_registration(
+        user_id, payload['registration_target'])
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    existing = _existing_job_report(job, user_id, 'review')
+    if existing is not None:
+        return {'status': 'completed', 'report_id': existing.report_id,
+                'resumed': True}
+    token = registration.access_token or registration.repo_token or ''
+    if not token:
+        raise JobError('No GitHub token available', retryable=False)
+    github_service = get_github_service()
+    email_service = get_email_service()
+    host, owner, repo_name = github_service._parse_repo_url(registration.repo_url)
+    diff = await github_service.get_branch_diff(
+        owner, repo_name, branch, base_branch, token)
+    if not diff:
+        return {'status': 'skipped', 'reason': 'no_diff'}
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    pr_info = PRInfo(
+        pr_id=f"branch-{branch}",
+        pr_number=0,
+        title=f"Branch Review: {branch}",
+        description=f"Auto-review of branch '{branch}' against '{base_branch}'",
+        source_branch=branch,
+        target_branch=base_branch,
+        author=diff.get("author", "") if isinstance(diff, dict) else "",
+        repo_url=registration.repo_url,
+    )
+    review_result = await _review_changes(
+        registration, diff, pr_info, base_branch, branch)
+    if review_result is None:
+        return {'status': 'skipped',
+                'reason': _registration_skip_reason(user_id, registration)
+                or 'review_unavailable'}
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    report_id = _save_review_job_report(
+        job, user_id, pr_info.title, f'{owner}/{repo_name}', review_result,
+        email_service)
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    await _notify_review(registration, review_result, email_service)
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    await manager.broadcast_dashboard({
+        "type": "review_complete",
+        "message": f"[{user_id}] Branch review: {branch} (score: {review_result.overall_score})",
+        "user_id": user_id,
+        "report_id": report_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    })
+    logger.info("Branch review completed for user %s", user_id)
+    return {'status': 'completed', 'report_id': report_id,
+            'score': review_result.overall_score}
+
+
+async def _execute_review_pr_payload(job, *, context: _JobContext) -> dict:
+    payload = _normalize_stored_job_payload(REVIEW_PR_JOB_KIND, job.payload)
+    user_id = payload['user_id']
+    registration, reason = _resolve_eligible_job_registration(
+        user_id, payload['registration_target'])
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    existing = _existing_job_report(job, user_id, 'review')
+    if existing is not None:
+        return {'status': 'completed', 'report_id': existing.report_id,
+                'resumed': True}
+    try:
+        pr_info = PRInfo.model_validate(payload['pr'])
+    except Exception:
+        raise JobError('Invalid job payload', retryable=False) from None
+    github_service = get_github_service()
+    email_service = get_email_service()
+    token = registration.access_token or registration.repo_token or ""
+    pr_diff = await github_service.get_pr_diff(registration, pr_info.pr_number)
+    if not pr_diff:
+        return {'status': 'skipped', 'reason': 'no_diff'}
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    review_result = await _review_changes(
+        registration, pr_diff, pr_info, pr_info.target_branch,
+        pr_info.source_branch)
+    if review_result is None:
+        return {'status': 'skipped',
+                'reason': _registration_skip_reason(user_id, registration)
+                or 'review_unavailable'}
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    try:
+        host, owner, repo_name = github_service._parse_repo_url(registration.repo_url)
+        marker = _review_comment_marker("pr", str(pr_info.pr_number))
+        comment_md = _build_github_review_markdown(
+            review_result,
+            scope="PR",
+            scope_value=f"#{pr_info.pr_number}",
+            marker=marker,
+        )
+        comment_result = await github_service.post_pr_comment(
+            owner=owner,
+            repo_name=repo_name,
+            pr_number=pr_info.pr_number,
+            token=token,
+            body=comment_md,
+            dedupe_marker=marker,
+        )
+        if comment_result.get("ok") and comment_result.get("url"):
+            review_result.github_comment_url = comment_result["url"]
+    except Exception as cmt_err:
+        logger.warning("Failed to post PR comment: %s", type(cmt_err).__name__)
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    report_id = _save_review_job_report(
+        job, user_id, f'PR Review: #{pr_info.pr_number}', registration.repo_url,
+        review_result, email_service)
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    await _notify_review(registration, review_result, email_service)
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    await manager.send_message(user_id, WebSocketMessage(
+        type="review_complete",
+        user_id=user_id,
+        payload={
+            "pr_number": pr_info.pr_number,
+            "report_id": report_id,
+            "score": review_result.overall_score,
+            "approved": review_result.approved,
+            "comments_count": len(review_result.comments),
+            "summary": review_result.summary[:200],
+        },
+    ))
+    logger.info("PR review completed for user %s", user_id)
+    return {'status': 'completed', 'report_id': report_id}
+
+
+async def _execute_review_commit_payload(job, *, context: _JobContext) -> dict:
+    payload = _normalize_stored_job_payload(REVIEW_COMMIT_JOB_KIND, job.payload)
+    user_id = payload['user_id']
+    registration, reason = _resolve_eligible_job_registration(
+        user_id, payload['registration_target'])
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    existing = _existing_job_report(job, user_id, 'review')
+    if existing is not None:
+        return {'status': 'completed', 'report_id': existing.report_id,
+                'resumed': True}
+    repo_url = payload['repo_url']
+    ref = payload['ref']
+    before_sha = payload['before_sha']
+    commit_sha = payload['commit_sha']
+    commit_msg = payload['commit_message']
+    author = payload['author']
+    github_service = get_github_service()
+    email_service = get_email_service()
+    token = (registration.access_token or registration.repo_token
+             or github_service.default_token or "")
+    placeholders = {"your_github_token_here", "your_token_here", "changeme", ""}
+    if not token or token.strip().lower() in placeholders:
+        raise JobError('No GitHub token available', retryable=False)
+    host, owner, repo_name = github_service._parse_repo_url(repo_url)
+    commit_diff = None
+    if owner and repo_name:
+        commit_diff = await github_service.get_commit_diff(
+            owner, repo_name, commit_sha, token)
+    if not commit_diff:
+        return {'status': 'skipped', 'reason': 'no_diff'}
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    branch = ref.replace("refs/heads/", "") if ref.startswith("refs/heads/") else ref
+    pr_info = PRInfo(
+        pr_id=commit_sha[:8],
+        pr_number=0,
+        title=f"Commit: {commit_msg[:80]}",
+        description=commit_msg,
+        source_branch=branch,
+        target_branch=branch,
+        author=author,
+        repo_url=repo_url,
+    )
+    review_result = await _review_changes(
+        registration, commit_diff, pr_info, before_sha, commit_sha)
+    if review_result is None:
+        return {'status': 'skipped',
+                'reason': _registration_skip_reason(user_id, registration)
+                or 'review_unavailable'}
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    try:
+        marker = _review_comment_marker("commit", commit_sha)
+        commit_comment = _build_github_review_markdown(
+            review_result,
+            scope="Commit",
+            scope_value=commit_sha[:8],
+            marker=marker,
+        )
+        comment_result = await github_service.post_commit_comment(
+            owner=owner,
+            repo_name=repo_name,
+            commit_sha=commit_sha,
+            token=token,
+            body=commit_comment,
+            dedupe_marker=marker,
+        )
+        if comment_result.get("ok") and comment_result.get("url"):
+            review_result.github_comment_url = comment_result["url"]
+    except Exception as cmt_err:
+        logger.warning("Failed to post commit comment: %s", type(cmt_err).__name__)
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    report_id = _save_review_job_report(
+        job, user_id, f'Code Review: {commit_msg[:60]}', repo_url,
+        review_result, email_service)
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    await _notify_review(registration, review_result, email_service)
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    await manager.broadcast_dashboard({
+        "type": "review_complete",
+        "message": f"[{user_id}] Commit review: {commit_msg[:80]} (score: {review_result.overall_score})",
+        "user_id": user_id,
+        "report_id": report_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    })
+    logger.info("Commit review completed for user %s", user_id)
+    return {'status': 'completed', 'report_id': report_id}
+
+
+async def _execute_checkout_attach_payload(job, *, context: _JobContext) -> dict:
+    payload = _normalize_stored_job_payload(CHECKOUT_ATTACH_JOB_KIND, job.payload)
+    user_id = payload['user_id']
+    registration, reason = _resolve_eligible_job_registration(
+        user_id, payload['registration_target'])
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    outcome = await _try_attach_registered_checkout(registration)
+    if outcome.status in ('attached', 'existing'):
+        if outcome.status == 'attached' and payload.get('broadcast') is True:
+            try:
+                await manager.broadcast_dashboard({
+                    "type": "connection",
+                    "message": f"Repository cloned for {user_id}",
+                    "user_id": user_id,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                })
+            except Exception:
+                pass
+        logger.info("Checkout attach completed for user %s", user_id)
+        return {'status': 'completed', 'outcome': outcome.status}
+    if outcome.status == 'skipped_identity':
+        return {'status': 'skipped',
+                'reason': _registration_skip_reason(user_id, registration)
+                or 'registration_changed'}
+    if outcome.status == 'deferred':
+        raise JobDeferred(CHECKOUT_ATTACH_DEFER_SECONDS)
+    raise JobError('Checkout attach failed', retryable=True)
+
+
+async def _pull_checkout_job_outcome(registration: UserRegistration) -> str:
+    uid = registration.user_id
+    if user_registrations.get(uid) is not registration:
+        return 'skipped_identity'
+
+    async def operation():
+        if user_registrations.get(uid) is not registration:
+            return 'skipped_identity'
+        try:
+            success = await get_github_service().pull_repository(
+                uid, token=registration.repo_token)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Repository pull failed for %s: %s",
+                           truncate_text(uid, 128), type(exc).__name__)
+            return False
+        return bool(success) and user_registrations.get(uid) is registration
+
+    result = await _run_checkout_operation(uid, operation)
+    if result is _CHECKOUT_DEFERRED:
+        return 'deferred'
+    if isinstance(result, str) and result == 'skipped_identity':
+        return 'skipped_identity'
+    if result:
+        return 'pulled' if user_registrations.get(uid) is registration else 'skipped_identity'
+    if user_registrations.get(uid) is not registration:
+        return 'skipped_identity'
+    return 'not_applied'
+
+
+async def _execute_checkout_pull_payload(job, *, context: _JobContext) -> dict:
+    payload = _normalize_stored_job_payload(CHECKOUT_PULL_JOB_KIND, job.payload)
+    user_id = payload['user_id']
+    reason_value = payload['reason']
+    registration, reason = _resolve_eligible_job_registration(
+        user_id, payload['registration_target'])
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    repo_info = user_repos.get(user_id)
+    if repo_info is None or not repo_info.local_path:
+        if reason_value == 'periodic':
+            raise JobDeferred(CHECKOUT_ATTACH_DEFER_SECONDS)
+        return {'status': 'skipped', 'reason': 'not_attached'}
+    commit = repo_info.latest_commit or 'head'
+    outcome = await _pull_checkout_job_outcome(registration)
+    if outcome == 'deferred':
+        reason = _registration_skip_reason(user_id, registration)
+        if reason:
+            return {'status': 'skipped', 'reason': reason}
+        raise JobDeferred(CHECKOUT_ATTACH_DEFER_SECONDS)
+    if outcome == 'skipped_identity':
+        return {'status': 'skipped',
+                'reason': _registration_skip_reason(user_id, registration)
+                or 'registration_changed'}
+    if outcome == 'not_applied':
+        reason = _registration_skip_reason(user_id, registration)
+        if reason:
+            return {'status': 'skipped', 'reason': reason}
+        return {'status': 'skipped', 'reason': 'pull_not_applied'}
+    if outcome != 'pulled':
+        reason = _registration_skip_reason(user_id, registration)
+        if reason:
+            return {'status': 'skipped', 'reason': reason}
+        return {'status': 'skipped', 'reason': 'pull_not_applied'}
+    reason = _registration_skip_reason(user_id, registration)
+    if reason:
+        return {'status': 'skipped', 'reason': reason}
+    if user_repos.get(user_id) is not repo_info:
+        return {'status': 'skipped', 'reason': 'pull_not_applied'}
+    try:
+        from utils.cache import delete_cached
+        await delete_cached(f"ast:repo:{user_id}:{commit}")
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Pull cache invalidation failed for %s: %s",
+                       truncate_text(user_id, 128), type(exc).__name__)
+    logger.info("Checkout pull completed for user %s", user_id)
+    return {'status': 'completed', 'pull': 'pulled'}
+
+
+async def _execute_nonpublication_payload(job, *, context: _JobContext) -> dict:
+    handlers = {
+        ANALYSIS_JOB_KIND: _execute_analysis_payload,
+        REVIEW_BRANCH_JOB_KIND: _execute_review_branch_payload,
+        REVIEW_PR_JOB_KIND: _execute_review_pr_payload,
+        REVIEW_COMMIT_JOB_KIND: _execute_review_commit_payload,
+        CHECKOUT_ATTACH_JOB_KIND: _execute_checkout_attach_payload,
+        CHECKOUT_PULL_JOB_KIND: _execute_checkout_pull_payload,
+    }
+    handler = handlers.get(job.kind)
+    if handler is None:
+        raise JobError('Unsupported job kind', retryable=False)
+    return await handler(job, context=context)
+
+
 async def _execute_claimed_job(job, *, mode: str, route_lock_resources=None) -> dict:
     store = None
     owner = getattr(job, 'lease_owner', '')
+    kind = getattr(job, 'kind', '')
+    is_publication = kind == PUBLISH_JOB_KIND
+    retry_delays = _job_retry_delays(kind)
     context: Optional[_JobContext] = None
     handler_task: Optional[asyncio.Task] = None
     hb_task: Optional[asyncio.Task] = None
@@ -3149,10 +4036,10 @@ async def _execute_claimed_job(job, *, mode: str, route_lock_resources=None) -> 
         try:
             outcome = store.fail(job.job_id, owner, error, retryable=retryable, **extra)
         except Exception as exc:
-            logger.warning("Publication job fail failed: %s", type(exc).__name__)
+            logger.warning("Job fail operation failed: %s", type(exc).__name__)
             return
         if not outcome:
-            logger.warning("Publication job lease lost before failure recorded")
+            logger.warning("Job lease lost before failure recorded")
 
     try:
         store = get_job_store()
@@ -3165,12 +4052,12 @@ async def _execute_claimed_job(job, *, mode: str, route_lock_resources=None) -> 
                 try:
                     renewed = store.renew_lease(job.job_id, owner, JOB_LEASE_SECONDS)
                 except Exception as exc:
-                    logger.warning("Publication lease heartbeat failed: %s",
+                    logger.warning("Job lease heartbeat failed: %s",
                                    type(exc).__name__)
                     renewed = False
                 else:
                     if not renewed:
-                        logger.warning("Publication lease heartbeat lost ownership")
+                        logger.warning("Job lease heartbeat lost ownership")
                 if not renewed:
                     context.lease_lost = True
                     if handler_task is not None and not handler_task.done():
@@ -3178,7 +4065,9 @@ async def _execute_claimed_job(job, *, mode: str, route_lock_resources=None) -> 
                     return
 
         async def runner():
-            return await _execute_publication_payload(job.payload, context=context)
+            if is_publication:
+                return await _execute_publication_payload(job.payload, context=context)
+            return await _execute_nonpublication_payload(job, context=context)
 
         handler_task = asyncio.create_task(runner())
         hb_task = asyncio.create_task(heartbeat())
@@ -3187,62 +4076,106 @@ async def _execute_claimed_job(job, *, mode: str, route_lock_resources=None) -> 
                 result = await handler_task
             except asyncio.CancelledError:
                 if context.lease_lost:
-                    logger.warning("Publication job lease lost; abandoning attempt")
+                    logger.warning("Job lease lost; abandoning attempt")
                     return {'status': 'lease_lost'}
                 current = asyncio.current_task()
                 if current is not None and current.cancelling() > 0:
                     try:
                         store.defer(job.job_id, owner, 0)
                     except Exception as exc:
-                        logger.warning("Publication job defer failed: %s",
+                        logger.warning("Job defer failed: %s",
                                        type(exc).__name__)
                     raise
-                record_fail('Publication cancelled', retryable=False)
+                cancel_error = 'Publication cancelled' if is_publication else 'Job cancelled'
+                record_fail(cancel_error, retryable=False)
                 if mode == 'live':
                     raise
-                logger.warning("Publication job handler cancelled; job marked failed")
+                logger.warning("Job handler cancelled; job marked failed")
                 return {'status': 'cancelled'}
+            except JobDeferred as exc:
+                if context.lease_lost or not context.ensure_lease():
+                    logger.warning("Job lease lost; abandoning attempt")
+                    return {'status': 'lease_lost'}
+                try:
+                    age = time.time() - float(job.created_at)
+                except (TypeError, ValueError):
+                    age = JOB_DEFER_TIMEOUT_SECONDS
+                if age >= JOB_DEFER_TIMEOUT_SECONDS:
+                    record_fail('Job deferral timeout', retryable=True,
+                                retry_delays=retry_delays)
+                    return {'status': 'failed'}
+                try:
+                    deferred = store.defer(job.job_id, owner, exc.delay)
+                except Exception as defer_exc:
+                    logger.warning("Job defer failed: %s", type(defer_exc).__name__)
+                    return {'status': 'deferred'}
+                if not deferred:
+                    return {'status': 'lease_lost'}
+                return {'status': 'deferred'}
             except JobError as exc:
                 if exc.retryable:
-                    record_fail(str(exc), retryable=True, retry_delays=JOB_RETRY_DELAYS)
+                    record_fail(str(exc), retryable=True, retry_delays=retry_delays)
                 else:
                     record_fail(str(exc), retryable=False)
                 return {'status': 'failed'}
             except PublicationCheckpointError:
                 if context.lease_lost:
-                    logger.warning("Publication job lease lost; abandoning attempt")
+                    logger.warning("Job lease lost; abandoning attempt")
                     return {'status': 'lease_lost'}
                 record_fail('Publication checkpoint failed', retryable=True,
-                            retry_delays=JOB_RETRY_DELAYS)
+                            retry_delays=retry_delays)
                 return {'status': 'failed'}
             except Exception as exc:
                 if context.lease_lost:
-                    logger.warning("Publication job lease lost; abandoning attempt")
+                    logger.warning("Job lease lost; abandoning attempt")
                     return {'status': 'lease_lost'}
-                logger.warning("Publication job executor error: %s", type(exc).__name__)
+                logger.warning("Job executor error: %s", type(exc).__name__)
                 record_fail(type(exc).__name__, retryable=True,
-                            retry_delays=JOB_RETRY_DELAYS)
+                            retry_delays=retry_delays)
                 return {'status': 'failed'}
             if context.lease_lost:
-                logger.warning("Publication job lease lost; abandoning attempt")
+                logger.warning("Job lease lost; abandoning attempt")
                 return {'status': 'lease_lost'}
-            status = result.get('status') if isinstance(result, dict) else ''
+            if is_publication:
+                status = result.get('status') if isinstance(result, dict) else ''
+                try:
+                    if status in ('pushed', 'already_pushed'):
+                        completed = store.complete(job.job_id, owner, result=result)
+                        if not completed:
+                            logger.warning("Job lease lost before completion recorded")
+                    elif status == 'lease_lost':
+                        logger.warning("Job lease lost before completion")
+                    else:
+                        outcome = store.fail(job.job_id, owner, 'Publication failed',
+                                             retryable=False, result=result)
+                        if not outcome:
+                            logger.warning("Job lease lost before failure recorded")
+                except Exception as exc:
+                    logger.warning("Job completion store failed: %s",
+                                   type(exc).__name__)
+                return result if isinstance(result, dict) else {'status': 'failed'}
+            if not isinstance(result, dict) or result.get('status') not in (
+                    'completed', 'skipped', 'failed', 'lease_lost'):
+                record_fail('Invalid job result', retryable=False,
+                            result=result if isinstance(result, dict) else None)
+                return {'status': 'failed'}
+            status = result.get('status')
             try:
-                if status in ('pushed', 'already_pushed'):
+                if status in ('completed', 'skipped'):
                     completed = store.complete(job.job_id, owner, result=result)
                     if not completed:
-                        logger.warning("Publication job lease lost before completion recorded")
-                elif status == 'lease_lost':
-                    logger.warning("Publication job lease lost before completion")
-                else:
-                    outcome = store.fail(job.job_id, owner, 'Publication failed',
+                        logger.warning("Job lease lost before completion recorded")
+                elif status == 'failed':
+                    outcome = store.fail(job.job_id, owner, 'Job failed',
                                          retryable=False, result=result)
                     if not outcome:
-                        logger.warning("Publication job lease lost before failure recorded")
+                        logger.warning("Job lease lost before failure recorded")
+                else:
+                    logger.warning("Job lease lost before completion")
             except Exception as exc:
-                logger.warning("Publication job completion store failed: %s",
+                logger.warning("Job completion store failed: %s",
                                type(exc).__name__)
-            return result if isinstance(result, dict) else {'status': 'failed'}
+            return result
         finally:
             if hb_task is not None and not hb_task.done():
                 hb_task.cancel()
@@ -3253,10 +4186,10 @@ async def _execute_claimed_job(job, *, mode: str, route_lock_resources=None) -> 
     except asyncio.CancelledError:
         raise
     except Exception as exc:
-        logger.warning("Publication job executor error: %s", type(exc).__name__)
+        logger.warning("Job executor error: %s", type(exc).__name__)
         if store is not None and context is not None and not context.lease_lost:
             record_fail(type(exc).__name__, retryable=True,
-                        retry_delays=JOB_RETRY_DELAYS)
+                        retry_delays=retry_delays)
         return {'status': 'failed'}
 
 
@@ -3279,9 +4212,29 @@ async def _run_claimed_publication_job(job_id, claim_owner, lock_redis, report_i
             await _release_publication_lock(lock_redis, report_id, claim_owner)
 
 
+async def _run_claimed_job(job_id, claim_owner, attempted):
+    try:
+        store = get_job_store()
+        job = store.get(job_id)
+        if job is None or job.status != 'running' or job.lease_owner != claim_owner:
+            return
+        attempted[0] = True
+        try:
+            await _execute_claimed_job(job, mode='live')
+        except asyncio.CancelledError:
+            raise
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning("Background job failed: %s", type(exc).__name__)
+
+
 async def _run_recovery_job(job):
     store = get_job_store()
     claim_owner = job.lease_owner
+    if getattr(job, 'kind', '') != PUBLISH_JOB_KIND:
+        await _execute_claimed_job(job, mode='recovery')
+        return
     payload = job.payload
     report_id = payload.get('report_id') if isinstance(payload, dict) else None
     if not isinstance(report_id, str) or not report_id:
@@ -3351,10 +4304,10 @@ async def _job_worker_loop():
             try:
                 store.expire_orphans(max_age_seconds=JOB_ORPHAN_SECONDS)
             except Exception as exc:
-                logger.warning("Publication orphan cleanup failed: %s", type(exc).__name__)
+                logger.warning("Job orphan cleanup failed: %s", type(exc).__name__)
             owner = f"{WORKER_ORIGIN}:{uuid4().hex}"
             job = store.claim_next(
-                owner, JOB_LEASE_SECONDS, kinds=(PUBLISH_JOB_KIND,),
+                owner, JOB_LEASE_SECONDS, kinds=DURABLE_JOB_KINDS,
                 scope_keys=set(user_registrations.keys()))
             if job is None:
                 await asyncio.sleep(JOB_POLL_SECONDS)
@@ -3365,16 +4318,16 @@ async def _job_worker_loop():
                 current = asyncio.current_task()
                 if current is not None and current.cancelling() > 0:
                     raise
-                logger.warning("Publication recovery job cancelled")
+                logger.warning("Job recovery handler cancelled")
             except Exception as exc:
-                logger.warning("Publication recovery job failed: %s", type(exc).__name__)
+                logger.warning("Job recovery handler failed: %s", type(exc).__name__)
         except asyncio.CancelledError:
             current = asyncio.current_task()
             if current is not None and current.cancelling() > 0:
                 raise
-            logger.warning("Publication worker cancelled")
+            logger.warning("Job worker cancelled")
         except Exception as exc:
-            logger.warning("Publication worker iteration failed: %s", type(exc).__name__)
+            logger.warning("Job worker iteration failed: %s", type(exc).__name__)
             try:
                 await asyncio.sleep(JOB_POLL_SECONDS)
             except asyncio.CancelledError:
@@ -3609,13 +4562,22 @@ async def _review_changes(registration: UserRegistration, diff: dict, pr_info: P
     return review if user_registrations.get(uid) is registration else None
 
 
-def _save_review(user_id, title, repository, review, email_service):
+def _save_review(user_id, title, repository, review, email_service, *,
+                 report_id: Optional[str] = None):
+    if report_id is not None:
+        report_id = validate_report_id(report_id)
+        existing = get_report_store().get(report_id)
+        if existing is not None:
+            if existing.user_id != user_id or existing.report_type != 'review':
+                raise ValueError('Report ID conflict')
+            return existing.report_id
     path = REPORTS_DIR / f'review_{uuid4().hex}.html'
     return save_html_report(
         path, email_service._build_review_email(review), report_type='review', user_id=user_id,
         error_type=title, severity=review.overall_assessment or 'comment',
         confidence=min(review.overall_score / 100, 1.0), root_cause=review.summary[:500],
         source_file=repository,
+        report_id=report_id,
     )
 
 
@@ -3650,59 +4612,33 @@ async def review_branch(user_id: str, request: Request, background_tasks: Backgr
     if not token:
         raise HTTPException(status_code=400, detail="No GitHub token available")
 
-    github_service = get_github_service()
-    email_service = get_email_service()
-
-    host, owner, repo_name = github_service._parse_repo_url(registration.repo_url)
-
-    async def _review_branch():
-        try:
-            if user_registrations.get(user_id) is not registration:
-                return
-
-            # Get branch diff
-            diff = await github_service.get_branch_diff(owner, repo_name, branch, base_branch, token)
-            if not diff:
-                logger.warning(f"No diff for branch {branch} vs {base_branch}")
-                return
-
-            pr_info = PRInfo(
-                pr_id=f"branch-{branch}",
-                pr_number=0,
-                title=f"Branch Review: {branch}",
-                description=f"Auto-review of branch '{branch}' against '{base_branch}'",
-                source_branch=branch,
-                target_branch=base_branch,
-                author=diff.get("author", ""),
-                repo_url=registration.repo_url,
-            )
-
-            review_result = await _review_changes(registration, diff, pr_info, base_branch, branch)
-            if review_result is None:
-                return
-            logger.info(f"Branch {branch} reviewed: score={review_result.overall_score}")
-
-            # Save report
-            report_id = _save_review(user_id, pr_info.title, f'{owner}/{repo_name}', review_result, email_service)
-
-            await _notify_review(registration, review_result, email_service)
-
-            # Notify dashboard
-            if user_registrations.get(user_id) is not registration:
-                return
-            await manager.broadcast_dashboard({
-                "type": "review_complete",
-                "message": f"[{user_id}] Branch review: {branch} (score: {review_result.overall_score})",
-                "user_id": user_id,
-                "report_id": report_id,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            })
-        except Exception as e:
-            logger.error(f"Branch review failed: {e}")
-            import traceback
-            traceback.print_exc()
-
-    background_tasks.add_task(_review_branch)
+    try:
+        payload = _normalize_job_payload(
+            REVIEW_BRANCH_JOB_KIND,
+            {
+                'user_id': user_id,
+                'registration_target': _job_registration_target(registration),
+                'branch': branch,
+                'base_branch': base_branch,
+            },
+            truncate=True,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=400,
+                            detail=_job_payload_error_detail(exc)) from None
+    claim_owner = _new_job_owner()
+    try:
+        job = get_job_store().enqueue_claimed(
+            REVIEW_BRANCH_JOB_KIND, payload,
+            subject_id=_job_subject_id(REVIEW_BRANCH_JOB_KIND, payload),
+            scope_key=user_id, idempotency_key=None,
+            owner=claim_owner, lease_seconds=JOB_LEASE_SECONDS,
+            max_attempts=JOB_MAX_ATTEMPTS)
+    except Exception as exc:
+        logger.warning("Review branch enqueue failed for %s: %s",
+                       truncate_text(user_id, 128), type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Job queue unavailable") from None
+    _schedule_claimed_job(background_tasks, job, claim_owner)
     return {
         "status": "queued",
         "message": f"Code review started for branch '{branch}' vs '{base_branch}'",
@@ -3718,81 +4654,53 @@ async def review_branch(user_id: str, request: Request, background_tasks: Backgr
 @_jobs.post("/api/v1/review/{user_id}/pr")
 async def review_pull_request(user_id: str, request: Request, pr_info: PRInfo, background_tasks: BackgroundTasks):
     """Trigger a code review for a pull request."""
-    return _queue_pr_review(_job_registration(request), pr_info, background_tasks)
-
-
-def _queue_pr_review(registration: UserRegistration, pr_info: PRInfo, background_tasks: BackgroundTasks):
-    user_id = registration.user_id
-    github_service = get_github_service()
-    email_service = get_email_service()
-
-    async def _review():
-        try:
-            if user_registrations.get(user_id) is not registration:
-                return
-            token = registration.access_token or registration.repo_token or ""
-
-            # Fetch the PR diff from GitHub
-            pr_diff = await github_service.get_pr_diff(registration, pr_info.pr_number)
-            if not pr_diff:
-                logger.error(f"Failed to fetch PR diff for #{pr_info.pr_number}")
-                return
-
-            # Run AI code review
-            review_result = await _review_changes(registration, pr_diff, pr_info,
-                                                  pr_info.target_branch, pr_info.source_branch)
-            if review_result is None:
-                return
-            logger.info(f"PR #{pr_info.pr_number} reviewed: score={review_result.overall_score}")
+    registration = _job_registration(request)
+    try:
+        body = getattr(request, "_body", None)
+        if body is not None:
             try:
-                host, owner, repo_name = github_service._parse_repo_url(registration.repo_url)
-                marker = _review_comment_marker("pr", str(pr_info.pr_number))
-                comment_md = _build_github_review_markdown(
-                    review_result,
-                    scope="PR",
-                    scope_value=f"#{pr_info.pr_number}",
-                    marker=marker,
-                )
-                comment_result = await github_service.post_pr_comment(
-                    owner=owner,
-                    repo_name=repo_name,
-                    pr_number=pr_info.pr_number,
-                    token=token,
-                    body=comment_md,
-                    dedupe_marker=marker,
-                )
-                if comment_result.get("ok") and comment_result.get("url"):
-                    review_result.github_comment_url = comment_result["url"]
-            except Exception as cmt_err:
-                logger.warning(f"Failed to post PR comment: {cmt_err}")
+                raw = json.loads(body)
+            except Exception:
+                raw = None
+            if isinstance(raw, dict):
+                raw_number = raw.get("pr_number")
+                if isinstance(raw_number, bool) or not isinstance(raw_number, int):
+                    raise ValueError("Invalid job payload")
+        return _queue_pr_review(registration, pr_info, background_tasks)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        if isinstance(exc, ValueError):
+            raise HTTPException(status_code=400,
+                                detail=_job_payload_error_detail(exc)) from None
+        raise
 
-            if user_registrations.get(user_id) is not registration:
-                return
-            report_id = _save_review(user_id, f'PR Review: #{pr_info.pr_number}', registration.repo_url,
-                                     review_result, email_service)
-            await _notify_review(registration, review_result, email_service)
 
-            # Notify via WebSocket
-            if user_registrations.get(user_id) is not registration:
-                return
-            await manager.send_message(user_id, WebSocketMessage(
-                type="review_complete",
-                user_id=user_id,
-                payload={
-                    "pr_number": pr_info.pr_number,
-                    "report_id": report_id,
-                    "score": review_result.overall_score,
-                    "approved": review_result.approved,
-                    "comments_count": len(review_result.comments),
-                    "summary": review_result.summary[:200],
-                },
-            ))
-        except Exception as e:
-            logger.error(f"PR review failed: {e}")
-            import traceback
-            traceback.print_exc()
-
-    background_tasks.add_task(_review)
+def _queue_pr_review(registration: UserRegistration, pr_info: PRInfo,
+                     background_tasks: BackgroundTasks, *, idempotency_key=None):
+    user_id = registration.user_id
+    payload = _normalize_job_payload(
+        REVIEW_PR_JOB_KIND,
+        {
+            'user_id': user_id,
+            'registration_target': _job_registration_target(registration),
+            'pr': pr_info.model_dump(mode='json'),
+        },
+        truncate=True,
+    )
+    claim_owner = _new_job_owner()
+    try:
+        job = get_job_store().enqueue_claimed(
+            REVIEW_PR_JOB_KIND, payload,
+            subject_id=_job_subject_id(REVIEW_PR_JOB_KIND, payload),
+            scope_key=user_id, idempotency_key=idempotency_key,
+            owner=claim_owner, lease_seconds=JOB_LEASE_SECONDS,
+            max_attempts=JOB_MAX_ATTEMPTS)
+    except Exception as exc:
+        logger.warning("PR review enqueue failed for %s: %s",
+                       truncate_text(user_id, 128), type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Job queue unavailable") from None
+    _schedule_claimed_job(background_tasks, job, claim_owner)
     return {
         "status": "queued",
         "message": f"Code review started for PR #{pr_info.pr_number}",
@@ -3941,157 +4849,148 @@ async def github_webhook(request: Request, background_tasks: BackgroundTasks):
     action = payload.get("action", "")
     repo_name_from_payload = payload.get("repository", {}).get("full_name", "")
 
-    logger.info(f"Webhook received: event={event_type}, action={action}, repo={repo_name_from_payload}")
+    logger.info("Webhook received")
 
     # ── Handle Push events (commit review) ──
     if event_type == "push":
         repo_url = payload.get("repository", {}).get("html_url", "")
         commits = payload.get("commits", [])
-        ref = payload.get("ref", "")  # e.g. refs/heads/main
+        commit_count = len(commits) if isinstance(commits, list) else 0
+        ref = payload.get("ref", "")
         before_sha = payload.get("before", "")
-
-        # Find user by repo URL (exact match after normalisation)
-        target_user = _find_user_by_repo_url(repo_url)
+        target_user = None
+        if isinstance(repo_url, str):
+            target_user = _find_user_by_repo_url(repo_url)
         if not target_user:
-            logger.warning(f"Webhook push: no registered user matches repo {repo_url}")
+            logger.warning("Webhook push: no registered user matched")
 
-        if target_user and commits:
-            registration = user_registrations[target_user]
-            github_service = get_github_service()
-            email_service = get_email_service()
-            logger.info(f"Webhook push: matched user '{target_user}', {len(commits)} commit(s), ref={ref}")
-
-            async def _review_commit():
+        if target_user and commit_count:
+            registration = user_registrations.get(target_user)
+            if registration is not None:
                 try:
-                    if user_registrations.get(target_user) is not registration:
-                        return
-
-                    # Get diff for the latest commit
-                    latest_commit = commits[-1]  # Most recent commit in the push
-                    commit_sha = latest_commit.get("id", "")
-                    commit_msg = latest_commit.get("message", "")
-                    logger.info(f"Webhook: reviewing commit {commit_sha[:8]} - {commit_msg[:80]}")
-
-                    # Parse owner/repo from URL
-                    owner, repo_name = "", ""
-                    parts = repo_url.rstrip("/").split("/")
-                    if len(parts) >= 2:
-                        owner, repo_name = parts[-2], parts[-1].replace(".git", "")
-
-                    token = (registration.access_token or registration.repo_token
-                             or github_service.default_token or "")
-
-                    # Reject obvious placeholder tokens
-                    _placeholders = {"your_github_token_here", "your_token_here", "changeme", ""}
-                    if not token or token.strip().lower() in _placeholders:
-                        logger.error(f"Webhook: no valid token for {target_user} — cannot fetch commit diff. "
-                                     f"Set repo_token on registration or GITHUB_TOKEN in .env")
-                        return
-
-                    logger.info(f"Webhook: fetching diff from github.com/{owner}/{repo_name}/commit/{commit_sha[:8]}")
-                    commit_diff = None
-                    if owner and repo_name:
-                        commit_diff = await github_service.get_commit_diff(
-                            owner, repo_name, commit_sha, token
-                        )
-
-                    if not commit_diff:
-                        logger.warning(f"Webhook: could not fetch commit diff for {commit_sha[:8]}")
-                        return
-
-                    # Build a PRInfo-like object for the AI review
-                    branch = ref.replace("refs/heads/", "") if ref.startswith("refs/heads/") else ref
-                    pr_info = PRInfo(
-                        pr_id=commit_sha[:8],
-                        pr_number=0,
-                        title=f"Commit: {commit_msg[:80]}",
-                        description=commit_msg,
-                        source_branch=branch,
-                        target_branch=branch,
-                        author=latest_commit.get("author", {}).get("name", ""),
-                        repo_url=repo_url,
-                    )
-
-                    review_result = await _review_changes(registration, commit_diff, pr_info, before_sha, commit_sha)
-                    if review_result is None:
-                        return
-                    logger.info(f"Webhook: commit {commit_sha[:8]} reviewed, score={review_result.overall_score}, "
-                                f"comments={len(review_result.comments)}, assessment={review_result.overall_assessment}")
-
-                    # Post or reuse commit review comment (dedupe by marker)
+                    latest_commit = commits[-1]
+                    if not isinstance(latest_commit, dict):
+                        raise ValueError("malformed commit")
+                    commit_sha = latest_commit.get("id")
+                    commit_msg = latest_commit.get("message")
+                    if (not isinstance(commit_sha, str) or not commit_sha.strip()
+                            or len(commit_sha) > 128):
+                        raise ValueError("malformed commit id")
+                    if not isinstance(commit_msg, str):
+                        raise ValueError("malformed commit message")
+                    if (not isinstance(repo_url, str) or not repo_url.strip()
+                            or len(repo_url) > 2048):
+                        raise ValueError("malformed repo url")
+                    if (not isinstance(ref, str) or not ref.strip()
+                            or len(ref) > 2048):
+                        raise ValueError("malformed ref")
+                    raw_author = latest_commit.get("author")
+                    if isinstance(raw_author, dict):
+                        author_name = raw_author.get("name")
+                        author = author_name if isinstance(author_name, str) else ""
+                    elif isinstance(raw_author, str):
+                        author = raw_author
+                    else:
+                        author = ""
+                    raw_before = before_sha if isinstance(before_sha, str) else ""
+                    trigger_payload = {
+                        'user_id': target_user,
+                        'registration_target': _job_registration_target(registration),
+                        'repo_url': repo_url,
+                        'ref': ref,
+                        'before_sha': raw_before,
+                        'commit_sha': commit_sha,
+                        'commit_message': commit_msg,
+                        'author': author,
+                    }
+                    normalized = _normalize_job_payload(
+                        REVIEW_COMMIT_JOB_KIND, trigger_payload, truncate=True)
+                    commit_hash = hashlib.sha256(
+                        commit_sha.encode('utf-8')).hexdigest()
+                    idempotency_key = (
+                        f'review_commit:{target_user}:'
+                        f'{normalized["registration_target"]}:{commit_hash}')
+                    claim_owner = _new_job_owner()
                     try:
-                        marker = _review_comment_marker("commit", commit_sha)
-                        commit_comment = _build_github_review_markdown(
-                            review_result,
-                            scope="Commit",
-                            scope_value=commit_sha[:8],
-                            marker=marker,
-                        )
-                        comment_result = await github_service.post_commit_comment(
-                            owner=owner,
-                            repo_name=repo_name,
-                            commit_sha=commit_sha,
-                            token=token,
-                            body=commit_comment,
-                            dedupe_marker=marker,
-                        )
-                        if comment_result.get("ok") and comment_result.get("url"):
-                            review_result.github_comment_url = comment_result["url"]
-                    except Exception as cmt_err:
-                        logger.warning(f"Webhook: failed to post commit comment: {cmt_err}")
+                        job = get_job_store().enqueue_claimed(
+                            REVIEW_COMMIT_JOB_KIND, normalized,
+                            subject_id=_job_subject_id(
+                                REVIEW_COMMIT_JOB_KIND, normalized),
+                            scope_key=target_user,
+                            idempotency_key=idempotency_key,
+                            owner=claim_owner, lease_seconds=JOB_LEASE_SECONDS,
+                            max_attempts=JOB_MAX_ATTEMPTS)
+                    except Exception as exc:
+                        logger.warning("Webhook commit review enqueue failed: %s",
+                                       type(exc).__name__)
+                        raise HTTPException(status_code=503,
+                                            detail="Job queue unavailable") from None
+                    _schedule_claimed_job(background_tasks, job, claim_owner)
+                    logger.info("Webhook push review queued for %d commit(s)",
+                                commit_count)
+                except HTTPException:
+                    raise
+                except Exception as exc:
+                    logger.warning("Webhook push review skipped: %s",
+                                   type(exc).__name__)
 
-                    if user_registrations.get(target_user) is not registration:
-                        return
-                    report_id = _save_review(target_user, f'Code Review: {commit_msg[:60]}',
-                                             f'{owner}/{repo_name}', review_result, email_service)
-
-                    await _notify_review(registration, review_result, email_service)
-
-                    if user_registrations.get(target_user) is not registration:
-                        return
-                    await manager.broadcast_dashboard({
-                        "type": "review_complete",
-                        "message": f"[{target_user}] Commit review: {commit_msg[:80]} (score: {review_result.overall_score})",
-                        "user_id": target_user,
-                        "report_id": report_id,
-                        "timestamp": datetime.now(timezone.utc).isoformat(),
-                    })
-
-                except Exception as e:
-                    logger.error(f"Webhook commit review failed: {e}")
-                    import traceback
-                    traceback.print_exc()
-
-            background_tasks.add_task(_review_commit)
-            logger.info(f"Webhook: push review queued for {len(commits)} commit(s) on {target_user}")
-
-        return {"status": "received", "event": "push", "commits": len(commits),
+        return {"status": "received", "event": "push", "commits": commit_count,
                 "matched_user": target_user or None}
 
     # ── Handle PR events ──
     if event_type == "pull_request" and action in ("opened", "synchronize", "reopened"):
         pr_data = payload.get("pull_request", {})
         repo_url = payload.get("repository", {}).get("html_url", "")
-
-        # Find user by repo URL (exact match after normalisation)
-        target_user = _find_user_by_repo_url(repo_url)
+        target_user = None
+        if isinstance(repo_url, str):
+            target_user = _find_user_by_repo_url(repo_url)
         if not target_user:
-            logger.warning(f"Webhook PR: no registered user matches repo {repo_url}")
+            logger.warning("Webhook PR: no registered user matched")
 
-        if target_user and pr_data:
-            pr_info = PRInfo(
-                pr_id=str(pr_data.get("id", "")),
-                pr_number=pr_data.get("number", 0),
-                title=pr_data.get("title", ""),
-                description=pr_data.get("body", "") or "",
-                source_branch=pr_data.get("head", {}).get("ref", ""),
-                target_branch=pr_data.get("base", {}).get("ref", ""),
-                author=pr_data.get("user", {}).get("login", ""),
-                repo_url=repo_url,
-            )
-            # Trigger auto-review
-            _queue_pr_review(user_registrations[target_user], pr_info, background_tasks)
-            logger.info(f"Webhook: auto-review queued for PR #{pr_info.pr_number} ({target_user})")
+        if target_user and isinstance(pr_data, dict) and pr_data:
+            registration = user_registrations.get(target_user)
+            if registration is not None:
+                try:
+                    head = pr_data.get("head") if isinstance(pr_data.get("head"), dict) else {}
+                    base = pr_data.get("base") if isinstance(pr_data.get("base"), dict) else {}
+                    user = pr_data.get("user") if isinstance(pr_data.get("user"), dict) else {}
+                    raw_pr_number = pr_data.get("number", 0)
+                    if (isinstance(raw_pr_number, bool)
+                            or not isinstance(raw_pr_number, int)
+                            or not 0 <= raw_pr_number <= 2**63 - 1):
+                        raise ValueError("malformed pr number")
+                    pr_info = PRInfo(
+                        pr_id=str(pr_data.get("id", "")),
+                        pr_number=raw_pr_number,
+                        title=pr_data.get("title", ""),
+                        description=pr_data.get("body", "") or "",
+                        source_branch=head.get("ref", ""),
+                        target_branch=base.get("ref", ""),
+                        author=user.get("login", ""),
+                        repo_url=repo_url,
+                    )
+                    head_sha = head.get("sha")
+                    idempotency_key = None
+                    if (isinstance(head_sha, str) and head_sha
+                            and len(head_sha) <= 128):
+                        head_hash = hashlib.sha256(
+                            head_sha.encode('utf-8')).hexdigest()
+                        idempotency_key = (
+                            f'review_pr:{target_user}:'
+                            f'{_job_registration_target(registration)}:'
+                            f'{pr_info.pr_number}:{head_hash}')
+                    _queue_pr_review(
+                        registration, pr_info, background_tasks,
+                        idempotency_key=idempotency_key)
+                    logger.info("Webhook PR review queued")
+                except HTTPException as exc:
+                    if exc.status_code == 503:
+                        raise
+                    logger.warning("Webhook PR review skipped: %s",
+                                   type(exc).__name__)
+                except Exception as exc:
+                    logger.warning("Webhook PR review skipped: %s",
+                                   type(exc).__name__)
 
     return {"status": "received"}
 

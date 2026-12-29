@@ -382,7 +382,11 @@ def test_fake_pg_parity_claim_expiry_lease_progress_and_fail(monkeypatch):
     shared.add(rowcount=2)
     shared.add(rowcount=1)
     assert store.expire_orphans() == 3
-    assert 'updated_at <= %s' in shared.executed[0][0]
+    orphan_sql, orphan_params = shared.executed[0]
+    assert "CASE WHEN kind='publish_review'" in orphan_sql
+    assert "updated_at <= %s" in orphan_sql
+    assert orphan_params == ['Publication job expired', 'Job expired',
+                             1000.0, 1000.0, -85400.0]
     assert 'lease_expires_at <= %s AND attempts >= max_attempts' in shared.executed[1][0]
 
     shared.executed.clear()
@@ -396,6 +400,8 @@ def test_fake_pg_parity_claim_expiry_lease_progress_and_fail(monkeypatch):
     assert 'updated_at <= %s' not in cleanup_sql
     assert cleanup_params == ['Lease expired; retries exhausted', 1000.0, 1000.0, 1000.0]
     assert 'FOR UPDATE SKIP LOCKED' in claim_sql and 'RETURNING *' in claim_sql
+    assert "(kind != 'publish_review' AND scope_key = '')" in claim_sql
+    assert "scope_key != '' AND scope_key IN (%s)" in claim_sql
     assert claim_params == ['owner-pg', 1120.0, 1000.0, 1000.0, 1000.0,
                             'publish_review', 'u1']
     assert shared.counts['commit'] >= 1
