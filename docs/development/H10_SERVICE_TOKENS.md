@@ -7,7 +7,10 @@ Completion evidence (2026-12-30): fresh zero-context implementation review
 returned READY after addressing redaction, ValueError mapping, binding-order,
 username-cap and test-coverage findings. Focused H10 tests:
 `tests/test_h10_service_tokens.py` 11 passed and `tests/test_websocket_client.py`
-6 passed (Node client tests 4 passed). Full `scripts/verify.py --suite all`:
+6 passed (Node client tests 4 passed). Local commit
+`74acc3773d247c6e6cc073c923e910b754faa709` (tree
+`45193a28a743a6850da3369cd16a6886cae7afe0`). Full
+`scripts/verify.py --suite all`:
 artifact
 `test-results/verification/20261230T002732.355727Z-661f8e7cddf549c9844c03e48177633b`
 (1404 passed, 4 skipped, 9 warnings; Node 4 passed). Healing

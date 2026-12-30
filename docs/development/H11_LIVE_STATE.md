@@ -461,3 +461,5 @@ Verified locally on Windows, 2026-12-30:
   (sqlite, postgres, redis, clients, browser, providers, smtp, recovery,
   operations, workload all passed).
 - Fresh zero-context implementation review: READY (no blocking/major findings).
+- Committed locally as `f21636331329cec4060cd2143600e8c12444b356` (tree
+  `0268ae87ea47231e5d0c8e551e2918cc9c723088`); not pushed.

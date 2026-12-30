@@ -13,13 +13,28 @@ Phase H1 is committed locally as `ec8e1d0847e422587e4d5e157c857b719f89d36d`
 `5d9f9425b0a72f8d4f85137ccfdb667998b02388` (tree
 `2ae6d930b8a49728d0fcdc4d2ed3bf124907feb3`), H6 is committed locally as
 `a689b8e25fb5b662c370ae1103b75bf9940ba4a1` (tree
-`8514921f276c55d822ee4baa2c6b21c654310764`), and H7 is specified in
-[H7_DISTRIBUTED_STATE](H7_DISTRIBUTED_STATE.md) and implemented locally on the
-hardening branch (cross-worker registration/owner/checkout synchronization via
-authoritative token-store events, reconciliation and checkout maintenance
-locks); H8 is specified in [H8_DURABLE_JOBS](H8_DURABLE_JOBS.md) and implemented
-locally on the hardening branch (durable SQLite/PostgreSQL non-publication jobs
-for analysis, branch/PR/commit review, explicit clone/sync and periodic pulls).
+`8514921f276c55d822ee4baa2c6b21c654310764`), H7 is committed locally as
+`9ee1deda1429eec4c30611e78e25a465f7c21074` (tree
+`2564a86bf93b69473df67b3115972ccc6e7a397f`) per
+[H7_DISTRIBUTED_STATE](H7_DISTRIBUTED_STATE.md), H8 as
+`42ee5e4b9c1a6b549832ae1bfd44ea9a160e6e68` (tree
+`a85c1b52601d8e3e71c62323e0de39a8238406da`) per
+[H8_DURABLE_JOBS](H8_DURABLE_JOBS.md), H9 as
+`ab0923686a468630f5df5431025a466c27ca79b4` (tree
+`2afa1803786f68e22f5a44ae6b2abf68d50d9a5c`) per
+[H9_SECURITY_RESIDUALS](H9_SECURITY_RESIDUALS.md), H10 as
+`74acc3773d247c6e6cc073c923e910b754faa709` (tree
+`45193a28a743a6850da3369cd16a6886cae7afe0`) per
+[H10_SERVICE_TOKENS](H10_SERVICE_TOKENS.md), and H11 as
+`f21636331329cec4060cd2143600e8c12444b356` (tree
+`0268ae87ea47231e5d0c8e551e2918cc9c723088`) per
+[H11_LIVE_STATE](H11_LIVE_STATE.md). H7 added cross-worker
+registration/owner/checkout synchronization via authoritative token-store
+events, reconciliation and checkout maintenance locks; H8 added durable
+SQLite/PostgreSQL non-publication jobs for analysis, branch/PR/commit review,
+explicit clone/sync and periodic pulls; H9 closed log WS/logout residuals, H10
+added hash-only service ingestion tokens, and H11 added cross-worker live
+service-socket leases and durable log buffers.
 H6 added the durable SQLite/PostgreSQL publication outbox,
 lease/heartbeat/recovery, active-job visibility and checkpointed
 replay-idempotent Git branch publication. H5 added persistent hashed DB
