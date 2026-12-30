@@ -50,8 +50,11 @@ from request_limits import (
     validate_webhook_signature,
 )
 from distributed import (
-    EVENTS_CHANNEL, PUBLISH_LOCK_PREFIX, acquire_lock, lock_exists,
-    publish_event, release_lock, renew_lock, worker_origin,
+    EVENTS_CHANNEL, LIVE_CONNECTION_HEARTBEAT_SECONDS,
+    LIVE_CONNECTION_KEY_PREFIX, LIVE_CONNECTION_TTL_SECONDS,
+    PUBLISH_LOCK_PREFIX, acquire_lock, claim_live_connection, lock_exists,
+    live_connection_key, publish_event, release_live_connection, release_lock,
+    renew_live_connection, renew_lock, restore_live_connection, worker_origin,
 )
 
 try:
@@ -110,6 +113,9 @@ JOB_LOCK_RETRY_SECONDS = 5
 JOB_ORPHAN_SECONDS = 86400
 REGISTRATION_EVENT_KIND = 'registration'
 REGISTRATION_SYNC_SECONDS = 10.0
+LIVE_CLOSE_EVENT_KIND = 'close_service_connection'
+CLEAR_LOGS_EVENT_KIND = 'clear_service_logs'
+SERVICE_LOG_MAX_ENTRIES = 2000
 CHECKOUT_LOCK_PREFIX = 'autocure:checkout:'
 CHECKOUT_LOCK_TTL = 300
 CHECKOUT_RENEW_SECONDS = 100
@@ -152,6 +158,59 @@ def _active_redis():
         pass
     return None
 
+
+def _build_live_claim_value(user_id: str, connection_id: str,
+                            connected_at: str) -> str:
+    payload = {
+        "connection_id": connection_id,
+        "worker": WORKER_ORIGIN,
+        "user_id": user_id,
+        "connected_at": connected_at,
+    }
+    value = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    if len(value.encode("utf-8")) > 1024:
+        raise ValueError("Live claim value too large")
+    return value
+
+
+def _parse_live_claim(raw, expected_user_id: str):
+    if isinstance(raw, bytes):
+        try:
+            raw = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+    if not isinstance(raw, str) or not raw:
+        return None
+    if len(raw.encode("utf-8")) > 1024:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    user_id = data.get("user_id")
+    connection_id = data.get("connection_id")
+    worker = data.get("worker")
+    connected_at = data.get("connected_at")
+    if (user_id != expected_user_id
+            or not isinstance(user_id, str)
+            or not 1 <= len(user_id) <= 128
+            or not valid_service_id(user_id)):
+        return None
+    if not isinstance(connection_id, str) or not 1 <= len(connection_id) <= 64:
+        return None
+    if not isinstance(worker, str) or not 1 <= len(worker) <= 128:
+        return None
+    if not isinstance(connected_at, str) or not 1 <= len(connected_at) <= 64:
+        return None
+    return {
+        "connection_id": connection_id,
+        "worker": worker,
+        "user_id": user_id,
+        "connected_at": connected_at,
+    }
+
 try:
     _auth = get_auth_manager(profile=runtime.profile)
     if runtime.profile == "production":
@@ -185,6 +244,13 @@ class ConnectionManager:
         self.service_users: Dict[WebSocket, str] = {}
         self.service_ids: Dict[WebSocket, str] = {}
         self.service_kinds: Dict[WebSocket, str] = {}
+        self.live_claims: Dict[WebSocket, tuple[str, str]] = {}
+        self.live_claim_releases: set[tuple[str, str]] = set()
+        self.live_release_tasks: set[asyncio.Task] = set()
+        self._log_write_tails: Dict[str, asyncio.Task] = {}
+        self._log_generations: Dict[str, int] = {}
+        self._log_sequences: Dict[str, list[int]] = {}
+        self._log_write_failed: Dict[str, int] = {}
         self.tasks: set[asyncio.Task] = set()
 
     def schedule(self, coroutine):
@@ -206,9 +272,14 @@ class ConnectionManager:
     def register_connection(self, websocket: WebSocket, user_id: str, *,
                             username: Optional[str] = None,
                             token: Optional[str] = None,
-                            auth_kind: str = 'session'):
+                            auth_kind: str = 'session',
+                            connection_id: Optional[str] = None):
         """Install connection maps/metadata synchronously (no await)."""
-        connection_id = str(uuid4())
+        if connection_id is None:
+            connection_id = str(uuid4())
+        elif (not isinstance(connection_id, str) or not connection_id
+              or len(connection_id) > 64):
+            raise ValueError("Invalid connection id")
         previous = self.websockets.get(user_id)
         if previous is not None:
             self._remove_service_metadata(previous)
@@ -230,21 +301,56 @@ class ConnectionManager:
 
     async def connect(self, websocket: WebSocket, user_id: str, *,
                       username: Optional[str] = None,
-                      token: Optional[str] = None):
+                      token: Optional[str] = None,
+                      connection_id: Optional[str] = None):
         """Accept a new WebSocket connection from a user's service."""
         await websocket.accept()
         previous, connection_id = self.register_connection(
-            websocket, user_id, username=username, token=token)
+            websocket, user_id, username=username, token=token,
+            connection_id=connection_id)
         if previous is not None:
             try:
                 await previous.close(code=1000)
             except (RuntimeError, WebSocketDisconnect, OSError):
                 pass
         if self.websockets.get(user_id) is websocket:
-            logger.info(f"✓ WebSocket connected: user={user_id}, conn={connection_id[:8]}")
-        
+            logger.info(f"✓ WebSocket connected: user={truncate_text(user_id, 128)}, conn={connection_id[:8]}")
+        return previous, connection_id
+
+    def _schedule_claim_release(self, service_id: str, value: str):
+        if not isinstance(service_id, str) or not service_id:
+            return
+        if not isinstance(value, str) or not value:
+            return
+        redis = _active_redis()
+        if redis is None:
+            return
+        self.live_claim_releases.add((service_id, value))
+
+        async def release():
+            try:
+                await release_live_connection(redis, service_id, value)
+            except Exception as exc:
+                logger.warning("Live claim release failed: %s", type(exc).__name__)
+                return
+            self.live_claim_releases.discard((service_id, value))
+
+        try:
+            task = self.schedule(release())
+        except RuntimeError:
+            return
+        self.live_release_tasks.add(task)
+
+        def _done(done_task):
+            self.live_release_tasks.discard(done_task)
+
+        task.add_done_callback(_done)
+
     def disconnect(self, user_id: str, websocket: WebSocket):
         """An older connection's cleanup must leave its replacement alone."""
+        claim = self.live_claims.pop(websocket, None)
+        if claim is not None:
+            self._schedule_claim_release(*claim)
         self._remove_service_metadata(websocket)
         if self.websockets.get(user_id) is not websocket:
             return False
@@ -393,39 +499,401 @@ class ConnectionManager:
         await self._broadcast_dashboard_local(data)
         self._publish("dashboard", data)
 
+    def _live_claim_is_current(self, websocket, user_id, connection_id):
+        connection = self.active_connections.get(user_id)
+        return (
+            self.websockets.get(user_id) is websocket
+            and connection is not None
+            and connection.connection_id == connection_id
+        )
+
+    async def claim_live_socket(self, websocket, user_id, connection_id):
+        if not self._live_claim_is_current(websocket, user_id, connection_id):
+            return False
+        redis = _active_redis()
+        if redis is None:
+            if config.workers > 1:
+                self.disconnect(user_id, websocket)
+                await _close_log_websocket(websocket, 1011)
+                return False
+            return True
+        connection = self.active_connections.get(user_id)
+        try:
+            value = _build_live_claim_value(
+                user_id, connection_id, connection.connected_at.isoformat())
+        except Exception as exc:
+            logger.warning("Live claim build failed: %s", type(exc).__name__)
+            if config.workers > 1:
+                self.disconnect(user_id, websocket)
+                await _close_log_websocket(websocket, 1011)
+                return False
+            return self._live_claim_is_current(websocket, user_id, connection_id)
+        try:
+            previous, previous_pttl = await claim_live_connection(
+                redis, user_id, value, LIVE_CONNECTION_TTL_SECONDS)
+        except Exception as exc:
+            logger.warning("Live claim failed: %s", type(exc).__name__)
+            try:
+                await release_live_connection(redis, user_id, value)
+            except Exception as cleanup_exc:
+                logger.warning("Live claim cleanup failed: %s",
+                               type(cleanup_exc).__name__)
+            if config.workers > 1:
+                if self._live_claim_is_current(websocket, user_id, connection_id):
+                    self.disconnect(user_id, websocket)
+                    await _close_log_websocket(websocket, 1011)
+                return False
+            return self._live_claim_is_current(websocket, user_id, connection_id)
+        if not self._live_claim_is_current(websocket, user_id, connection_id):
+            try:
+                await restore_live_connection(
+                    redis, user_id, value, previous, previous_pttl)
+            except Exception as exc:
+                logger.warning("Live claim rollback failed: %s", type(exc).__name__)
+            return False
+        self.live_claims[websocket] = (user_id, value)
+        if previous is not None and previous != value:
+            parsed = _parse_live_claim(previous, user_id)
+            if parsed is not None:
+                if parsed["connection_id"] != connection_id:
+                    self._publish(LIVE_CLOSE_EVENT_KIND, {
+                        "user_id": user_id,
+                        "connection_id": parsed["connection_id"],
+                    })
+            else:
+                logger.warning("Live claim previous value ignored: invalid payload")
+        return True
+
+    async def renew_live_claims(self, redis):
+        if redis is None:
+            return
+        for websocket, (user_id, value) in list(self.live_claims.items()):
+            if self.websockets.get(user_id) is not websocket:
+                self.live_claims.pop(websocket, None)
+                try:
+                    await release_live_connection(redis, user_id, value)
+                except Exception as exc:
+                    logger.warning("Live claim release failed: %s",
+                                   type(exc).__name__)
+                continue
+            try:
+                renewed = await renew_live_connection(
+                    redis, user_id, value, LIVE_CONNECTION_TTL_SECONDS)
+            except Exception as exc:
+                logger.warning("Live claim renewal failed: %s",
+                               type(exc).__name__)
+                continue
+            if not renewed:
+                self.live_claims.pop(websocket, None)
+                self.disconnect(user_id, websocket)
+                await _close_log_websocket(websocket, 1000)
+
+    async def release_live_claims(self, redis):
+        if redis is None:
+            return
+        for websocket, (user_id, value) in list(self.live_claims.items()):
+            try:
+                await release_live_connection(redis, user_id, value)
+            except Exception as exc:
+                logger.warning("Live claim release failed: %s",
+                               type(exc).__name__)
+
+    async def drain_pending_claim_releases(self, redis=None):
+        if self.live_release_tasks:
+            await asyncio.gather(*list(self.live_release_tasks),
+                                 return_exceptions=True)
+        redis = redis if redis is not None else _active_redis()
+        if redis is None:
+            return
+        for user_id, value in list(self.live_claim_releases):
+            try:
+                await release_live_connection(redis, user_id, value)
+            except Exception as exc:
+                logger.warning("Live claim release failed: %s",
+                               type(exc).__name__)
+                continue
+            self.live_claim_releases.discard((user_id, value))
+
+    async def connection_snapshot(self):
+        redis = _active_redis()
+        if redis is not None and hasattr(redis, "scan_iter"):
+            snapshot = {}
+            try:
+                keys = []
+                async for key in redis.scan_iter(
+                        match=f"{LIVE_CONNECTION_KEY_PREFIX}*", count=100):
+                    keys.append(key)
+                for key in keys:
+                    key_text = key.decode("utf-8", errors="replace") if isinstance(
+                        key, bytes) else str(key)
+                    if not key_text.startswith(LIVE_CONNECTION_KEY_PREFIX):
+                        continue
+                    service_id = key_text[len(LIVE_CONNECTION_KEY_PREFIX):]
+                    raw = await redis.get(key_text)
+                    if isinstance(raw, bytes):
+                        if len(raw) > 1024:
+                            logger.warning("Live connection entry ignored: oversized")
+                            continue
+                        try:
+                            raw = raw.decode("utf-8")
+                        except UnicodeDecodeError:
+                            logger.warning("Live connection entry ignored: invalid JSON")
+                            continue
+                    if not isinstance(raw, str) or not raw:
+                        continue
+                    if len(raw.encode("utf-8")) > 1024:
+                        logger.warning("Live connection entry ignored: oversized")
+                        continue
+                    try:
+                        data = json.loads(raw)
+                    except (TypeError, ValueError):
+                        logger.warning("Live connection entry ignored: invalid JSON")
+                        continue
+                    if not isinstance(data, dict):
+                        logger.warning("Live connection entry ignored: invalid payload")
+                        continue
+                    connection_id = data.get("connection_id")
+                    worker = data.get("worker")
+                    connected_at = data.get("connected_at")
+                    if (not valid_service_id(service_id)
+                            or len(service_id) > 128
+                            or data.get("user_id") != service_id):
+                        logger.warning("Live connection entry ignored: invalid service")
+                        continue
+                    if (not isinstance(connection_id, str)
+                            or not 1 <= len(connection_id) <= 64
+                            or not isinstance(worker, str)
+                            or not 1 <= len(worker) <= 128
+                            or not isinstance(connected_at, str)
+                            or not 1 <= len(connected_at) <= 64):
+                        logger.warning("Live connection entry ignored: invalid fields")
+                        continue
+                    snapshot[service_id] = {
+                        "connection_id": connection_id,
+                        "worker": worker,
+                        "connected_at": connected_at,
+                    }
+                if config.workers == 1:
+                    for uid, ws in self.websockets.items():
+                        if ws in self.live_claims:
+                            continue
+                        connection = self.active_connections.get(uid)
+                        if connection is not None:
+                            snapshot.setdefault(uid, {
+                                "connection_id": connection.connection_id,
+                                "worker": WORKER_ORIGIN,
+                                "connected_at": connection.connected_at.isoformat(),
+                            })
+                return snapshot
+            except Exception as exc:
+                logger.warning("Live connection snapshot failed: %s",
+                               type(exc).__name__)
+        return {
+            uid: {
+                "connection_id": connection.connection_id,
+                "worker": WORKER_ORIGIN,
+                "connected_at": connection.connected_at.isoformat(),
+            }
+            for uid, connection in self.active_connections.items()
+        }
+
+    async def is_connected(self, user_id: str) -> bool:
+        return user_id in await self.connection_snapshot()
+
+    def _enqueue_log_append(self, user_id: str, entry_data: dict,
+                            generation: int):
+        if _active_redis() is None:
+            return
+        previous = self._log_write_tails.get(user_id)
+
+        async def persist():
+            if previous is not None:
+                try:
+                    await previous
+                except Exception:
+                    pass
+            try:
+                from utils import cache
+                ok = await cache.append_service_log(user_id, entry_data)
+            except Exception as exc:
+                logger.warning("Service log append failed: %s", type(exc).__name__)
+                ok = False
+            if ok is not True:
+                self._record_log_write_failure(user_id, generation)
+
+        coro = persist()
+        try:
+            task = self.schedule(coro)
+        except RuntimeError:
+            return
+        self._log_write_tails[user_id] = task
+
+    def _record_log_write_failure(self, user_id: str, generation: int):
+        current = self._log_write_failed.get(user_id, 0)
+        if generation > current:
+            self._log_write_failed[user_id] = generation
+
+    async def flush_service_log_writes(self, user_id: str):
+        while True:
+            task = self._log_write_tails.get(user_id)
+            if task is None:
+                return
+            try:
+                await task
+            except Exception as exc:
+                logger.warning("Service log write failed: %s",
+                               type(exc).__name__)
+            if self._log_write_tails.get(user_id) is task:
+                self._log_write_tails.pop(user_id, None)
+
+    async def flush_all_service_log_writes(self):
+        for user_id in list(self._log_write_tails):
+            await self.flush_service_log_writes(user_id)
+
+    async def get_service_logs(self, user_id: str) -> list[LogEntry]:
+        await self.flush_service_log_writes(user_id)
+        redis = _active_redis()
+        if redis is not None and user_id not in self._log_write_failed:
+            from utils import cache
+            raw_entries = await cache.get_service_logs(user_id)
+            if raw_entries is not None:
+                entries = []
+                invalid = 0
+                for raw_entry in raw_entries:
+                    try:
+                        entries.append(LogEntry.model_validate(raw_entry))
+                    except Exception:
+                        invalid += 1
+                if invalid:
+                    logger.warning("Durable log entries ignored: %d", invalid)
+                return entries
+        return list(self.log_buffers.get(user_id, []))
+
+    async def has_service_errors(self, user_id: str) -> bool:
+        logs = await self.get_service_logs(user_id)
+        return any(log.level.upper() in ("ERROR", "FATAL", "CRITICAL")
+                   for log in logs)
+
+    def clear_local_service_logs(self, user_id: str):
+        self.log_buffers.pop(user_id, None)
+        self._has_errors.pop(user_id, None)
+        self._log_sequences.pop(user_id, None)
+        self._log_write_failed.pop(user_id, None)
+
+    def _ensure_log_sequences(self, user_id: str) -> list[int]:
+        buffer = self.log_buffers.get(user_id, [])
+        sequences = self._log_sequences.get(user_id)
+        if not isinstance(sequences, list):
+            sequences = []
+        if len(sequences) != len(buffer):
+            if len(sequences) > len(buffer):
+                sequences = sequences[-len(buffer):] if buffer else []
+            else:
+                sequences = list(sequences) + [0] * (len(buffer) - len(sequences))
+        self._log_sequences[user_id] = sequences
+        return sequences
+
+    def _remove_log_entries_through(self, user_id: str, boundary: int):
+        buffer = self.log_buffers.get(user_id, [])
+        sequences = self._ensure_log_sequences(user_id)
+        remaining = []
+        remaining_sequences = []
+        for entry, sequence in zip(buffer, sequences):
+            if sequence > boundary:
+                remaining.append(entry)
+                remaining_sequences.append(sequence)
+        if remaining:
+            self.log_buffers[user_id] = remaining
+            self._log_sequences[user_id] = remaining_sequences
+            self._has_errors[user_id] = any(
+                isinstance(entry, LogEntry)
+                and entry.level.upper() in ("ERROR", "FATAL", "CRITICAL")
+                for entry in remaining)
+        else:
+            self.log_buffers.pop(user_id, None)
+            self._has_errors.pop(user_id, None)
+            self._log_sequences.pop(user_id, None)
+
+    async def clear_service_logs(self, user_id: str, *, publish: bool = True,
+                                 best_effort: bool = True) -> bool:
+        from utils import cache
+        if _active_redis() is None and user_id not in self._log_write_tails:
+            self.clear_local_service_logs(user_id)
+            if publish:
+                self._publish(CLEAR_LOGS_EVENT_KIND, {"user_id": user_id})
+            return True
+        self._ensure_log_sequences(user_id)
+        boundary = self._log_generations.get(user_id, 0)
+        previous = self._log_write_tails.get(user_id)
+
+        async def clear_runner():
+            if previous is not None:
+                try:
+                    await previous
+                except Exception:
+                    pass
+            redis = _active_redis()
+            if redis is not None:
+                ok = await cache.clear_service_logs(user_id)
+                if not ok:
+                    logger.warning("Service log clear failed for %s",
+                                   truncate_text(user_id, 128))
+                    return False
+            self._remove_log_entries_through(user_id, boundary)
+            marker = self._log_write_failed.get(user_id)
+            if marker is not None and marker <= boundary:
+                self._log_write_failed.pop(user_id, None)
+            if publish:
+                self._publish(CLEAR_LOGS_EVENT_KIND, {"user_id": user_id})
+            return True
+
+        coro = clear_runner()
+        try:
+            task = self.schedule(coro)
+        except RuntimeError:
+            if _active_redis() is not None:
+                return False
+            self._remove_log_entries_through(user_id, boundary)
+            marker = self._log_write_failed.get(user_id)
+            if marker is not None and marker <= boundary:
+                self._log_write_failed.pop(user_id, None)
+            if publish:
+                self._publish(CLEAR_LOGS_EVENT_KIND, {"user_id": user_id})
+            return True
+        self._log_write_tails[user_id] = task
+        return await task
+
     def add_log(self, user_id: str, log_entry: LogEntry, *, publish: bool = True):
         """Add a bounded log entry to the user's buffer (UTF-8 byte limits)."""
         entry = _bounded_entry_copy(user_id, log_entry)
         log_entry = entry
+        sequences = self._ensure_log_sequences(user_id)
         if user_id not in self.log_buffers:
             self.log_buffers[user_id] = []
+            sequences = self._log_sequences[user_id] = []
         self.log_buffers[user_id].append(log_entry)
+        generation = self._log_generations.get(user_id, 0) + 1
+        self._log_generations[user_id] = generation
+        sequences.append(generation)
 
         # Track error presence (prevents auto-flush)
         if log_entry.level.upper() in ("ERROR", "FATAL", "CRITICAL"):
             self._has_errors[user_id] = True
 
         # Keep only last 2000 logs
-        if len(self.log_buffers[user_id]) > 2000:
-            self.log_buffers[user_id] = self.log_buffers[user_id][-2000:]
-            self._has_errors[user_id] = any(entry.level.upper() in ('ERROR', 'FATAL', 'CRITICAL')
-                                            for entry in self.log_buffers[user_id])
+        if len(self.log_buffers[user_id]) > SERVICE_LOG_MAX_ENTRIES:
+            self.log_buffers[user_id] = self.log_buffers[user_id][-SERVICE_LOG_MAX_ENTRIES:]
+            self._log_sequences[user_id] = sequences[-SERVICE_LOG_MAX_ENTRIES:]
+            self._has_errors[user_id] = any(item.level.upper() in ('ERROR', 'FATAL', 'CRITICAL')
+                                            for item in self.log_buffers[user_id])
 
-        # Persist/publish to Redis (fire-and-forget) only for local ingress events.
+        # Persist full entry to durable Redis list only for local ingress events.
         if not publish:
             return entry
-        try:
-            entry_dict = {
-                "level": log_entry.level,
-                "message": log_entry.message[:500],
-                "timestamp": log_entry.timestamp.isoformat() if log_entry.timestamp else "",
-                "source_file": log_entry.source_file or "",
-            }
-            self.schedule(self._redis_buffer(user_id, entry_dict))
-        except RuntimeError:
-            pass
+        entry_dict = log_entry.model_dump(mode="json")
+        self._enqueue_log_append(user_id, entry_dict, generation)
         self._publish("log", {"user_id": truncate_text(user_id, 128),
-                              "entry": log_entry.model_dump(mode="json")})
+                              "entry": entry_dict})
         return entry
 
     async def _redis_buffer(self, user_id: str, entry: dict):
@@ -443,6 +911,7 @@ class ConnectionManager:
             return
         if force:
             self.log_buffers[user_id] = []
+            self._log_sequences[user_id] = []
             self._has_errors[user_id] = False
             # Clear Redis buffer too
             try:
@@ -454,13 +923,16 @@ class ConnectionManager:
         if self._has_errors.get(user_id, False):
             return
         self.log_buffers[user_id] = []
+        self._log_sequences[user_id] = []
 
     async def _redis_clear(self, user_id: str):
         from utils.cache import clear_log_buffer
         await clear_log_buffer(user_id)
 
     def periodic_flush_all(self):
-        """Auto-flush every user buffer that has NO errors."""
+        """Auto-flush local buffers only when durable Redis storage is unavailable."""
+        if _active_redis() is not None:
+            return
         for uid in list(self.log_buffers.keys()):
             self.flush_logs(uid, force=False)
 
@@ -634,6 +1106,7 @@ def _clear_local_registration_extras_locked(user_id: str) -> Optional[WebSocket]
     _checkout_attach_failures.pop(user_id, None)
     manager.log_buffers.pop(user_id, None)
     manager._has_errors.pop(user_id, None)
+    manager._log_sequences.pop(user_id, None)
     return manager.websockets.get(user_id)
 
 
@@ -660,12 +1133,12 @@ def _remove_local_registration_locked(user_id: str):
 
 
 def _apply_registration_locked(user_id: str, info: dict):
-    """Apply authoritative stored row; returns (changed, socket, schedule, registration)."""
+    """Apply authoritative stored row; returns (changed, socket, schedule, registration, clear_logs)."""
     candidate, owner = _normalize_stored_registration(user_id, info)
     old = user_registrations.get(user_id)
     old_owner = _registration_owners.get(user_id, '')
     if old is not None and old.model_dump() == candidate.model_dump() and old_owner == owner:
-        return False, None, False, old
+        return False, None, False, old, False
     preserve = _registration_metadata_only(old, candidate, old_owner, owner)
     socket = None
     user_registrations[user_id] = candidate
@@ -675,28 +1148,35 @@ def _apply_registration_locked(user_id: str, info: dict):
         user_repos.pop(user_id, None)
         socket = _clear_local_registration_extras_locked(user_id)
     should_schedule = user_id not in user_repos
-    return True, socket, should_schedule, candidate
+    return True, socket, should_schedule, candidate, (not preserve)
 
 
-async def _sync_registration_from_store(user_id: str):
-    """Apply authoritative shared-store state for one ID; returns (changed, socket)."""
+async def _sync_registration_from_store_detailed(user_id: str):
+    """Apply shared-store state; returns (changed, socket, clear_local_logs)."""
     async with _registration_lock():
         info = get_token_store().get_registration(user_id)
         if info is None:
             changed, socket = _remove_local_registration_locked(user_id)
             new_registration = None
             should_schedule = False
+            clear_logs = True
         else:
             try:
-                changed, socket, should_schedule, new_registration = (
+                changed, socket, should_schedule, new_registration, clear_logs = (
                     _apply_registration_locked(user_id, info))
             except Exception as exc:
                 logger.warning("Stored registration validation failed for %s: %s",
                                user_id, type(exc).__name__)
-                return False, None
+                return False, None, False
     if should_schedule and new_registration is not None:
         if user_registrations.get(user_id) is new_registration:
             _schedule_checkout_attach(new_registration)
+    return changed, socket, clear_logs
+
+
+async def _sync_registration_from_store(user_id: str):
+    """Apply authoritative shared-store state for one ID; returns (changed, socket)."""
+    changed, socket, _clear_logs = await _sync_registration_from_store_detailed(user_id)
     return changed, socket
 
 
@@ -710,9 +1190,10 @@ async def _reconcile_registrations(*, attach_checkout: bool = True):
             return
         captured = []
         schedules = []
+        clear_local = []
         for uid, info in snapshot.items():
             try:
-                changed, socket, should_schedule, new_registration = (
+                changed, socket, should_schedule, new_registration, clear_logs = (
                     _apply_registration_locked(uid, info))
             except Exception as exc:
                 logger.warning("Stored registration validation failed for %s: %s",
@@ -720,6 +1201,8 @@ async def _reconcile_registrations(*, attach_checkout: bool = True):
                 continue
             if socket is not None:
                 captured.append((uid, socket))
+            if clear_logs:
+                clear_local.append(uid)
             if should_schedule and attach_checkout and new_registration is not None:
                 schedules.append(new_registration)
         for uid in list(user_registrations.keys()):
@@ -727,6 +1210,7 @@ async def _reconcile_registrations(*, attach_checkout: bool = True):
                 _changed, socket = _remove_local_registration_locked(uid)
                 if socket is not None:
                     captured.append((uid, socket))
+                clear_local.append(uid)
         if attach_checkout:
             for uid, registration in list(user_registrations.items()):
                 if uid in snapshot and uid not in user_repos:
@@ -738,6 +1222,8 @@ async def _reconcile_registrations(*, attach_checkout: bool = True):
         await asyncio.gather(
             *(_close_service_socket(socket) for _uid, socket in captured),
             return_exceptions=True)
+    for uid in dict.fromkeys(clear_local):
+        manager.clear_local_service_logs(uid)
     if attach_checkout:
         for registration in schedules:
             if user_registrations.get(registration.user_id) is registration:
@@ -1901,10 +2387,34 @@ async def _apply_remote_event(kind: str, payload) -> None:
                 or not re.fullmatch(r'[\w-][\w.-]*', user_id)):
             logger.warning("Distributed registration event ignored: invalid payload")
             return
-        _changed, socket = await _sync_registration_from_store(user_id)
+        _changed, socket, clear_logs = await _sync_registration_from_store_detailed(user_id)
         if socket is not None:
             manager.disconnect(user_id, socket)
             await _close_service_socket(socket)
+        if clear_logs:
+            manager.clear_local_service_logs(user_id)
+    elif kind == LIVE_CLOSE_EVENT_KIND:
+        user_id = payload.get("user_id")
+        connection_id = payload.get("connection_id")
+        if (not isinstance(user_id, str) or not valid_service_id(user_id)
+                or len(user_id) > 128
+                or not isinstance(connection_id, str)
+                or not 1 <= len(connection_id) <= 64):
+            logger.warning("Distributed live close event ignored: invalid payload")
+            return
+        connection = manager.active_connections.get(user_id)
+        websocket = manager.websockets.get(user_id)
+        if (connection is not None and websocket is not None
+                and connection.connection_id == connection_id):
+            manager.disconnect(user_id, websocket)
+            await _close_log_websocket(websocket, 1000)
+    elif kind == CLEAR_LOGS_EVENT_KIND:
+        user_id = payload.get("user_id")
+        if (not isinstance(user_id, str) or not valid_service_id(user_id)
+                or len(user_id) > 128):
+            logger.warning("Distributed clear logs event ignored: invalid payload")
+            return
+        manager.clear_local_service_logs(user_id)
     else:
         logger.warning("Unknown distributed event ignored: %s", truncate_text(kind, 64))
 
@@ -2042,8 +2552,24 @@ async def lifespan(app: FastAPI):
             and redis_service.redis is not None):
         raise RuntimeError("Multi-worker startup requires authenticated Redis")
     event_task = None
+    live_heartbeat_task = None
     if redis_service is not None and redis_service._initialized and redis_service.redis is not None:
         event_task = asyncio.create_task(_event_subscriber())
+
+        async def _live_heartbeat_loop():
+            while True:
+                await asyncio.sleep(LIVE_CONNECTION_HEARTBEAT_SECONDS)
+                redis = _active_redis()
+                if redis is None:
+                    continue
+                try:
+                    await manager.renew_live_claims(redis)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning("Live heartbeat failed: %s", type(exc).__name__)
+
+        live_heartbeat_task = asyncio.create_task(_live_heartbeat_loop())
 
     # Load persisted registrations and re-attach repos (snapshot for concurrent events).
     _load_registrations()
@@ -2138,6 +2664,27 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        shutdown_redis = _active_redis()
+        try:
+            await manager.flush_all_service_log_writes()
+        except Exception as exc:
+            logger.warning("Service log shutdown flush failed: %s",
+                           type(exc).__name__)
+        if shutdown_redis is not None:
+            try:
+                await manager.drain_pending_claim_releases(shutdown_redis)
+            except Exception as exc:
+                logger.warning("Live claim shutdown drain failed: %s",
+                               type(exc).__name__)
+        if live_heartbeat_task is not None:
+            live_heartbeat_task.cancel()
+            await asyncio.gather(live_heartbeat_task, return_exceptions=True)
+        if shutdown_redis is not None:
+            try:
+                await manager.release_live_claims(shutdown_redis)
+            except Exception as exc:
+                logger.warning("Live claim shutdown release failed: %s",
+                               type(exc).__name__)
         tasks = {flush_task, log_broadcast_task, *manager.tasks,
                  *list(_checkout_attachment_tasks.values()),
                  *list(_checkout_holder_tasks)}
@@ -2155,6 +2702,13 @@ async def lifespan(app: FastAPI):
         manager.tasks.clear()
         manager.active_connections.clear()
         manager.websockets.clear()
+        manager.live_claims.clear()
+        manager.live_claim_releases.clear()
+        manager.live_release_tasks.clear()
+        manager._log_write_tails.clear()
+        manager._log_generations.clear()
+        manager._log_sequences.clear()
+        manager._log_write_failed.clear()
         manager.dashboard_sockets.clear()
         manager.dashboard_users.clear()
         manager.dashboard_tokens.clear()
@@ -2762,9 +3316,16 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
                 pass
         if manager.websockets.get(user_id) is not websocket:
             return
-        logger.info(f"✓ WebSocket connected: user={truncate_text(user_id, 128)}, conn={connection_id[:8]}")
     else:
-        await manager.connect(websocket, user_id)
+        previous, connection_id = await manager.connect(websocket, user_id)
+    if manager.websockets.get(user_id) is not websocket:
+        return
+    if not await manager.claim_live_socket(websocket, user_id, connection_id):
+        return
+    if manager.websockets.get(user_id) is not websocket:
+        return
+    if PROFILE == "production":
+        logger.info(f"✓ WebSocket connected: user={truncate_text(user_id, 128)}, conn={connection_id[:8]}")
 
     # Broadcast connection event to dashboard watchers
     manager.schedule(manager.broadcast_dashboard({
@@ -2988,6 +3549,7 @@ async def register_user(registration: UserRegistration, request: Request, backgr
     if old_socket is not None:
         manager.disconnect(user_id, old_socket)
         await _close_service_socket(old_socket)
+    await manager.clear_service_logs(user_id, publish=True, best_effort=True)
     _publish_registration_event('upsert', user_id)
     
     # Trusted-local creates a viewer account so the user appears in the logs filter.
@@ -3051,7 +3613,7 @@ async def get_user(user_id: str):
         "repo_url": reg.repo_url,
         "base_branch": reg.base_branch,
         "registered_at": reg.created_at.isoformat(),
-        "connected": user_id in manager.active_connections,
+        "connected": await manager.is_connected(user_id),
     }
 
 
@@ -3110,6 +3672,7 @@ async def unregister_user(user_id: str):
     if revoked_hashes:
         await manager.close_service_for_token_hashes(revoked_hashes)
         _publish_revoked(revoked_hashes)
+    await manager.clear_service_logs(user_id, publish=True, best_effort=True)
     _publish_registration_event('delete', user_id)
         
     logger.info(f"✓ User unregistered: {user_id}")
@@ -3503,11 +4066,13 @@ async def get_all_logs(request: Request, limit: int = 200):
     caller = _get_user(request)
     visible = _visible_user_ids(caller) if PROFILE == "production" else None
     all_logs = []
-    for uid, logs in manager.log_buffers.items():
+    candidate_uids = set(manager.log_buffers) | set(user_registrations)
+    for uid in sorted(candidate_uids):
         if visible is not None and caller is not None and caller.role != "admin" and uid not in visible:
             continue
         if visible is not None and caller is None:
             continue
+        logs = await manager.get_service_logs(uid)
         for log in logs[-limit:]:
             d = log.model_dump(mode="json")
             d["user_id"] = uid
@@ -3519,11 +4084,13 @@ async def get_all_logs(request: Request, limit: int = 200):
 @app.get("/api/v1/logs/{user_id}")
 async def get_logs(user_id: str, limit: int = 100):
     """Get recent logs for a user."""
-    logs = manager.log_buffers.get(user_id, [])
+    logs = await manager.get_service_logs(user_id)
     return {
         "user_id": user_id,
         "total_logs": len(logs),
-        "has_errors": manager._has_errors.get(user_id, False),
+        "has_errors": any(
+            log.level.upper() in ("ERROR", "FATAL", "CRITICAL")
+            for log in logs),
         "logs": [log.model_dump() for log in logs[-limit:]],
     }
 
@@ -3531,7 +4098,14 @@ async def get_logs(user_id: str, limit: int = 100):
 @app.delete("/api/v1/logs/{user_id}")
 async def clear_user_logs(user_id: str):
     """Manually clear cached logs for a user (including error logs)."""
-    manager.flush_logs(user_id, force=True)
+    try:
+        cleared = await manager.clear_service_logs(
+            user_id, publish=True, best_effort=False)
+    except Exception as exc:
+        logger.warning("Service log clear failed: %s", type(exc).__name__)
+        cleared = False
+    if not cleared:
+        raise HTTPException(status_code=503, detail="Log store unavailable")
     return {"status": "cleared", "user_id": user_id}
 
 
@@ -5407,12 +5981,13 @@ async def health_check():
 @app.get("/api/v1/status")
 async def system_status(request: Request):
     """Get system status and statistics (production viewers see visible counts)."""
+    snapshot = await manager.connection_snapshot()
     if PROFILE == "production" and not _is_admin_caller(_get_user(request)):
         visible = _visible_user_ids(_get_user(request))
         return {
             "status": "running",
             "timestamp": datetime.now(timezone.utc).isoformat(),
-            "active_connections": sum(1 for uid in manager.active_connections if uid in visible),
+            "active_connections": sum(1 for uid in snapshot if uid in visible),
             "registered_users": len(visible),
             "repositories_synced": sum(1 for uid in user_repos if uid in visible),
             "ai_provider": config.ai.provider,
@@ -5420,7 +5995,7 @@ async def system_status(request: Request):
     return {
         "status": "running",
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "active_connections": len(manager.active_connections),
+        "active_connections": len(snapshot),
         "registered_users": len(user_registrations),
         "repositories_synced": len(user_repos),
         "ai_provider": config.ai.provider,
@@ -5779,15 +6354,16 @@ async def get_connections(request: Request):
                     visible_uids.add(uid)
 
     store = get_report_store()
+    live_connections = await manager.connection_snapshot()
     services = []
     for uid in sorted(visible_uids):
-        active_conn = manager.active_connections.get(uid)
+        active_conn = live_connections.get(uid)
         latest_report = store.get_latest_for_user(uid)
         total_reports = store.count_for_user(uid)
 
         is_connected = active_conn is not None
         if is_connected:
-            last_connected_at = active_conn.connected_at.isoformat()
+            last_connected_at = active_conn.get("connected_at")
         elif latest_report:
             last_connected_at = latest_report.created_at
         else:
@@ -5830,13 +6406,20 @@ async def dashboard_summary(request: Request):
             if (owner and owner == caller_username) or uid == caller_username:
                 visible_uids.add(uid)
 
-    total_logs = sum(len(logs) for uid, logs in manager.log_buffers.items() if is_admin or uid in visible_uids)
-    total_errors = sum(
-        sum(1 for log in logs if log.level.upper() in ("ERROR", "FATAL", "CRITICAL"))
-        for uid, logs in manager.log_buffers.items() if is_admin or uid in visible_uids
-    )
-    active_conns = len(manager.active_connections) if is_admin else sum(
-        1 for uid in manager.active_connections if uid in visible_uids
+    snapshot = await manager.connection_snapshot()
+    log_uids = set(manager.log_buffers) | set(user_registrations) | set(snapshot)
+    if not is_admin:
+        log_uids = {uid for uid in log_uids if uid in visible_uids}
+    total_logs = 0
+    total_errors = 0
+    for uid in log_uids:
+        logs = await manager.get_service_logs(uid)
+        total_logs += len(logs)
+        total_errors += sum(
+            1 for log in logs
+            if log.level.upper() in ("ERROR", "FATAL", "CRITICAL"))
+    active_conns = len(snapshot) if is_admin else sum(
+        1 for uid in snapshot if uid in visible_uids
     )
     reg_count = len(user_registrations) if is_admin else len(visible_uids)
     repos_synced = len(user_repos) if is_admin else sum(1 for uid in user_repos if uid in visible_uids)

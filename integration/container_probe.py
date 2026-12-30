@@ -117,7 +117,7 @@ def error_entry():
 
 def send_log(cache, entry):
     def buffered():
-        latest = json.loads(cache.lindex(f'logs:{USER}:', 0) or '{}')
+        latest = json.loads(cache.lindex(f'autocure:logs:{USER}', -1) or '{}')
         return latest.get('message') == entry['message'] and latest.get('level') == entry['level']
 
     with connect(WS, proxy=None, open_timeout=5, close_timeout=2) as ws:
@@ -130,6 +130,7 @@ def send_log(cache, entry):
             assert event['payload']['email_sent'] is False, 'Unexpected mail delivery'
             rid = event['payload']['report_id']
         wait_for(buffered, 'WebSocket log missing from Redis')
+        assert not cache.exists(f'logs:{USER}:'), 'Legacy log buffer was written'
         return rid
 
 
@@ -183,7 +184,10 @@ def run(mode, http, cache):
     assert status['ai_provider'] == 'mock', 'Application must use mock AI'
     seed = mode == 'seed'
     if seed:
-        assert not STATE.exists() and not cache.exists(SENTINEL, f'logs:{USER}:'), 'Stale seed state'
+        assert not STATE.exists() and not cache.exists(
+            SENTINEL, f'logs:{USER}:', f'autocure:logs:{USER}',
+            f'autocure:live:connection:{USER}'), 'Stale seed state'
+        assert not cache.keys('autocure:live:connection:*'), 'Stale live connection state'
         register(http)
     path, head = checkout(http)
     marker = path / 'checkout-marker.txt'

@@ -4,6 +4,10 @@ Status: revised for independent spec review. Baseline H4 commit
 `9b2e1bf85b92abb7da7b04335b1582a95d42d165` (tree
 `cfc52a938eac58e282783bcb884e3fe8f4ce09a9`).
 
+Status: historical H5 contract; H11 supersedes the per-worker live service
+socket and log-buffer limits noted below with Redis leases/durable lists while
+preserving the session/event/lock and single-worker fallback contracts.
+
 Scope: persist auth sessions in the auth DB for restart/multi-worker sharing;
 add idempotent bootstrap scoped session revocation; add Redis event bridge for
 dashboard/log/service/revocation events; add distributed publication lock with
@@ -16,7 +20,9 @@ routes require the accepting worker to have the registration (use sticky routing
 or restart all workers after registration changes); repo checkouts are
 per-worker/local (do not point multiple workers at one checkout for writes);
 periodic pull runs per worker unless one worker/disabled; active status is
-per-worker. No cross-worker registration sync is added.
+per-worker. No cross-worker registration sync is added. (H11 later supersedes
+the live service socket/log-buffer per-worker limits with Redis leases/durable
+lists; H7 later supersedes registration synchronization limits.)
 
 ## 1. Persistent sessions and bootstrap
 

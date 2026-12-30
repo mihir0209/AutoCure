@@ -97,3 +97,38 @@ async def clear_log_buffer(user_id: str) -> None:
         await _redis().clear_log_buffer(user_id, "")
     except Exception:
         pass
+
+
+async def append_service_log(user_id: str, log_entry: dict) -> bool:
+    """Append a full bounded log entry to the durable Redis list."""
+    if not _available():
+        return False
+    try:
+        await _redis().append_service_log(user_id, log_entry)
+        return True
+    except Exception as exc:
+        logger.debug("Service log append failed: %s", type(exc).__name__)
+        return False
+
+
+async def get_service_logs(user_id: str, limit: Optional[int] = None):
+    """Return durable logs (list), or None when Redis is unavailable/errors."""
+    if not _available():
+        return None
+    try:
+        return await _redis().get_service_logs(user_id, limit=limit)
+    except Exception as exc:
+        logger.debug("Service log read failed: %s", type(exc).__name__)
+        return None
+
+
+async def clear_service_logs(user_id: str) -> bool:
+    """Clear durable logs; True when Redis delete succeeded (including 0 keys)."""
+    if not _available():
+        return False
+    try:
+        await _redis().clear_service_logs(user_id)
+        return True
+    except Exception as exc:
+        logger.debug("Service log clear failed: %s", type(exc).__name__)
+        return False

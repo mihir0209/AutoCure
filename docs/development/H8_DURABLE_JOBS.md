@@ -1,7 +1,9 @@
 # H8 durable non-publication jobs
 
 Status: READY after independent spec review. Baseline H7 commit
-`9ee1deda1429eec4c30611e78e25a465f7c21074`.
+`9ee1deda1429eec4c30611e78e25a465f7c21074`. H11 later supersedes the
+durable live service socket/log-buffer non-goal with Redis leases/durable
+lists; H8 job contracts below are unchanged.
 
 Scope: reuse the H6 SQLite/PostgreSQL `jobs` outbox, leases, heartbeat,
 recovery worker and result/progress contract for non-publication work:

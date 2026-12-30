@@ -27,10 +27,11 @@ sessions, scoped bootstrap revocation, the Redis event bridge, distributed
 publication lock and explicit multi-worker guards. The completed trusted-local
 roadmap is in [ROADMAP](ROADMAP.md). These phases are bounded security
 checkpoints, not production-readiness claims; H8 extends durable recovery to
-non-publication jobs while live sockets/log buffers remain per-worker and
-publication Git work is not serialized by the checkout lock; Redis cluster
-support and hosted validation remain out of scope, and nothing in this branch
-is published remotely.
+non-publication jobs; H11 later adds Redis live service-socket leases/status
+and durable log buffers while dashboard sockets/local fallback remain
+per-worker, and publication Git work is not serialized by the checkout lock;
+Redis cluster support and hosted validation remain out of scope, and nothing
+in this branch is published remotely.
 
 ## Why this smaller first slice
 
@@ -74,8 +75,9 @@ Deferred to later separately reviewed phases:
   reusing the H6 outbox/worker with deterministic report IDs, strict payloads,
   bounded deferrals, scoped claims and privacy-safe errors — [H8_DURABLE_JOBS](H8_DURABLE_JOBS.md).
   Explicit non-goals: no change to H6 publication semantics or H7 sync
-  guarantees, no guaranteed email/dashboard/WS delivery, no durable live
-  sockets/log buffers, no Redis cluster, hosted CI or live provider validation.
+  guarantees, no guaranteed email/dashboard/WS delivery, H11 adds durable live
+  service sockets/log buffers via Redis while dashboard sockets remain local;
+  no Redis cluster, hosted CI or live provider validation.
 
 ## Alternatives considered for H1
 
@@ -134,9 +136,11 @@ Deferred to later separately reviewed phases:
   added by H6/H8.
 - **H7 distributed registration/checkout limits:** token-store `registration`
   events carry no secrets and workers apply authoritative shared-store state;
-  multi-worker reconciliation runs every 10 seconds, while live service/
-  dashboard sockets, active connection status and in-memory log buffers remain
-  per-worker (H5 bridges events). Checkout clone/inspect/pull maintenance uses
+  multi-worker reconciliation runs every 10 seconds; H11 adds Redis global live
+  service-socket leases, aggregated connection status and durable Redis log
+  buffers while dashboard sockets, live notification tasks and single-worker/
+  no-Redis fallbacks remain local; H5 bridges events. Checkout clone/inspect/
+  pull maintenance uses
   a 300-second Redis lock with 100-second renewal and local poisoning/tombstone
   on holder cancellation; busy/deferred waits do not consume failure attempts,
   real attach failures stop after 3 attempts with 5/30/120s backoff until
@@ -161,8 +165,13 @@ Deferred to later separately reviewed phases:
   POST+CSRF-form logout (see [H9_SECURITY_RESIDUALS](H9_SECURITY_RESIDUALS.md)).
   H10 adds admin-only hash-only `acs_` service tokens, serialized auth-store
   transactions, token-kind socket isolation and Python/Node Bearer support (see
-  [H10_SERVICE_TOKENS](H10_SERVICE_TOKENS.md)). No hosted CI, live provider or
-  deployment validation is added by H8/H9/H10.
+  [H10_SERVICE_TOKENS](H10_SERVICE_TOKENS.md)). H11 adds Redis live
+  service-socket leases (60s TTL/20s heartbeat, replacement close events,
+  multi-worker fail-closed 1011, single-worker unclaimed snapshot merge),
+  durable full-entry log lists (`autocure:logs:<id>`, last 2000, no TTL,
+  serialized writes/clears, authoritative-route clearing) and real-Redis
+  integration checks; dashboard sockets/local fallback remain local. No hosted
+  CI, live provider or deployment validation is added by H8/H9/H10/H11.
 - Password hashing upgrades only on successful login or `change_password`;
   inactive legacy rows stay legacy until used or explicitly changed. No password
   minimum/weak-list policy change is included in H1 (H2 scope).

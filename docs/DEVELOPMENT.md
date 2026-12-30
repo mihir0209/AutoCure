@@ -22,7 +22,11 @@ admin-only hash-only `acs_` service-token provisioning/rotation/revocation,
 serialized SQLite/PostgreSQL token transactions, production service-token
 WebSocket auth/revocation and Python/Node client Bearer support; focused
 coverage lives in `tests/test_h10_service_tokens.py`, `tests/test_websocket_client.py`
-and the PostgreSQL fake tests in `tests/test_distributed_operations.py`.
+and the PostgreSQL fake tests in `tests/test_distributed_operations.py`. H11
+adds cross-worker Redis live service-socket leases, replacement close events,
+aggregated connection/log APIs and durable Redis service log buffers with
+ordered writes/clears; focused coverage lives in `tests/test_h11_live_state.py`
+plus real-Redis checks in `integration/redis_checks.py`.
 
 ## Full application lane
 

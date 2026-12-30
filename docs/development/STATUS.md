@@ -46,5 +46,13 @@ verification artifacts are
 [healing](../../test-results/verification/20261230T003900.725923Z-442c6c62b73e46379c74dc0757b3ec4d/verification.json)
 (165 passed, 1 skipped), and
 [all 10 integration lanes](../../test-results/integration/20261230T005146Z-fe29a6fe61484364a52eaf8e1fbeab35/integration.json).
-Live service sockets/log buffers remain per-worker local limits; no hosted CI
-or hosted publication is authorized or claimed.
+H11 adds cross-worker Redis live service-socket leases (claim/renew/guarded
+restore, replacement close events, heartbeat/graceful shutdown), durable
+full-entry service log lists with ordered clears and sticky failure fallback,
+and aggregated Redis connection snapshots; its verification artifacts are
+[full](../../test-results/verification/20261230T052045.606177Z-f879ae80392c4c8c8e1cfe4154454a8a/verification.json)
+(1421 passed, 4 skipped, 9 warnings; Node 4 passed),
+[healing](../../test-results/verification/20261230T053218.528063Z-20df85e43bae4cb8bd9beed75f9b3f89/verification.json)
+(165 passed, 1 skipped), and
+[all 10 integration lanes](../../test-results/integration/20261230T054207Z-771dffd45f7340e09eac3498726d9080/integration.json).
+No hosted CI or hosted publication is authorized or claimed.

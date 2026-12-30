@@ -31,8 +31,11 @@ same-host Origin when present, and token-hash socket binding/revocation; logout
 is a CSRF-protected `POST /logout` form (GET returns 405). H10 adds scoped
 admin-provisioned `Authorization: Bearer acs_...` service tokens with hash-only
 SQLite/PostgreSQL storage and token-kind socket isolation (token sockets survive
-human logout/login rotation, close on token/service/user deletion). Trusted-local
-remains permissive.
+human logout/login rotation, close on token/service/user deletion). H11 adds
+Redis-backed global live service-socket leases (replacement close events,
+aggregated connection snapshots) and durable Redis log buffers when Redis is
+active; single-worker/no-Redis local fallback remains. Trusted-local remains
+permissive.
 
 ## 1. Pure access-control helpers
 
@@ -328,6 +331,10 @@ ownership; H10 service tokens bind `ServiceToken` records to an active account,
 must match the URL service ID and registration, and revalidate after `accept()`
 before synchronous map/metadata registration; all failures reject with 1008
 before accept. See `H9_SECURITY_RESIDUALS.md` and `H10_SERVICE_TOKENS.md`.
+H11 live-state semantics use Redis leases (`autocure:live:connection:*`) and
+durable Redis log lists (`autocure:logs:*`) when Redis is active, with local
+fallback; production visibility scoping for `/logs`/`/connections`/summary/
+status is unchanged and now reads aggregated durable state.
 
 Pages/templates/frontend:
 

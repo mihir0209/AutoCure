@@ -1,6 +1,8 @@
 # H7 cross-worker registration and checkout synchronization
 
-Status: READY after independent spec review. Baseline H6 commit
+Status: READY after independent spec review; H11 later supersedes the
+per-worker live service socket/log-buffer non-goal with Redis leases/durable
+lists while preserving H7 registration/checkout contracts. Baseline H6 commit
 `a689b8e25fb5b662c370ae1103b75bf9940ba4a1` (tree
 `8514921f276c55d822ee4baa2c6b21c654310764`).
 
@@ -20,7 +22,8 @@ is separate); no change to publication outbox semantics; no guaranteed
 delivery for dashboard/log/service-message events; no cross-worker ownership
 of live service WebSocket connections, open dashboard sockets or in-memory log
 buffers (H5 continues mirroring log, dashboard and service-message events, and
-connection/log-buffer state remains per-worker); no cross-worker checkout file
+connection/log-buffer state remains per-worker; H11 later supersedes that live
+socket/log-buffer limit with Redis leases/durable lists); no cross-worker checkout file
 deletion; no Redis cluster; no hosted CI, live provider credentials or
 deployment changes. Checkout maintenance locking explicitly does not serialize
 H6 publication Git operations (`publish_fixes`); see section 3.
@@ -565,7 +568,8 @@ require restart/sticky routing or are strictly worker-local; document
 registration event + authoritative DB read + 10-second multi-worker
 reconciliation, conflict-safe create/delete, checkout maintenance lock/
 coalescing/bounded retries/pruning, publication non-serialization residual,
-retained per-worker live connection/log/dashboard/notification caveats, and H7
+retained per-worker live connection/log/dashboard/notification caveats (the
+live connection/log-buffer limits are later superseded by H11), and H7
 non-goals. New spec file in allowlist.
 
 Files allowed: `src/main.py`, `src/database/token_store.py`,

@@ -37,11 +37,14 @@ Reviews are read-only; the lead records and resolves findings.
 - SQLite and PostgreSQL remain supported. H5/H6 make auth sessions, publication
   locks/jobs and publication recovery durable/multi-worker-aware; H7 converges
   registrations, owners and checkouts across workers; H8 extends durable
-  outbox/recovery to analysis, review, clone/sync and periodic-pull jobs while
-  live sockets/status and log buffers remain process-local snapshots; H9 secures
+  outbox/recovery to analysis, review, clone/sync and periodic-pull jobs; H11
+  adds Redis global live service-socket leases and durable log buffers with
+  aggregated connection/log APIs when Redis is active (dashboard sockets/local
+  fallback remain local); H9 secures
   production service-ingestion sockets with session/ownership/Origin checks and
   token-hash revocation, and requires a CSRF-protected POST logout; H10 adds
-  admin-only hash-only `acs_` service tokens and Python/Node Bearer support (see
+  admin-only hash-only `acs_` service tokens and Python/Node Bearer support; H11
+  adds Redis live service-socket leases and durable service log buffers (see
   architecture/operations limits).
 - Experimental healers remain explicit imports; cascading previews stay read-only.
 

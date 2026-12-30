@@ -12,18 +12,19 @@ provisioning and dashboard WebSockets, CSRF double-submit protection, explicit
 CORS origins, Secure host-only cookies, encrypted token storage, bounded
 requests/uploads/ZIPs/logs/WebSockets, fail-closed rate limiting, persistent
 DB-backed auth sessions, the Redis event bridge and distributed publication
-lock. H5 adds explicit multi-worker guards and per-worker limits; H6 adds a
+lock. H5 adds explicit multi-worker guards and initial per-worker limits; H6 adds a
 durable publication outbox with crash recovery and replay-idempotent Git
 publishing; H7 synchronizes persisted registrations/owners/checkouts; H8 reuses
 the durable outbox for automatic/manual analysis, branch/PR/commit reviews,
 explicit clone/sync and periodic pulls with deterministic report IDs and
 privacy-safe payload/logging; H9 secures production log
 WebSocket auth and POST logout; H10 adds admin-only, hash-only service
-ingestion tokens and client Bearer support. There is still no hosted
-production-readiness claim, Redis cluster support, durable live sockets/log
-buffers, or guaranteed notification delivery. Treat backups, logs, reports,
-error payloads and source as private. Keep access to their directories
-restricted to the operator.
+ingestion tokens and client Bearer support; H11 adds Redis live service-socket
+leases, aggregated connection status and durable log buffers across workers.
+There is still no hosted production-readiness claim, Redis cluster support,
+durable dashboard sockets/notification tasks, or guaranteed notification
+delivery. Treat backups, logs, reports, error payloads and source as private.
+Keep access to their directories restricted to the operator.
 
 ## Production access-control operations (H2b)
 
@@ -68,6 +69,28 @@ restricted to the operator.
   `token`/`AUTOCURE_SERVICE_TOKEN`. Multi-worker registration-provisioning
   races are bounded by post-rotation re-checks and cleanup on next create/delete
   (see H10 spec).
+- H11 multi-worker live state: in Redis-enabled deployments, service WebSocket
+  connections claim a global per-service Redis lease (`autocure:live:connection:<service_id>`,
+  TTL 60s, heartbeat 20s, `{connection_id, worker, user_id, connected_at}` only);
+  a new connection publishes a hash-free `close_service_connection` event so
+  the previous owner closes its socket with code 1000, and `workers > 1` fails
+  closed with 1011 when Redis/claim is unavailable (single-worker Redis errors
+  log and continue local with unclaimed sockets still shown in snapshots).
+  `/api/v1/connections`, `/dashboard/summary`, `/status` and `/user/{id}` read
+  the aggregate Redis snapshot (falling back local on Redis errors). Log
+  ingress persists full bounded entries to the Redis list
+  `autocure:logs:<service_id>` (oldest->newest, last 2000, no TTL, AOF-backed
+  in Compose); reads/clear serialize per-service appends and clear boundaries
+  preserve concurrent new logs. Explicit `DELETE /api/v1/logs/{id}` clears
+  Redis+local and returns 503 `"Log store unavailable"` on active-Redis delete
+  failure; registration create/delete routes clear durable logs (remote sync
+  and reconciliation clear local mirrors only so delayed events cannot wipe
+  active logs). Sticky write-failure markers fall back to local logs until a
+  successful clear; periodic auto-flush is disabled while Redis is active.
+  Dashboard sockets, notification tasks and single-worker/no-Redis fallback
+  remain local. H11 assumes Redis AOF/persistence as configured in Compose;
+  explicit clear or registration lifecycle is the retention mechanism for
+  durable service logs (no TTL).
 
 ## H4 limits, webhooks and container operations
 
@@ -124,15 +147,22 @@ restricted to the operator.
   return 503 `Publication lock unavailable`, and single-worker Redis lock errors
   log a bounded warning and use only the local claim. Delete/apply revalidate
   under the lock and release on failure/cancellation.
-- Remaining per-worker live limits (H7 synchronizes persisted registrations,
-  owners and checkouts): active service connections/status and in-memory log
-  buffers remain process-local. Periodic pulls (when `GIT_PULL_INTERVAL>0`)
-  enqueue deduplicated durable `checkout_pull` jobs per interval bucket and the
-  job worker performs them; they no longer pull directly from the loop.
-  Dashboard/list publishing flags consult local state, durable active
-  publication jobs and the Redis lock. Publication and non-publication H8 jobs
-  are durable (see H6/H8 below); live notifications and local buffers remain
-  best-effort/process-local. There is no Redis cluster support.
+- Live state since H11 (when authenticated Redis is connected): live service
+  sockets claim global Redis leases (`autocure:live:connection:<service_id>`,
+  TTL 60 seconds, 20-second heartbeat); replacement publishes
+  `close_service_connection` so old owners close code 1000, multi-worker claim
+  failures close 1011, and single-worker Redis errors log and use local
+  unclaimed sockets visible in snapshots. Durable service logs use
+  `autocure:logs:<service_id>` full-entry lists (last 2000, no TTL, AOF-backed
+  Compose) with serialized writes/clears; explicit clear/lifecycle removes them,
+  and active-Redis explicit clear failure returns 503. Dashboard sockets, live
+  notifications and single-worker/no-Redis local fallback remain process-local
+  best-effort. Periodic pulls (when `GIT_PULL_INTERVAL>0`) enqueue deduplicated
+  durable `checkout_pull` jobs per interval bucket and the job worker performs
+  them; they no longer pull directly from the loop. Dashboard/list publishing
+  flags consult local state, durable active publication jobs and the Redis lock.
+  Publication and non-publication H8 jobs are durable; there is no Redis cluster
+  support.
 
 ## H7 cross-worker registration and checkout synchronization operations
 
@@ -181,8 +211,9 @@ restricted to the operator.
   checkout mapping (eventually ready on workers after attachment); deleting a
   registration closes local service sockets/clears logs but leaves checkout
   files on disk. In-flight analysis/review/checkout jobs check registration
-  identity and stop; live connection/log buffers remain per-worker and are
-  bridged by H5 events when Redis is healthy.
+  identity and stop; H11 live sockets/logs use Redis leases/durable lists (local
+  mirrors are bridged/cleared via events) when Redis is healthy, with local
+  fallback otherwise.
 
 ## H8 durable non-publication job operations
 
@@ -380,10 +411,11 @@ restricted to the operator.
 | A service is detached after restart | Compare the saved registration and base branch to the actual checkout and original remote. Preserve local edits. Never point an old proposal at a replacement repository. |
 
 `auth_sessions` rows, publication/non-publication outbox jobs and persisted
-registrations/owners survive restart/workers, and H7 converges local
-registrations/owners/checkouts across workers; service connections, log
-buffers, live notification tasks and active status remain per-worker local
-state, while pending H8 jobs recover through durable job rows. Publication
+registrations/owners survive restart/workers, H7 converges local
+registrations/owners/checkouts across workers, and H11 converges live service
+sockets/log buffers through Redis leases/durable lists when Redis is active
+(dashboard sockets, live notification tasks and local fallbacks remain
+per-worker). Pending H8 jobs recover through durable job rows. Publication
 reservations use the Redis lock across workers when available plus durable job
 rows (single-worker falls back to local claim on Redis errors; multi-worker
 returns 503 on lock errors or defers recovery). Reconnect clients and verify
@@ -414,7 +446,10 @@ permissive API access and token encryption is H3. Login still has a higher
 PBKDF2 CPU cost (600,000 iterations); H4 login throttling bounds attempts per
 client IP. H5 adds the Redis event bridge and publication lock; multi-worker
 requirements and per-worker limits are documented above. H6 adds durable
-publication jobs and replay recovery; rolling back H6 code ignores `jobs.db`
+publication jobs and replay recovery; H11 adds Redis live-socket leases and
+durable service log buffers. Rolling back H11 code ignores
+`autocure:live:connection:*` leases (TTL expiry) and `autocure:logs:*` durable
+lists; clear them manually if needed. Rolling back H6 code ignores `jobs.db`
 rows (queued/retrying publications are not resumed by old code; inspect reports
 and remote branches before reconciling/retrying manually) while leaving reports,
 tokens and other stores intact.

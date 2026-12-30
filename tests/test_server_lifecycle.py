@@ -148,6 +148,8 @@ def test_malformed_frames_replacement_replication_and_failed_analysis(offline_se
         assert 'frames' not in main.manager.websockets
         github.publish_fixes.assert_not_awaited()
     assert not main.manager.tasks and not main.manager.log_buffers and not main.manager.active_connections
+    assert not main.manager.live_claims and not main.manager.live_claim_releases
+    assert not main.manager._log_write_tails and not main.manager._log_write_failed
 
 
 def test_manual_analysis_filters_replays_and_noise_before_limiting(offline_server):

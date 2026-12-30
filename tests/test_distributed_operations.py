@@ -849,6 +849,9 @@ async def test_event_bridge_bounds_remote_apply_and_token_hash_revocation(monkey
     manager = main.ConnectionManager()
     ws_dashboard = FakeWebSocket()
     manager.dashboard_sockets.append(ws_dashboard)
+    from utils import cache
+    cache_append = AsyncMock(return_value=True)
+    monkeypatch.setattr(cache, 'append_service_log', cache_append)
     manager._redis_buffer = AsyncMock()
 
     await manager.broadcast_dashboard({'type': 'log', 'text': 'hello'})
@@ -877,10 +880,14 @@ async def test_event_bridge_bounds_remote_apply_and_token_hash_revocation(monkey
 
     # Local ingress log publishes exact sanitized payload; remote apply is local-only.
     monkeypatch.setattr(main.config, 'max_log_message_bytes', 8192)
+    monkeypatch.setattr(main.config, 'max_ws_message_bytes', 8192)
     entry = LogEntry(level='ERROR', user_id='u', message='boom')
     manager.add_log('u', entry, publish=True)
     await asyncio.gather(*list(manager.tasks))
-    assert manager._redis_buffer.await_count == 1
+    assert cache_append.await_count == 1
+    assert cache_append.await_args.args[0] == 'u'
+    assert cache_append.await_args.args[1]['message'] == 'boom'
+    assert manager._redis_buffer.await_count == 0
     published = redis.published[-1][1]
     assert published['kind'] == 'log'
     assert set(published['payload']) == {'user_id', 'entry'}
@@ -893,7 +900,9 @@ async def test_event_bridge_bounds_remote_apply_and_token_hash_revocation(monkey
     remote_manager.dashboard_sockets.append(remote_ws)
     monkeypatch.setattr(main, 'manager', remote_manager)
     redis_before = list(redis.published)
+    cache_before = cache_append.await_count
     await main._apply_remote_event('log', {'user_id': 'remote', 'entry': stored})
+    assert cache_append.await_count == cache_before
     assert remote_manager._redis_buffer.await_count == 0
     assert remote_ws.sent == []
     assert remote_manager.log_buffers['remote'][-1].level == 'ERROR'
