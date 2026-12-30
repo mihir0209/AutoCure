@@ -157,8 +157,22 @@ def test_default_suite_and_every_atomic_transition(execution, monkeypatch):
 
 
 def test_environment_contamination_is_removed_without_leaking_secrets(execution, monkeypatch, capsys):
+    mixed_secret = 'mixed-bootstrap-secret-sentinel'
     inherited = {
         'AUTOCURE_DATA_ROOT': 'untrusted-data', 'DB_TYPE': 'postgres', 'AI_PROVIDER': 'real',
+        'AUTOCURE_PROFILE': 'production', 'AUTOCURE_BIND_NON_LOOPBACK': '1',
+        'AUTOCURE_TRUSTED_LOCAL_CONTAINER': '1', 'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME': 'bad',
+        'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD': 'bootstrap-secret-sentinel',
+        'aUtOcUrE_PrOfIlE': 'production', 'Autocure_Bind_Non_Loopback': '1',
+        'aUtOcUrE_TrUsTeD_LoCaL_CoNtAiNeR': '1',
+        'AUTOCURE_bootstrap_admin_username': 'bad', 'AuToCuRe_BoOtStRaP_AdMiN_PaSsWoRd': mixed_secret,
+        'CORS_ORIGINS': 'https://evil.example', 'cOrS_oRiGiNs': 'https://evil.example',
+        'AUTOCURE_COOKIE_SECURE': '0', 'aUtOcUrE_CoOkIe_SeCuRe': '0',
+        'AUTOCURE_TOKEN_KEY': 'token-key-sentinel', 'aUtOcUrE_ToKeN_KeY': 'token-key-sentinel',
+        'Autocure_Token_Key_Previous': 'prev-token-key-sentinel',
+        'AUTOCURE_MAX_REQUEST_BYTES': '999999999', 'aUtOcUrE_MaX_UpLoAd_ByTeS': '999999999',
+        'Autocure_Max_Zip_Entries': '1', 'aUtOcUrE_MaX_LoG_MeSsAgE_ByTeS': '1',
+        'AuToCuRe_WoRkErS': '8',
         'ENABLE_EMAIL_NOTIFICATIONS': 'true', 'GIT_PULL_INTERVAL': '25',
         'PYTHON_DOTENV_DISABLED': '0', 'PYTHONDONTWRITEBYTECODE': '0',
         'GITHUB_TOKEN': 'secret-token-sentinel', 'GITHUB_WEBHOOK_SECRET': 'secret-hook-sentinel',
@@ -186,7 +200,7 @@ def test_environment_contamination_is_removed_without_leaking_secrets(execution,
     assert env['AUTOCURE_DATA_ROOT'] != inherited['AUTOCURE_DATA_ROOT']
     assert not Path(env['AUTOCURE_DATA_ROOT']).exists()
     expected = {
-        'DB_TYPE': 'sqlite', 'AI_PROVIDER': 'mock', 'ENABLE_EMAIL_NOTIFICATIONS': 'false',
+        'AUTOCURE_PROFILE': 'trusted-local', 'DB_TYPE': 'sqlite', 'AI_PROVIDER': 'mock', 'ENABLE_EMAIL_NOTIFICATIONS': 'false',
         'GIT_PULL_INTERVAL': '0', 'PYTHON_DOTENV_DISABLED': '1', 'PYTHONDONTWRITEBYTECODE': '1',
         'GITHUB_TOKEN': '', 'GITHUB_WEBHOOK_SECRET': '', 'SERVER_HOST': '127.0.0.1',
         'SERVER_PORT': '9292', 'PYTEST_DISABLE_PLUGIN_AUTOLOAD': '1',
@@ -195,6 +209,27 @@ def test_environment_contamination_is_removed_without_leaking_secrets(execution,
         'NODE_OPTIONS': '', 'npm_config_node_options': '',
     }
     assert {key: env[key] for key in expected} == expected
+    assert not {key.upper() for key in env} & {
+        'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK',
+        'AUTOCURE_TRUSTED_LOCAL_CONTAINER', 'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
+        'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD', 'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
+        'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS',
+        'AUTOCURE_MAX_REQUEST_BYTES', 'AUTOCURE_MAX_UPLOAD_BYTES',
+        'AUTOCURE_MAX_ZIP_ENTRIES', 'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES',
+        'AUTOCURE_MAX_ZIP_FILE_BYTES', 'AUTOCURE_MAX_WS_MESSAGE_BYTES',
+        'AUTOCURE_MAX_LOG_MESSAGE_BYTES', 'AUTOCURE_WORKERS',
+    } - {'AUTOCURE_PROFILE'}
+    assert [key for key in env if key.upper() == 'AUTOCURE_PROFILE'] == ['AUTOCURE_PROFILE']
+    assert all(key.upper() not in {
+        'AUTOCURE_BIND_NON_LOOPBACK', 'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
+        'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME', 'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
+        'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
+        'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS',
+        'AUTOCURE_MAX_REQUEST_BYTES', 'AUTOCURE_MAX_UPLOAD_BYTES',
+        'AUTOCURE_MAX_ZIP_ENTRIES', 'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES',
+        'AUTOCURE_MAX_ZIP_FILE_BYTES', 'AUTOCURE_MAX_WS_MESSAGE_BYTES',
+        'AUTOCURE_MAX_LOG_MESSAGE_BYTES', 'AUTOCURE_WORKERS',
+    } for key in env)
     assert {key for key in env if key.upper().startswith('PYTEST_')} == {
         'PYTEST_DISABLE_PLUGIN_AUTOLOAD', 'PYTEST_ADDOPTS', 'PYTEST_PLUGINS',
     }
@@ -209,6 +244,7 @@ def test_environment_contamination_is_removed_without_leaking_secrets(execution,
     console = capsys.readouterr()
     evidence = path.read_text(encoding='utf-8') + console.out + console.err
     assert 'secret-token-sentinel' not in evidence and 'secret-hook-sentinel' not in evidence
+    assert mixed_secret not in evidence
     assert 'KEEP_THIS' not in evidence and 'environment' not in read_report(path)
 
 

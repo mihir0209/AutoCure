@@ -100,6 +100,7 @@ var rptPage = 0, RPT_LIMIT = 20;
 var reportsRequest = 0;
 var USER_ROLE = '{{ user.role }}';
 var USER_NAME = '{{ user.username }}';
+var PRODUCTION_UI = {{ 'true' if production_ui else 'false' }};
 
 var SEV_BADGE = {
   critical: 'badge-danger', high: 'badge-danger',
@@ -133,8 +134,8 @@ async function loadReports() {
     var params = new URLSearchParams({ limit: RPT_LIMIT, offset: rptPage * RPT_LIMIT });
     var user = document.getElementById('rptFilterUser').value.trim();
     var errType = document.getElementById('rptFilterError').value.trim();
-    // Viewers always filter by their own user
-    if (USER_ROLE !== 'admin') {
+    // Trusted-local viewers always filter by their own user; production relies on backend scoping
+    if (USER_ROLE !== 'admin' && !PRODUCTION_UI) {
       user = USER_NAME;
       document.getElementById('rptFilterUser').value = USER_NAME;
       document.getElementById('rptFilterUser').disabled = true;

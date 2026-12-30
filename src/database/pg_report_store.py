@@ -2,6 +2,7 @@
 PostgreSQL-backed ReportStore — same interface as report_store.ReportStore.
 """
 
+import re
 import uuid
 from contextlib import closing
 from datetime import datetime, timezone
@@ -21,6 +22,15 @@ REPORTS_DIR = Path(get_config().logs_path).parent / "reports"
 REPORTS_DIR.mkdir(parents=True, exist_ok=True)
 
 _TABLE = "store_reports"
+_REPORT_ID_RE = re.compile(r'^[0-9a-f]{12}$')
+
+
+def _validate_report_id(report_id: Optional[str]) -> str:
+    if report_id is None:
+        return uuid.uuid4().hex[:12]
+    if not isinstance(report_id, str) or not _REPORT_ID_RE.fullmatch(report_id):
+        raise ValueError('Invalid report ID')
+    return report_id
 
 
 @dataclass
@@ -139,8 +149,9 @@ class PgReportStore:
         proposals_count: int = 0,
         proposals_json: str = "",
         publication_target: str = "",
+        report_id: Optional[str] = None,
     ) -> str:
-        report_id = uuid.uuid4().hex[:12]
+        report_id = _validate_report_id(report_id)
         now = datetime.now(timezone.utc).isoformat()
         with self._conn() as conn:
             with conn.cursor() as cur:

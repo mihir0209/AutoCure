@@ -56,7 +56,7 @@ def test_registration_survives_restart_and_store_failures(offline_server):
     with TestClient(main.app, base_url='https://testserver:8123') as http:
         assert http.post('/login', data={'username': 'admin', 'password': 'admin'},
                          follow_redirects=False).status_code == 302
-        with patch.object(store, 'save_registration', side_effect=OSError('disk full')):
+        with patch.object(store, 'create_registration', side_effect=OSError('disk full')):
             assert http.post('/api/v1/register', json=REG).status_code == 503
         assert 'lifecycle' not in main.user_registrations and 'lifecycle' not in main._registration_owners
         github.prepare_checkout.assert_not_awaited()
@@ -148,6 +148,8 @@ def test_malformed_frames_replacement_replication_and_failed_analysis(offline_se
         assert 'frames' not in main.manager.websockets
         github.publish_fixes.assert_not_awaited()
     assert not main.manager.tasks and not main.manager.log_buffers and not main.manager.active_connections
+    assert not main.manager.live_claims and not main.manager.live_claim_releases
+    assert not main.manager._log_write_tails and not main.manager._log_write_failed
 
 
 def test_manual_analysis_filters_replays_and_noise_before_limiting(offline_server):
@@ -387,7 +389,7 @@ async def test_concurrent_publication_cannot_overwrite_the_successful_branch(off
     main, github, _ = offline_server
     started, release = asyncio.Event(), asyncio.Event()
 
-    async def publish(user_id, base, branch, *args):
+    async def publish(user_id, base, branch, *args, **kwargs):
         if branch != 'review/first':
             return None
         started.set()

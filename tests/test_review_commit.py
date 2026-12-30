@@ -3,6 +3,7 @@ import asyncio
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -213,6 +214,10 @@ async def test_late_clone_cannot_replace_a_new_registration(checkout, offline_se
 
     monkeypatch.setattr(main, 'get_github_service', lambda: service)
     monkeypatch.setattr(service, 'get_repo_info', delay_first)
+    monkeypatch.setattr(main, 'CHECKOUT_LOCK_WAIT_SECONDS', 0.05)
+    monkeypatch.setattr(main, 'CHECKOUT_LOCK_POLL_SECONDS', 0.01)
+    monkeypatch.setattr(main, 'CHECKOUT_ATTACH_DEFER_SECONDS', 0.01)
+    monkeypatch.setattr(main, 'CHECKOUT_ATTACH_RETRY_DELAYS', (0.01, 0.01, 0.01))
     async with main.app.router.lifespan_context(main.app), AsyncClient(
         transport=ASGITransport(app=main.app), base_url='http://testserver'
     ) as http:
@@ -225,7 +230,13 @@ async def test_late_clone_cannot_replace_a_new_registration(checkout, offline_se
         finally:
             release.set()
             assert (await first).is_success
-        ready = (await http.get('/api/v1/repo/demo/status')).json()
+        deadline = time.monotonic() + 5
+        ready = {}
+        while time.monotonic() < deadline:
+            ready = (await http.get('/api/v1/repo/demo/status')).json()
+            if ready.get('status') == 'ready' and Path(ready['local_path']) != work:
+                break
+            await asyncio.sleep(0.01)
         assert ready['status'] == 'ready' and Path(ready['local_path']) != work
         assert service.repos['demo'].repo_url == replacement.as_uri()
         assert service.repos['demo'].local_path == ready['local_path']

@@ -1,10 +1,9 @@
 """
 SQLite Token Store for the Self-Healing Software System v2.0
 
-Stores user registrations and PAT tokens securely in SQLite
-instead of plaintext JSON files. Tokens are stored with base64
-obfuscation (for basic protection; for production use a proper
-secret manager or encryption-at-rest).
+Stores user registrations and repository tokens in SQLite. Repository/access
+tokens are encrypted at rest with the H3 authenticated token cipher; legacy
+Base64 rows are migrated on read.
 """
 
 import sqlite3
@@ -15,6 +14,7 @@ from pathlib import Path
 from typing import Optional, Dict, Any
 
 from config import get_config
+from token_crypto import TokenCipher, TokenCryptoError, resolve_cipher
 from utils.logger import setup_colored_logger
 
 logger = setup_colored_logger("token_store")
@@ -26,27 +26,26 @@ DB_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DB_DIR / "tokens.db"
 
 
-def _encode_token(token: str) -> str:
-    """Encode a token for storage (base64 obfuscation)."""
-    if not token:
-        return ""
-    return base64.b64encode(token.encode("utf-8")).decode("ascii")
-
-
-def _decode_token(encoded: str) -> str:
-    """Decode a stored token."""
+def _legacy_decode_token(encoded: str) -> str:
+    """Decode a pre-H3 Base64 token for one-time migration only."""
     if not encoded:
         return ""
     try:
         return base64.b64decode(encoded.encode("ascii")).decode("utf-8")
     except Exception:
-        return encoded  # Return as-is if decoding fails
+        return encoded  # Legacy raw value fallback used by pre-H3 stores
 
 
 class TokenStore:
-    """SQLite-backed store for user registrations and PAT tokens."""
+    """SQLite-backed store for user registrations and encrypted PAT tokens."""
 
-    def __init__(self, db_path: Path = DB_PATH):
+    def __init__(self, db_path: Path = DB_PATH, *, profile: Optional[str] = None,
+                 cipher: Optional[TokenCipher] = None):
+        resolved = profile if profile is not None else getattr(get_config(), "profile", "trusted-local")
+        if not isinstance(resolved, str) or resolved.strip() not in ("production", "trusted-local"):
+            raise ValueError("Invalid token profile")
+        self.profile = resolved.strip()
+        self._cipher = cipher
         self.db_path = db_path
         self._init_db()
 
@@ -70,12 +69,28 @@ class TokenStore:
                     created_at   TEXT DEFAULT (datetime('now'))
                 )
             """)
-            # Migrate: add owner column if missing (existing DBs)
             cols = [r[1] for r in conn.execute("PRAGMA table_info(registrations)").fetchall()]
             if "owner" not in cols:
                 conn.execute("ALTER TABLE registrations ADD COLUMN owner TEXT DEFAULT ''")
             conn.commit()
         logger.info(f"Token store initialized: {self.db_path}")
+
+    def _cipher_for(self) -> TokenCipher:
+        if self._cipher is None:
+            cfg = get_config()
+            self._cipher = resolve_cipher(
+                self.profile, getattr(cfg, "token_key", ""),
+                getattr(cfg, "token_key_previous", ""),
+                self.db_path.parent / "token.key",
+            )
+        return self._cipher
+
+    def _encode_for_save(self, token: Optional[str]) -> str:
+        if token is None or token == "":
+            return ""
+        if not isinstance(token, str):
+            raise TokenCryptoError("Token encryption failed")
+        return self._cipher_for().encrypt(token)
 
     def save_registration(
         self,
@@ -88,8 +103,8 @@ class TokenStore:
         owner: str = "",
         created_at: Optional[str] = None,
     ):
-        """Insert or update a user registration with encoded token."""
-        encoded_token = _encode_token(repo_token)
+        """Insert or update a user registration with encrypted token."""
+        encoded_token = self._encode_for_save(repo_token)
         with closing(self._conn()) as conn:
             conn.execute("""
                 INSERT INTO registrations (user_id, email, repo_url, repo_token, base_branch, notification_email, owner, created_at)
@@ -104,23 +119,52 @@ class TokenStore:
             """, (user_id, email, repo_url, encoded_token, base_branch, notification_email, owner, created_at))
             conn.commit()
 
+    def create_registration(
+        self,
+        user_id: str,
+        email: str = "",
+        repo_url: str = "",
+        repo_token: str = "",
+        base_branch: str = "main",
+        notification_email: Optional[str] = None,
+        owner: str = "",
+        created_at: Optional[str] = None,
+    ) -> bool:
+        """Insert a registration only if the ID is absent (cross-worker conflict check)."""
+        encoded_token = self._encode_for_save(repo_token)
+        with closing(self._conn()) as conn:
+            try:
+                cur = conn.execute(
+                    """INSERT INTO registrations
+                           (user_id, email, repo_url, repo_token, base_branch,
+                            notification_email, owner, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, COALESCE(?, datetime('now')))""",
+                    (user_id, email, repo_url, encoded_token, base_branch,
+                     notification_email, owner, created_at),
+                )
+            except sqlite3.IntegrityError:
+                conn.rollback()
+                return False
+            conn.commit()
+            return cur.rowcount == 1
+
     def get_registration(self, user_id: str) -> Optional[Dict[str, Any]]:
-        """Get a single user registration with decoded token."""
+        """Get a single user registration with decrypted token."""
         with closing(self._conn()) as conn:
             row = conn.execute(
                 "SELECT * FROM registrations WHERE user_id = ?", (user_id,)
             ).fetchone()
             if not row:
                 return None
-            return self._row_to_dict(row)
+            return self._row_to_dict(row, conn)
 
     def get_all_registrations(self) -> Dict[str, Dict[str, Any]]:
-        """Load all registrations with decoded tokens."""
+        """Load all registrations with decrypted tokens."""
         result = {}
         with closing(self._conn()) as conn:
             rows = conn.execute("SELECT * FROM registrations").fetchall()
             for row in rows:
-                d = self._row_to_dict(row)
+                d = self._row_to_dict(row, conn)
                 result[d["user_id"]] = d
         return result
 
@@ -132,7 +176,7 @@ class TokenStore:
                 "SELECT * FROM registrations WHERE owner = ?", (owner,)
             ).fetchall()
             for row in rows:
-                d = self._row_to_dict(row)
+                d = self._row_to_dict(row, conn)
                 result[d["user_id"]] = d
         return result
 
@@ -147,9 +191,23 @@ class TokenStore:
         with closing(self._conn()) as conn:
             return conn.execute("SELECT COUNT(*) FROM registrations").fetchone()[0]
 
-    def _row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
+    def _row_to_dict(self, row: sqlite3.Row, conn: sqlite3.Connection) -> Dict[str, Any]:
         d = dict(row)
-        d["repo_token"] = _decode_token(d.get("repo_token", ""))
+        stored = d.get("repo_token", "") or ""
+        if not stored:
+            d["repo_token"] = ""
+            return d
+        if TokenCipher.is_encrypted(stored):
+            d["repo_token"] = self._cipher_for().decrypt(stored)
+            return d
+        decoded = _legacy_decode_token(stored)
+        encrypted = self._cipher_for().encrypt(decoded)
+        conn.execute(
+            "UPDATE registrations SET repo_token = ? WHERE user_id = ?",
+            (encrypted, d["user_id"]),
+        )
+        conn.commit()
+        d["repo_token"] = decoded
         return d
 
 

@@ -4,6 +4,29 @@ Use a disposable environment with trusted source. These tests run Python, Git
 and Node processes as your user; they are not a sandbox for untrusted projects.
 The [development roadmap](development/ROADMAP.md) records the protected behavior
 and the separate authorization needed for live external checks or publication.
+H7 cross-worker registration/checkout synchronization adds authoritative
+token-store events/reconciliation and checkout maintenance locks; its focused
+coverage lives in `tests/test_distributed_state.py` and the existing lifespan,
+distributed, review and integration lanes. H8 reuses the durable job outbox for
+automatic/manual analysis, branch/PR/commit reviews, explicit clone/sync and
+periodic pulls with deterministic report IDs, strict payloads, bounded
+deferrals and privacy-safe logs; focused coverage lives in
+`tests/test_durable_nonpublication.py` and `tests/test_durable_jobs.py`, with
+lifespan, delivery/logging, stress/load and integration coverage retained. H9
+secures production log-ingestion `/ws/logs/{user_id}` with session auth
+(cookie or Bearer), ownership/Origin checks and token-hash socket revocation,
+and replaces GET `/logout` with a CSRF-protected POST form; focused coverage
+lives in `tests/test_h9_security_residuals.py` with updated auth/access/
+distributed tests and existing lifecycle/log-WS coverage retained. H10 adds
+admin-only hash-only `acs_` service-token provisioning/rotation/revocation,
+serialized SQLite/PostgreSQL token transactions, production service-token
+WebSocket auth/revocation and Python/Node client Bearer support; focused
+coverage lives in `tests/test_h10_service_tokens.py`, `tests/test_websocket_client.py`
+and the PostgreSQL fake tests in `tests/test_distributed_operations.py`. H11
+adds cross-worker Redis live service-socket leases, replacement close events,
+aggregated connection/log APIs and durable Redis service log buffers with
+ordered writes/clears; focused coverage lives in `tests/test_h11_live_state.py`
+plus real-Redis checks in `integration/redis_checks.py`.
 
 ## Full application lane
 
@@ -217,11 +240,15 @@ python scripts/verify_integration.py workload
 - `recovery` interrupts a real patch transaction. The supervisor must observe
   child exit 73 and confirm the process tree has stopped before the drill checks
   workspace exclusion, restores the exact bytes and mode and tries another rollback.
-- `operations` takes an offline backup of all three SQLite databases, report
-  files and checkout. It verifies the restored tree before reopening it. The
-  second of four servers exits with code 74 after creating a local review ref.
-  Two restarts check the stale report, a single conditional repair and duplicate
-  rejection (HTTP 409). Neither restart may try to publish again.
+- `operations` takes an offline backup of the SQLite databases (including
+  `jobs.db`), report files and checkout. It verifies the restored tree before
+  reopening it. The second of four servers exits with code 74 after creating a
+  local review ref and leaving a durable running job with checkpoint progress.
+  A read-only observer with publication guard verifies no early retry while
+  reporting remains pending/publishing. Lease expiry is then simulated, and the
+  fourth writable server recovers the job by replaying the checkpoint without
+  new pushes or ref changes, updates the report to pushed/job succeeded, and
+  rejects a duplicate apply (HTTP 409).
 - `workload` sends 400 ordered events from four simultaneous WebSocket clients
   and verifies delivery within 30 seconds. Ten interleaved health probes each
   have a five-second limit. Two services then have 45 seconds to receive their

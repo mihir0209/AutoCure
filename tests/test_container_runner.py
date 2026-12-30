@@ -170,6 +170,7 @@ def test_snapshot_requires_owned_healthy_stack(project, runner, monkeypatch, mis
     for name in runner.BINDS:
         app['Mounts'].append(dict(Type='bind', Destination='/app/' + name,
                                   Source=str(project.work / name), RW=True))
+    app['Mounts'].append(dict(Type='tmpfs', Destination='/tmp', Source='', RW=True))
     pg['Mounts'] = [dict(Type='volume', Name=project.name + '_postgres_data', RW=True,
                          Destination='/var/lib/postgresql/data'),
                     dict(Type='bind', Destination='/docker-entrypoint-initdb.d/01-schema.sql', RW=False,

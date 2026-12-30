@@ -21,6 +21,7 @@
     </div>
     {% endif %}
     <form method="POST" action="/login">
+      {% if csrf_token %}<input type="hidden" name="csrf_token" value="{{ csrf_token }}">{% endif %}
       <div class="form-group">
         <label class="form-label"><i class="ph ph-user"></i> Username</label>
         <input type="text" name="username" class="form-input" placeholder="Enter username" required autofocus>
@@ -33,12 +34,11 @@
         <i class="ph ph-sign-in"></i> Sign In
       </button>
     </form>
+    {% if show_signup %}
     <p style="text-align:center;margin-top:16px;font-size:13px;color:var(--text-secondary);">
       Don't have an account? <a href="/signup" style="color:var(--accent);text-decoration:underline;">Sign up</a>
     </p>
-    <p style="text-align:center;margin-top:8px;font-size:12px;color:var(--text-muted);">
-      Admin: admin / admin
-    </p>
+    {% endif %}
   </div>
   <script src="/static/js/app.js"></script>
 </body>

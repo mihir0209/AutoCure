@@ -4,6 +4,8 @@ import base64
 import os
 import secrets
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
@@ -133,6 +135,57 @@ def _check_accounts(accounts):
     assert reopened.verify_user("viewer", secrets.token_hex(24)) is None
 
 
+def _check_jobs(jobs):
+    first = jobs.enqueue("publish_review", {"user_id": "new-service", "report_id": "r1"},
+                         subject_id="r1", scope_key="new-service", idempotency_key="job-key")
+    duplicate = jobs.enqueue("publish_review", {"other": True}, idempotency_key="job-key")
+    assert duplicate.job_id == first.job_id and duplicate.payload["report_id"] == "r1"
+    assert jobs.active_publication("r1").job_id == first.job_id
+    claimed = jobs.claim_next("owner-1", 120, kinds=("publish_review",),
+                              scope_keys={"new-service"})
+    assert claimed.job_id == first.job_id and claimed.status == "running" and claimed.attempts == 1
+    assert jobs.claim_next("owner-2", 120, kinds=("publish_review",),
+                           scope_keys={"new-service"}) is None
+    assert jobs.owns_lease(first.job_id, "owner-1")
+    assert jobs.renew_lease(first.job_id, "owner-1", 120)
+    assert jobs.set_progress(first.job_id, "owner-1",
+                             {"states": [{"tree": "t", "parent": "p", "message_sha256": "0" * 64}],
+                              "notify_started": False})
+    reopened = type(jobs)()
+    assert reopened.get(first.job_id).progress["states"][0]["tree"] == "t"
+    assert reopened.complete(first.job_id, "owner-1", result={"status": "pushed"})
+    assert reopened.get(first.job_id).status == "succeeded"
+    assert reopened.active_publication("r1") is None
+    second = reopened.enqueue_claimed("publish_review", {"report_id": "r2"},
+                                      subject_id="r2", scope_key="new-service",
+                                      owner="owner-3", lease_seconds=120)
+    assert second.status == "running" and second.attempts == 1
+    assert reopened.fail(second.job_id, "owner-3", "transient", retryable=True,
+                         retry_delays=(0,)) == "pending"
+    third = reopened.claim_next("owner-4", 120, kinds=("publish_review",),
+                                scope_keys={"new-service"})
+    assert third is not None and third.job_id == second.job_id and third.attempts == 2
+    assert reopened.fail(second.job_id, "owner-4", "terminal", retryable=False,
+                         result={"status": "failed"}) == "failed"
+    failed = reopened.get(second.job_id)
+    assert failed.status == "failed" and failed.result == {"status": "failed"}
+    assert reopened.cancel(first.job_id) is False
+    racing = reopened.enqueue("publish_review", {"report_id": "r3"},
+                              subject_id="r3", scope_key="new-service")
+    barrier = threading.Barrier(4)
+
+    def claim(index):
+        barrier.wait(timeout=10)
+        return reopened.claim_next(f"racer-{index}", 120,
+                                   kinds=("publish_review",),
+                                   scope_keys={"new-service"})
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        winners = [row for row in pool.map(claim, range(4)) if row is not None]
+    assert len(winners) == 1 and winners[0].job_id == racing.job_id
+    assert reopened.cancel(racing.job_id) is True
+
+
 def run(ctx: Context) -> None:
     root = ctx.root / "legacy"
     assert Path(os.environ["AUTOCURE_DATA_ROOT"]) == root
@@ -153,6 +206,7 @@ def run(ctx: Context) -> None:
 
     # Importing these modules establishes the process-wide config and default paths.
     from auth import AuthManager, get_auth_manager
+    from database.job_store import JobStore, PgJobStore, get_job_store
     from database.report_store import ReportStore, get_report_store
     from database.token_store import TokenStore, get_token_store
 
@@ -165,7 +219,10 @@ def run(ctx: Context) -> None:
         expected = (PgReportStore, PgTokenStore, PgAuthManager)
     reports, tokens, accounts = get_report_store(), get_token_store(), get_auth_manager()
     assert (type(reports), type(tokens), type(accounts)) == expected
+    jobs = get_job_store()
+    assert type(jobs) is (PgJobStore if ctx.lane == "postgres" else JobStore)
     _check_reports(reports, report, root / "new.html")
     _check_registrations(tokens, registration)
     _check_accounts(accounts)
+    _check_jobs(jobs)
     ctx.note("Legacy migrations, store operations and second initialization passed")

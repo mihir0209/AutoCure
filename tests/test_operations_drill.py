@@ -81,7 +81,19 @@ def catalog(ctx, monkeypatch):
     target = hashlib.sha256(json.dumps([origin.as_uri(), 'main']).encode()).hexdigest()
     _sql(ctx, 'reports', "INSERT INTO reports VALUES (?,?,'analysis',?,?,1,'pending','',?,?,'','')",
          (RID, ops._UID, target, json.dumps([proposal]), str(html), html.name))
-    data = SimpleNamespace(origin=origin, checkout=checkout, detail=detail, pushed=False, fault='')
+    target_json = json.dumps([proposal])
+    _sql(ctx, 'jobs', '''CREATE TABLE jobs (
+        job_id TEXT PRIMARY KEY, kind TEXT NOT NULL, subject_id TEXT NOT NULL DEFAULT '',
+        scope_key TEXT NOT NULL DEFAULT '', idempotency_key TEXT UNIQUE,
+        payload_json TEXT NOT NULL, progress_json TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 3, available_at REAL NOT NULL,
+        lease_owner TEXT NOT NULL DEFAULT '', lease_expires_at REAL,
+        last_error TEXT NOT NULL DEFAULT '', result_json TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL, updated_at REAL NOT NULL, finished_at REAL)''')
+    data = SimpleNamespace(origin=origin, checkout=checkout, detail=detail, pushed=False, fault='',
+                           target=target, proposal_json=target_json, html_name=html.name,
+                           html_path=str(html), job_id='job-durable')
 
     def git(path, command, *args):
         if command == 'for-each-ref':
@@ -173,6 +185,16 @@ def servers(ctx, catalog, monkeypatch):
         (control / 'pid').write_text(str(100 + n))
         (control / 'port').write_text('1234')
         (control / 'raw.log').write_bytes(OUTPUT.encode() + b'\n')
+        if n == 4:
+            # Simulate the recovery worker replaying the stored checkpoint.
+            import time as _time
+            _sql(ctx, 'jobs', "UPDATE jobs SET status='succeeded', result_json=?, "
+                              "lease_owner='', lease_expires_at=NULL, finished_at=?, updated_at=? "
+                              "WHERE job_id=?",
+                 (json.dumps({'status': 'pushed'}), _time.time(), _time.time(), catalog.job_id))
+            _sql(ctx, 'reports', 'UPDATE reports SET fix_status=?, branch_name=? WHERE report_id=?',
+                 ('pushed', BRANCH, RID))
+            catalog.pushed = True
         done.clear()
         ready.set()
         if fault == 'startup':
@@ -228,9 +250,11 @@ def servers(ctx, catalog, monkeypatch):
                        '/api/v1/reports': dict(total=1, reports=[{'report_id': RID}]),
                        f'/api/v1/reports/{RID}': catalog.detail}
             if len(state.controls) == 3:
-                payload[f'/api/v1/reports/{RID}'] = dict(catalog.detail, fix_status=state.observed)
+                payload[f'/api/v1/reports/{RID}'] = dict(catalog.detail, fix_status=state.observed,
+                                                        publishing=True)
             if len(state.controls) == 4:
-                payload[f'/api/v1/reports/{RID}'] = dict(catalog.detail, fix_status='pushed', branch_name=BRANCH)
+                payload[f'/api/v1/reports/{RID}'] = dict(catalog.detail, fix_status='pushed',
+                                                        branch_name=BRANCH)
             return httpx.Response(200, json=payload[url], request=request)
 
         def post(self, url, **kwargs):
@@ -243,6 +267,19 @@ def servers(ctx, catalog, monkeypatch):
             assert url == ops._APPLY and kwargs == {'json': {'report_id': RID}}
             if len(state.controls) == 2:
                 catalog.pushed = True
+                now = __import__('time').time()
+                progress = json.dumps({'states': [{
+                    'tree': '1' * 40, 'parent': '2' * 40,
+                    'message_sha256': '3' * 64}], 'notify_started': False})
+                _sql(ctx, 'jobs',
+                     'INSERT INTO jobs (job_id,kind,subject_id,scope_key,payload_json,'
+                     'progress_json,status,attempts,max_attempts,available_at,lease_owner,'
+                     'lease_expires_at,last_error,result_json,created_at,updated_at,finished_at) '
+                     'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)',
+                     (catalog.job_id, 'publish_review', RID, ops._UID,
+                      json.dumps({'report_id': RID, 'user_id': ops._UID}),
+                      progress, 'running', 1, 3, now, 'fixture-worker:claim', now + 120,
+                      '', '', now, now))
                 done.set()
                 return httpx.Response(200, json={'status': state.queued, 'branch_name': state.branch, 'fixes_count': 1})
             assert len(state.controls) == 4
@@ -288,7 +325,7 @@ def test_observation_shutdown_cannot_change_refs_before_reconciliation(ctx, serv
     assert len(servers.controls) == 3
     data = _evidence(ctx)
     assert data['status'] == 'failed' and data['stage'] == 'reconcile'
-    assert 'reconciled_rows' not in data['facts']
+    assert data['facts']['reconciled_rows'] == 1
     assert _sql(ctx, 'reports', 'SELECT fix_status,branch_name FROM reports') == [('pending', '')]
 
 
@@ -303,8 +340,11 @@ def test_lost_objects_fail_at_next_git_check(ctx, servers, server, stage, fault,
     assert len(servers.controls) == server
     data = _evidence(ctx)
     assert data['status'] == 'failed' and data['stage'] == stage
-    if server < 4:
+    if server in (1, 2):
         assert 'reconciled_rows' not in data['facts']
+        assert _sql(ctx, 'reports', 'SELECT fix_status,branch_name FROM reports') == [('pending', '')]
+    elif server == 3:
+        assert data['facts']['reconciled_rows'] == 1
         assert _sql(ctx, 'reports', 'SELECT fix_status,branch_name FROM reports') == [('pending', '')]
 
 
@@ -458,7 +498,7 @@ def test_crash_observations_survive_invalid_evidence(ctx, servers, fault):
     assert 'branch_verified' not in failed['facts'] and len(servers.controls) == 2
 
 
-@pytest.mark.parametrize('n', [3, 4])
+@pytest.mark.parametrize('n', [3])
 @pytest.mark.parametrize('fault', ['retry', 'unguarded'])
 def test_publication_guards_required_through_shutdown(ctx, servers, n, fault):
     servers.fail_at, servers.fault = n, fault
@@ -468,8 +508,7 @@ def test_publication_guards_required_through_shutdown(ctx, servers, n, fault):
     assert failed['status'] == 'failed' and len(servers.controls) == n
     if fault == 'retry':
         assert failed['facts']['retry_calls'] == 2
-    if n == 3:
-        assert 'reconciled_rows' not in failed['facts']
+    assert 'reconciled_rows' not in failed['facts']
 
 
 @pytest.mark.parametrize('field,value,stage', [('branch', 'wrong', 'publish'), ('queued', 'wrong', 'publish'),
@@ -546,40 +585,52 @@ def pending(ctx, catalog):
                         catalog.detail, b'Mock analysis: IndexError\n', ops._read_rows(ctx))
 
 
-@pytest.mark.parametrize('fault', ['sha', 'extra-ref', 'parent', 'paths', 'patch', 'mode', 'remote', 'index',
-                                   'origin-head', 'local-ref', 'symbolic'])
-def test_reconcile_refuses_mismatched_git_without_writing(ctx, pending, catalog, fault):
-    catalog.fault = fault
-    with pytest.raises(AssertionError):
-        ops._reconcile(ctx, Mock(), pending, SHA)
+def _insert_job(ctx, *, status='running', progress=None, lease_owner='fixture-worker:claim',
+                lease_expires_at=None, attempts=1, job_id='job-durable'):
+    now = __import__('time').time()
+    if progress is None:
+        progress = json.dumps({'states': [{
+            'tree': '1' * 40, 'parent': '2' * 40,
+            'message_sha256': '3' * 64}], 'notify_started': False})
+    if lease_expires_at is None:
+        lease_expires_at = now + 120
+    _sql(ctx, 'jobs',
+         'INSERT INTO jobs (job_id,kind,subject_id,scope_key,payload_json,progress_json,'
+         'status,attempts,max_attempts,available_at,lease_owner,lease_expires_at,'
+         'last_error,result_json,created_at,updated_at,finished_at) '
+         'VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL)',
+         (job_id, 'publish_review', RID, ops._UID, json.dumps({'report_id': RID}),
+          progress, status, attempts, 3, now, lease_owner, lease_expires_at,
+          '', '', now, now))
+
+
+def test_activate_recovery_expires_running_job_without_editing_report(ctx, pending):
+    _insert_job(ctx)
+    evidence = Mock()
+    ops._activate_recovery(ctx, evidence, pending)
+    evidence.record.assert_called_once_with('reconcile', reconciled_rows=1)
+    row = ops._job_row(ctx, RID)
+    assert row['status'] == 'running' and row['lease_expires_at'] == 0
     assert ops._read_rows(ctx) == pending.rows
 
 
-@pytest.mark.parametrize('db,change', [
-    ('auth', "users SET role='admin'"), ('tokens', "registrations SET repo_url='other'"),
-    ('tokens', "registrations SET base_branch='other'"), ('tokens', "registrations SET repo_token='other'"),
-    ('reports', "reports SET publication_target='other'"), ('reports', "reports SET proposals_json='[]'"),
-    ('reports', "reports SET proposals_json=proposals_json || ' '"), ('reports', 'reports SET proposals_count=0'),
-    ('reports', "reports SET branch_name='other'"), ('reports', "reports SET fix_status='failed'"),
-])
-def test_reconcile_refuses_changed_persisted_facts(ctx, pending, db, change):
-    _sql(ctx, db, f'UPDATE {change}')
-    before = ops._read_rows(ctx)
+def test_activate_recovery_requires_running_job_with_checkpoint(ctx, pending):
     with pytest.raises(AssertionError):
-        ops._reconcile(ctx, Mock(), pending, SHA)
-    assert ops._read_rows(ctx) == before
-
-
-@pytest.mark.parametrize('mutation,count', [("UPDATE reports SET proposals_json='[]'", 0),
-                                            ('INSERT INTO reports SELECT * FROM reports', 2)])
-def test_conditional_update_rolls_back_unexpected_count(ctx, pending, monkeypatch, mutation, count):
-    evidence = Mock()
-    _sql(ctx, 'reports', mutation)
-    monkeypatch.setattr(ops, '_read_rows', lambda ctx: pending.rows)
-    with pytest.raises(RuntimeError, match='one matching'):
-        ops._reconcile(ctx, evidence, pending, SHA)
-    evidence.record.assert_called_once_with('reconcile', reconciled_rows=count)
-    assert _sql(ctx, 'reports', "SELECT COUNT(*) FROM reports WHERE fix_status='pushed'") == [(0,)]
+        ops._activate_recovery(ctx, Mock(), pending)
+    _insert_job(ctx, status='succeeded')
+    with pytest.raises(AssertionError):
+        ops._activate_recovery(ctx, Mock(), pending)
+    _sql(ctx, 'jobs', "UPDATE jobs SET status='running', progress_json=? WHERE job_id=?",
+         (json.dumps({'states': []}), 'job-durable'))
+    with pytest.raises(AssertionError):
+        ops._activate_recovery(ctx, Mock(), pending)
+    _sql(ctx, 'jobs', 'UPDATE jobs SET progress_json=?, lease_owner=? WHERE job_id=?',
+         (json.dumps({'states': [{'tree': '1' * 40, 'parent': '2' * 40,
+                                  'message_sha256': '3' * 64}]}), 'owner', 'job-durable'))
+    _insert_job(ctx, job_id='job-extra')
+    with pytest.raises(AssertionError):
+        ops._activate_recovery(ctx, Mock(), pending)
+    assert ops._read_rows(ctx) == pending.rows
 
 
 async def test_crash_hook_delegates_once_and_stops_before_return(ctx, monkeypatch):

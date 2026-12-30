@@ -61,11 +61,13 @@ def _instrument(control, service):
             raise RuntimeError('Invalid crash report ID')
         publish = service.publish_fixes
 
-        async def crash_after_push(user_id, base_branch, branch, fixes, message, token):
+        async def crash_after_push(user_id, base_branch, branch, fixes, message, token,
+                                   *args, **kwargs):
             if branch != f'autocure/fix-{report_id}' or base_branch != 'main':
                 raise RuntimeError('Unexpected publication target')
             crash.unlink()  # Consume the one-shot control before the first await.
-            sha = await publish(user_id, base_branch, branch, fixes, message, token)
+            sha = await publish(user_id, base_branch, branch, fixes, message, token,
+                                *args, **kwargs)
             if not sha or not re.fullmatch(r'[0-9a-f]{40}', sha):
                 raise RuntimeError('Publication did not create the expected commit')
             with (control / 'created').open('xb') as stream:
@@ -83,6 +85,9 @@ def serve(control, *, fixture=False):
             or os.environ.get('PYTHON_DOTENV_DISABLED') != '1'
             or Path(os.environ['AUTOCURE_DATA_ROOT']).resolve() != control.parent / 'app'):
         raise RuntimeError('Run the server through the integration worker')
+    os.environ.setdefault('AUTOCURE_PROFILE', 'trusted-local')
+    if os.environ['AUTOCURE_PROFILE'] != 'trusted-local':
+        raise RuntimeError('Integration server requires trusted-local profile')
     sys.path.insert(0, str(ROOT / 'src'))
     with socket.socket() as listener:
         listener.bind(('127.0.0.1', 0))

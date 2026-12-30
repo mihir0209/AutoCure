@@ -83,6 +83,12 @@ code { font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monosp
 .sidebar-link.active { background: var(--accent-subtle); color: var(--accent); }
 .sidebar-link i { font-size: 20px; }
 
+.logout-form { margin: 0; }
+.logout-button {
+  width: 100%; border: 0; background: transparent;
+  font: inherit; text-align: left; cursor: pointer;
+}
+
 .sidebar-footer { padding: 12px 8px; border-top: 1px solid var(--border); }
 
 .sidebar-user {

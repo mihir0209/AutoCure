@@ -5,6 +5,7 @@
 !requirements/py312.txt
 !docker/entrypoint.py
 !src/__init__.py
+!src/access_control.py
 !src/auth.py
 !src/config.py
 !src/database/__init__.py
@@ -16,6 +17,8 @@
 !src/database/report_store.py
 !src/database/schema.sql
 !src/database/token_store.py
+!src/database/job_store.py
+!src/distributed.py
 !src/healing/__init__.py
 !src/healing/__main__.py
 !src/healing/ast_patcher.py
@@ -59,6 +62,9 @@
 !src/healing/xxe_sanitizer.py
 !src/main.py
 !src/main_new.py
+!src/request_limits.py
+!src/runtime_profile.py
+!src/token_crypto.py
 !src/services/__init__.py
 !src/services/ai_analyzer.py
 !src/services/ast_review_service.py

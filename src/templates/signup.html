@@ -21,6 +21,7 @@
     </div>
     {% endif %}
     <form method="POST" action="/signup">
+      {% if csrf_token %}<input type="hidden" name="csrf_token" value="{{ csrf_token }}">{% endif %}
       <div class="form-group">
         <label class="form-label"><i class="ph ph-user"></i> Username</label>
         <input type="text" name="username" class="form-input" placeholder="Choose a username" required autofocus minlength="3">

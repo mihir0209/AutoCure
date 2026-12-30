@@ -35,6 +35,7 @@ class RedisService:
     PREFIX_REPO = "repo:"
     PREFIX_AST = "ast:"
     PREFIX_LOG_BUFFER = "logs:"
+    PREFIX_SERVICE_LOGS = "autocure:logs:"
     PREFIX_RATE_LIMIT = "ratelimit:"
     PREFIX_LOCK = "lock:"
     PREFIX_PUBSUB = "pubsub:"
@@ -188,6 +189,52 @@ class RedisService:
         """Clear the log buffer for a repo."""
         buffer_key = f"{self.PREFIX_LOG_BUFFER}{user_id}:{repo_id}"
         await self.redis.delete(buffer_key)
+
+    # =========================================================================
+    # Durable Service Log Buffer Management (H11)
+    # =========================================================================
+
+    async def append_service_log(self, user_id: str, entry: Dict,
+                                 max_entries: int = 2000) -> int:
+        """Append one full bounded entry to the durable oldest->newest list."""
+        key = f"{self.PREFIX_SERVICE_LOGS}{user_id}"
+        payload = json.dumps(entry, ensure_ascii=False, default=str,
+                             separators=(",", ":"))
+        max_entries = max(1, int(max_entries))
+        pipe = self.redis.pipeline()
+        pipe.rpush(key, payload)
+        pipe.ltrim(key, -max_entries, -1)
+        results = await pipe.execute()
+        try:
+            return int(results[0])
+        except (TypeError, ValueError):
+            return 0
+
+    async def get_service_logs(self, user_id: str,
+                               limit: Optional[int] = None) -> List[Dict]:
+        """Return durable service log entries oldest->newest."""
+        key = f"{self.PREFIX_SERVICE_LOGS}{user_id}"
+        if limit is None:
+            raw_logs = await self.redis.lrange(key, 0, -1)
+        else:
+            count = max(1, int(limit))
+            raw_logs = await self.redis.lrange(key, -count, -1)
+        entries = []
+        for raw in raw_logs:
+            try:
+                value = json.loads(raw)
+            except (TypeError, ValueError):
+                logger.warning("Durable log entry ignored: invalid JSON")
+                continue
+            if isinstance(value, dict):
+                entries.append(value)
+            else:
+                logger.warning("Durable log entry ignored: invalid type")
+        return entries
+
+    async def clear_service_logs(self, user_id: str) -> int:
+        key = f"{self.PREFIX_SERVICE_LOGS}{user_id}"
+        return int(await self.redis.delete(key))
     
     # =========================================================================
     # AST Cache Management

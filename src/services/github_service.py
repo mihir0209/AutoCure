@@ -10,10 +10,13 @@ Handles all GitHub/GitLab repository operations:
 
 import os
 import base64
+import hashlib
+import inspect
 import re
 import tempfile
 import subprocess
 import asyncio
+import uuid
 from typing import Optional, List, Dict, Any, Tuple
 from pathlib import Path
 from datetime import datetime, timezone
@@ -24,6 +27,10 @@ from utils.logger import setup_colored_logger
 
 
 logger = setup_colored_logger("github_service")
+
+
+class PublicationCheckpointError(RuntimeError):
+    """Raised when persisting the expected publication commit state fails."""
 
 
 def _git_env(token: str = '') -> dict:
@@ -550,7 +557,9 @@ class GitHubService:
             return git('commit-tree', tree, '-p', base, '-F', '-', data=message.encode()).decode().strip()
 
     async def publish_fixes(self, user_id: str, base_branch: str, branch: str, fixes: list[dict],
-                            message: str, token: str) -> Optional[str]:
+                            message: str, token: str, *,
+                            replay_state: Optional[dict] = None,
+                            on_expected=None) -> Optional[str]:
         """Publish only to a new review ref after every requested change validates."""
         repo = self.repos.get(user_id)
         if not repo or not branch or branch == base_branch or base_branch != repo.base_branch:
@@ -561,19 +570,127 @@ class GitHubService:
             result = await asyncio.to_thread(_run_git, *args, cwd=cwd, env=_git_env(token), timeout=120, check=True)
             return result.stdout.decode().strip()
 
+        async def git_raw(*args):
+            result = await asyncio.to_thread(_run_git, *args, cwd=cwd, env=_git_env(token), timeout=120, check=True)
+            return result.stdout
+
+        ref = f'refs/heads/{branch}'
+        sha: Optional[str] = None
+        push_attempted = False
+
+        def valid_state(value) -> Optional[dict]:
+            if not isinstance(value, dict):
+                return None
+            tree = value.get('tree')
+            parent = value.get('parent')
+            digest = value.get('message_sha256')
+            if (isinstance(tree, str) and tree and isinstance(parent, str) and parent
+                    and isinstance(digest, str) and re.fullmatch(r'[0-9a-f]{64}', digest)):
+                return {'tree': tree, 'parent': parent, 'message_sha256': digest}
+            return None
+
+        def candidate_states(state) -> list:
+            if not isinstance(state, dict):
+                return []
+            raw = []
+            if isinstance(state.get('states'), list):
+                raw = state['states']
+            elif 'tree' in state:
+                raw = [state]
+            result = []
+            for item in raw:
+                parsed = valid_state(item)
+                if parsed is not None and parsed not in result:
+                    result.append(parsed)
+            return result
+
+        async def state_for(commit_sha: str) -> dict:
+            tree = await git('rev-parse', '--verify', f'{commit_sha}^{{tree}}')
+            parent = await git('rev-parse', '--verify', f'{commit_sha}^')
+            raw = await git_raw('log', '-1', '--format=%B', commit_sha)
+            return {'tree': tree, 'parent': parent,
+                    'message_sha256': hashlib.sha256(raw).hexdigest()}
+
+        async def remote_branch_sha() -> Optional[str]:
+            output = await git('ls-remote', '--heads', '--', repo.repo_url, ref)
+            matches = []
+            for line in output.splitlines():
+                parts = line.split('\t')
+                if (len(parts) == 2 and re.fullmatch(r'[0-9a-fA-F]{40,64}', parts[0])
+                        and parts[1].strip() == ref):
+                    matches.append(parts[0].lower())
+            if not matches:
+                return None
+            if len(matches) != 1:
+                raise ValueError('Ambiguous remote review branch')
+            return matches[0]
+
+        async def fetch_commit(remote_sha: str) -> Optional[str]:
+            try:
+                await git('fetch', '--no-tags', '--no-write-fetch-head', '--',
+                          repo.repo_url, remote_sha)
+                return await git('rev-parse', '--verify', f'{remote_sha}^{{commit}}')
+            except (OSError, subprocess.SubprocessError, SyntaxError, ValueError):
+                temp_ref = f'refs/autocure-verify/{uuid.uuid4().hex}'
+                try:
+                    await git('fetch', '--no-tags', '--no-write-fetch-head', '--',
+                              repo.repo_url, f'{ref}:{temp_ref}')
+                    return await git('rev-parse', '--verify', f'{temp_ref}^{{commit}}')
+                finally:
+                    try:
+                        await git('update-ref', '-d', temp_ref)
+                    except Exception:
+                        pass
+
+        async def replay_matches(remote_sha: str, states: list) -> Optional[str]:
+            if not states:
+                return None
+            try:
+                fetched = await fetch_commit(remote_sha)
+                if not fetched:
+                    return None
+                remote_state = await state_for(fetched)
+            except (OSError, subprocess.SubprocessError, SyntaxError, ValueError):
+                return None
+            return fetched if any(candidate == remote_state for candidate in states) else None
+
         try:
-            ref = f'refs/heads/{branch}'
             await git('check-ref-format', ref)
             await git('check-ref-format', f'refs/heads/{base_branch}')
             if not await _origin_matches(cwd, repo.repo_url):
                 return None
+            existing = await remote_branch_sha()
+            if existing is not None:
+                matched = await replay_matches(existing, candidate_states(replay_state))
+                if not matched:
+                    return None
+                if (not await _origin_matches(cwd, repo.repo_url, push=True)
+                        or self.repos.get(user_id) is not repo):
+                    return None
+                return matched
             remote_base = f'refs/remotes/origin/{base_branch}'
             await git('fetch', '--no-tags', '--no-write-fetch-head', '--', repo.repo_url,
                       f'refs/heads/{base_branch}:{remote_base}')
             base = await git('rev-parse', '--verify', f'{remote_base}^{{commit}}')
             sha = await asyncio.to_thread(self._review_commit, cwd, base, fixes, message)
+            new_state = await state_for(sha)
+            candidates = candidate_states(replay_state)
+            if new_state not in candidates:
+                candidates.append(new_state)
+            if on_expected is not None:
+                try:
+                    checkpoint = on_expected(new_state)
+                    if inspect.isawaitable(checkpoint):
+                        checkpoint = await checkpoint
+                except PublicationCheckpointError:
+                    raise
+                except Exception as exc:
+                    raise PublicationCheckpointError('Publication checkpoint failed') from exc
+                if checkpoint is False:
+                    raise PublicationCheckpointError('Publication checkpoint failed')
             if not await _origin_matches(cwd, repo.repo_url, push=True) or self.repos.get(user_id) is not repo:
                 return None
+            push_attempted = True
             result = await git('push', '--porcelain', '--no-follow-tags', f'--force-with-lease={ref}:',
                                '--', repo.repo_url, f'{sha}:{ref}')
             # Git also exits zero for an existing, identical ref. Only '*' means created.
@@ -581,8 +698,31 @@ class GitHubService:
                    for line in result.splitlines()):
                 return sha
             logger.warning('Git did not create the requested review branch for %s', user_id)
+            # A cancelled/completed concurrent push may have created the same
+            # expected commit; reconcile against all known candidate states.
+            latest = await remote_branch_sha()
+            if latest is not None:
+                reconciled = await replay_matches(latest, candidates)
+                if reconciled and await _origin_matches(cwd, repo.repo_url, push=True) and self.repos.get(user_id) is repo:
+                    return reconciled
             return None
+        except PublicationCheckpointError:
+            raise
         except (OSError, subprocess.SubprocessError, SyntaxError, ValueError) as exc:
+            if push_attempted and sha is not None:
+                try:
+                    latest = await remote_branch_sha()
+                    if latest is not None:
+                        candidates = candidate_states(replay_state)
+                        new_state = await state_for(sha)
+                        if new_state not in candidates:
+                            candidates.append(new_state)
+                        reconciled = await replay_matches(latest, candidates)
+                        if (reconciled and await _origin_matches(cwd, repo.repo_url, push=True)
+                                and self.repos.get(user_id) is repo):
+                            return reconciled
+                except Exception:
+                    pass
             logger.error('Could not publish review branch for %s: %s', user_id, exc)
             return None
 

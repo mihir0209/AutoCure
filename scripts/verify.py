@@ -37,9 +37,19 @@ def _installed_packages():
 def _child_environment(data_root):
     env = {key: value for key, value in os.environ.items()
            if not key.upper().startswith('PYTEST_') and not key.lower().endswith('_proxy')
-           and key.upper().replace('-', '_') not in ('NODE_OPTIONS', 'NPM_CONFIG_NODE_OPTIONS')}
+           and key.upper().replace('-', '_') not in ('NODE_OPTIONS', 'NPM_CONFIG_NODE_OPTIONS')
+           and key.upper() not in {'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK',
+                                   'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
+                                   'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME',
+                                   'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
+                                   'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
+                                   'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS',
+                                   'AUTOCURE_MAX_REQUEST_BYTES', 'AUTOCURE_MAX_UPLOAD_BYTES',
+                                   'AUTOCURE_MAX_ZIP_ENTRIES', 'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES',
+                                   'AUTOCURE_MAX_ZIP_FILE_BYTES', 'AUTOCURE_MAX_WS_MESSAGE_BYTES',
+                                   'AUTOCURE_MAX_LOG_MESSAGE_BYTES', 'AUTOCURE_WORKERS'}}
     env.update(
-        AUTOCURE_DATA_ROOT=data_root, DB_TYPE='sqlite', AI_PROVIDER='mock',
+        AUTOCURE_PROFILE='trusted-local', AUTOCURE_DATA_ROOT=data_root, DB_TYPE='sqlite', AI_PROVIDER='mock',
         ENABLE_EMAIL_NOTIFICATIONS='false', GIT_PULL_INTERVAL='0',
         PYTHON_DOTENV_DISABLED='1', PYTHONDONTWRITEBYTECODE='1',
         GITHUB_TOKEN='', GITHUB_WEBHOOK_SECRET='',

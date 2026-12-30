@@ -14,12 +14,12 @@ else:
 class AutoCureHandler(logging.Handler):
     """Call start_background() and await stop() on the owning event loop."""
 
-    def __init__(self, ws_url, level=logging.DEBUG, capacity=256, *, source_root=None, service_name=None, stream=None):
+    def __init__(self, ws_url, level=logging.DEBUG, capacity=256, *, source_root=None, service_name=None, stream=None, token=None):
         super().__init__(level)
         self.ws_url = ws_url
         self.source_root = Path(source_root or Path.cwd()).resolve()
         self.service_name = service_name
-        self.stream = stream or LogStream(ws_url, capacity)
+        self.stream = stream or LogStream(ws_url, capacity, token=token)
 
     @property
     def dropped(self):
@@ -61,9 +61,11 @@ class AutoCureHandler(logging.Handler):
 
 
 class _AttachedHandler(AutoCureHandler):
-    def __init__(self, logger, ws_url, service_name, source_root, capacity):
-        stream = SelfHealerClient(ws_url, service_name, capacity=capacity, source_root=source_root)
-        super().__init__(ws_url, logging.ERROR, source_root=source_root, service_name=service_name, stream=stream)
+    def __init__(self, logger, ws_url, service_name, source_root, capacity, token=None):
+        stream = SelfHealerClient(ws_url, service_name, capacity=capacity,
+                                  source_root=source_root, token=token)
+        super().__init__(ws_url, logging.ERROR, source_root=source_root,
+                         service_name=service_name, stream=stream)
         self.logger = logger
         self.stream.connect()
 
@@ -74,17 +76,19 @@ class _AttachedHandler(AutoCureHandler):
         super().close()
 
 
-def attach_autocure(ws_url=None, service_name=None, logger_name=None, *, source_root=None, capacity=256):
+def attach_autocure(ws_url=None, service_name=None, logger_name=None, *, source_root=None, capacity=256, token=None):
     """Forward ERROR+ from any thread. Close the returned handler at shutdown."""
     url = ws_url or os.getenv('AUTOCURE_WS_URL')
     if not url:
         logging.getLogger('autocure').warning('AUTOCURE_WS_URL is unset. Logging is disabled.')
         return None
     service = service_name or os.getenv('AUTOCURE_SERVICE', 'python-service')
+    effective_token = token or os.getenv('AUTOCURE_SERVICE_TOKEN')
     logger = logging.getLogger(logger_name)
     for handler in logger.handlers:
         if isinstance(handler, _AttachedHandler) and handler.ws_url == url:
             return handler
-    handler = _AttachedHandler(logger, url, service, source_root, capacity)
+    handler = _AttachedHandler(logger, url, service, source_root, capacity,
+                               token=effective_token)
     logger.addHandler(handler)
     return handler

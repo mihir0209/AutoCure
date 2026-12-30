@@ -4,10 +4,21 @@ WebSocket-based log streaming, AST analysis, and code review system.
 """
 
 import os
+import re
 from pathlib import Path
 from typing import Optional, Dict, List
 from pydantic import BaseModel, Field
 from dotenv import load_dotenv
+from access_control import parse_cors_origins, parse_cookie_secure
+from request_limits import parse_limit
+from token_crypto import TokenCryptoError, validate_fernet_key
+from runtime_profile import (
+    PROFILES,
+    StartupConfigurationError,
+    validate_bootstrap_credentials,
+    validate_profile_env,
+    validate_profile_settings,
+)
 
 # Load environment variables
 load_dotenv()
@@ -109,11 +120,11 @@ class GitHubConfig(BaseModel):
 
 class ServerConfig(BaseModel):
     """Server Configuration"""
-    host: str = "0.0.0.0"
+    host: str = "127.0.0.1"
     port: int = 9292
     websocket_path: str = "/ws/logs"
     api_prefix: str = "/api/v1"
-    cors_origins: List[str] = Field(default_factory=lambda: ["*"])
+    cors_origins: List[str] = Field(default_factory=list)
     jwt_secret: str = "change-this-jwt-secret-in-production"
     jwt_expiry_hours: int = 24
 
@@ -131,6 +142,11 @@ class RateLimitConfig(BaseModel):
     logs_per_second: int = 100
     prs_per_hour: int = 10
     api_calls_per_minute: int = 60
+    login_attempts_per_minute: int = 20
+    uploads_per_minute: int = 20
+    webhook_requests_per_minute: int = 120
+    analysis_requests_per_minute: int = 10
+    api_mutations_per_minute: int = 60
 
 
 class SystemConfig(BaseModel):
@@ -146,6 +162,23 @@ class SystemConfig(BaseModel):
     base_path: Path = Field(default_factory=lambda: Path(__file__).parent.parent)
     logs_path: Path = Field(default_factory=lambda: Path("logs"))
     temp_path: Path = Field(default_factory=lambda: Path("temp"))
+    profile: str = "production"
+    bind_non_loopback: str = ""
+    trusted_local_container: str = ""
+    bootstrap_admin_username: str = "admin"
+    bootstrap_admin_password: str = ""
+    cookie_secure: bool = True
+    token_key: str = Field(default="", repr=False)
+    token_key_previous: str = Field(default="", repr=False)
+    max_request_bytes: int = 2 * 1024 * 1024
+    max_upload_bytes: int = 20 * 1024 * 1024
+    max_zip_entries: int = 1000
+    max_zip_uncompressed_bytes: int = 50 * 1024 * 1024
+    max_zip_file_bytes: int = 5 * 1024 * 1024
+    max_ws_message_bytes: int = 262144
+    max_log_message_bytes: int = 8192
+    max_code_bytes: int = 512 * 1024
+    workers: int = 1
     
     model_config = {'arbitrary_types_allowed': True}
 
@@ -154,6 +187,50 @@ def load_config() -> SystemConfig:
     """Load configuration from environment variables"""
     
     base_path = Path(os.getenv('AUTOCURE_DATA_ROOT') or Path(__file__).parent.parent).resolve()
+    profile = os.getenv("AUTOCURE_PROFILE", "production")
+    cors_origins = parse_cors_origins(os.getenv("CORS_ORIGINS"), profile)
+    cookie_secure = parse_cookie_secure(os.getenv("AUTOCURE_COOKIE_SECURE"), profile)
+    max_request_bytes = parse_limit(os.getenv("AUTOCURE_MAX_REQUEST_BYTES"), "AUTOCURE_MAX_REQUEST_BYTES",
+                                    2 * 1024 * 1024, minimum=1024, maximum=50 * 1024 * 1024)
+    max_upload_bytes = parse_limit(os.getenv("AUTOCURE_MAX_UPLOAD_BYTES"), "AUTOCURE_MAX_UPLOAD_BYTES",
+                                   20 * 1024 * 1024, minimum=1024, maximum=100 * 1024 * 1024)
+    max_zip_entries = parse_limit(os.getenv("AUTOCURE_MAX_ZIP_ENTRIES"), "AUTOCURE_MAX_ZIP_ENTRIES",
+                                  1000, minimum=1, maximum=10000)
+    max_zip_uncompressed_bytes = parse_limit(
+        os.getenv("AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES"), "AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES",
+        50 * 1024 * 1024, minimum=1024, maximum=500 * 1024 * 1024)
+    max_zip_file_bytes = parse_limit(os.getenv("AUTOCURE_MAX_ZIP_FILE_BYTES"), "AUTOCURE_MAX_ZIP_FILE_BYTES",
+                                     5 * 1024 * 1024, minimum=1024, maximum=50 * 1024 * 1024)
+    max_ws_message_bytes = parse_limit(os.getenv("AUTOCURE_MAX_WS_MESSAGE_BYTES"), "AUTOCURE_MAX_WS_MESSAGE_BYTES",
+                                       262144, minimum=1024, maximum=10 * 1024 * 1024)
+    max_log_message_bytes = parse_limit(os.getenv("AUTOCURE_MAX_LOG_MESSAGE_BYTES"), "AUTOCURE_MAX_LOG_MESSAGE_BYTES",
+                                        8192, minimum=128, maximum=1024 * 1024)
+    raw_token_key = os.getenv("AUTOCURE_TOKEN_KEY")
+    raw_previous = os.getenv("AUTOCURE_TOKEN_KEY_PREVIOUS")
+    token_key = ""
+    token_key_previous = ""
+    try:
+        if raw_token_key is not None and raw_token_key != "":
+            token_key = validate_fernet_key(raw_token_key)
+        elif raw_token_key is None or raw_token_key == "":
+            if profile.strip() == "production":
+                raise ValueError("AUTOCURE_TOKEN_KEY is required in production")
+        if raw_previous is not None and raw_previous != "":
+            parts = [part.strip() for part in raw_previous.split(",") if part.strip()]
+            if not parts:
+                raise TokenCryptoError("Invalid token encryption key")
+            normalized = []
+            for part in parts:
+                key = validate_fernet_key(part)
+                if key not in normalized:
+                    normalized.append(key)
+            token_key_previous = ",".join(normalized)
+    except ValueError as exc:
+        if str(exc) == "AUTOCURE_TOKEN_KEY is required in production":
+            raise
+        raise ValueError("Invalid token encryption key") from None
+    except TokenCryptoError:
+        raise ValueError("Invalid token encryption key") from None
     
     ai_config = AIConfig(
         provider=os.getenv("AI_PROVIDER", "groq"),
@@ -190,6 +267,22 @@ def load_config() -> SystemConfig:
         db=int(os.getenv("REDIS_DB", "0")),
         max_connections=int(os.getenv("REDIS_MAX_CONNECTIONS", "50")),
     )
+
+    raw_workers = os.getenv("AUTOCURE_WORKERS")
+    if raw_workers is None or raw_workers == "":
+        workers = 1
+    else:
+        text = raw_workers.strip()
+        if not re.fullmatch(r"[0-9]+", text) or not 1 <= int(text) <= 32:
+            raise ValueError("AUTOCURE_WORKERS must be between 1 and 32")
+        workers = int(text)
+    if workers > 1:
+        if database_config.type != "postgres":
+            raise ValueError("AUTOCURE_WORKERS>1 requires DB_TYPE=postgres")
+        if not (redis_config.password or "").strip():
+            raise ValueError("AUTOCURE_WORKERS>1 requires authenticated Redis")
+        if os.getenv("UVICORN_RELOAD", "false").strip().lower() in ("1", "true"):
+            raise ValueError("AUTOCURE_WORKERS>1 cannot be combined with reload")
     
     email_config = EmailConfig(
         smtp_server=os.getenv("SMTP_SERVER", "smtp.gmail.com"),
@@ -208,10 +301,11 @@ def load_config() -> SystemConfig:
     )
     
     server_config = ServerConfig(
-        host=os.getenv("SERVER_HOST", "0.0.0.0"),
+        host=os.getenv("SERVER_HOST", "127.0.0.1"),
         port=int(os.getenv("SERVER_PORT", "9292")),
         websocket_path=os.getenv("WEBSOCKET_PATH", "/ws/logs"),
         api_prefix=os.getenv("API_PREFIX", "/api/v1"),
+        cors_origins=cors_origins,
         jwt_secret=os.getenv("JWT_SECRET", "change-this-jwt-secret-in-production"),
         jwt_expiry_hours=int(os.getenv("JWT_EXPIRY_HOURS", "24")),
     )
@@ -241,6 +335,22 @@ def load_config() -> SystemConfig:
         base_path=base_path,
         logs_path=base_path / "logs",
         temp_path=base_path / "temp",
+        profile=profile,
+        bind_non_loopback=os.getenv("AUTOCURE_BIND_NON_LOOPBACK", ""),
+        trusted_local_container=os.getenv("AUTOCURE_TRUSTED_LOCAL_CONTAINER", ""),
+        bootstrap_admin_username=os.getenv("AUTOCURE_BOOTSTRAP_ADMIN_USERNAME", "admin"),
+        bootstrap_admin_password=os.getenv("AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD", ""),
+        cookie_secure=cookie_secure,
+        token_key=token_key,
+        token_key_previous=token_key_previous,
+        max_request_bytes=max_request_bytes,
+        max_upload_bytes=max_upload_bytes,
+        max_zip_entries=max_zip_entries,
+        max_zip_uncompressed_bytes=max_zip_uncompressed_bytes,
+        max_zip_file_bytes=max_zip_file_bytes,
+        max_ws_message_bytes=max_ws_message_bytes,
+        max_log_message_bytes=max_log_message_bytes,
+        workers=workers,
     )
 
 

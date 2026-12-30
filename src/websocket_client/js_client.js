@@ -42,14 +42,18 @@ function requestFields(req) {
 
 class SelfHealerClient extends EventEmitter {
     constructor({ serverUrl, serviceName = 'unknown', autoReconnect = true, reconnectDelay = 5000,
-                  capacity = 256, sourceRoot = process.cwd() }) {
+                  capacity = 256, sourceRoot = process.cwd(), token = null }) {
         super();
         if (!Number.isInteger(capacity) || capacity < 1 || !Number.isFinite(reconnectDelay) || reconnectDelay <= 0) {
             throw new RangeError('Expected positive capacity and reconnectDelay');
         }
+        if (token != null && typeof token !== 'string') {
+            throw new TypeError('token must be a string');
+        }
         this.serverUrl = serverUrl;
         this.serviceName = serviceName;
         this.sourceRoot = path.resolve(sourceRoot);
+        this.token = token || null;
         this.autoReconnect = autoReconnect;
         this.reconnectDelay = reconnectDelay;
         this.capacity = capacity;
@@ -68,7 +72,9 @@ class SelfHealerClient extends EventEmitter {
         if (this.ws) return;
         clearTimeout(this.reconnectTimeout);
         this.reconnectTimeout = null;
-        const socket = new WebSocket(this.serverUrl, { handshakeTimeout: 3000 });
+        const options = { handshakeTimeout: 3000 };
+        if (this.token) options.headers = { Authorization: `Bearer ${this.token}` };
+        const socket = new WebSocket(this.serverUrl, options);
         this.ws = socket;
         socket.on('open', () => {
             if (socket !== this.ws) return;

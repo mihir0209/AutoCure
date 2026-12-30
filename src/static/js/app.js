@@ -130,6 +130,18 @@ async function copyToClipboard(text, btn) {
 
 async function api(url, opts = {}) {
   const headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers);
+  const method = ((opts.method || 'GET') + '').toUpperCase();
+  if (['GET', 'HEAD', 'OPTIONS'].indexOf(method) === -1 && !opts.headers?.['X-CSRF-Token'] && !opts.headers?.['x-csrf-token']) {
+    var csrf = '';
+    document.cookie.split('; ').forEach(function(pair) {
+      var parts = pair.split('=');
+      if (parts[0] === 'csrf_token') csrf = decodeURIComponent(parts.slice(1).join('='));
+    });
+    try {
+      var target = new URL(url, location.href);
+      if (csrf && target.origin === location.origin) headers['X-CSRF-Token'] = csrf;
+    } catch (e) { /* leave request unchanged for malformed URLs */ }
+  }
   const response = await fetch(url, { ...opts, headers });
   if (!response.ok) {
     const body = await response.json().catch(() => null);

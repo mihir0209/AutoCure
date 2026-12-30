@@ -2,6 +2,7 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     environment:
       POSTGRES_DB: ${DB_NAME:-selfhealer}
       POSTGRES_USER: ${DB_USER:-postgres}
@@ -18,7 +19,11 @@ services:
   redis:
     image: redis:7.4-alpine
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+      REDISCLI_AUTH: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}"]
     volumes:
       - redis_data:/data
     healthcheck:
@@ -33,6 +38,13 @@ services:
       dockerfile: Dockerfile
     restart: unless-stopped
     stop_grace_period: 30s
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    tmpfs: ["/tmp:size=64m,noexec,nosuid"]
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 2.0
     depends_on:
       postgres:
         condition: service_healthy
@@ -44,8 +56,12 @@ services:
       SERVER_HOST: 0.0.0.0
       SERVER_PORT: "9292"
       WEB_CONCURRENCY: "1"
+      AUTOCURE_WORKERS: "1"
       UVICORN_RELOAD: "false"
       AUTOCURE_DATA_ROOT: /app
+      AUTOCURE_PROFILE: trusted-local
+      AUTOCURE_TRUSTED_LOCAL_CONTAINER: "1"
+      AUTOCURE_BIND_NON_LOOPBACK: "0"
       PYTHON_DOTENV_DISABLED: "1"
       AI_PROVIDER: ${AI_PROVIDER:-mock}
       ENABLE_EMAIL_NOTIFICATIONS: ${ENABLE_EMAIL_NOTIFICATIONS:-false}
@@ -59,7 +75,7 @@ services:
       REDIS_HOST: redis
       REDIS_PORT: "6379"
       REDIS_DB: "0"
-      REDIS_PASSWORD: ""
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
       WAIT_FOR_SERVICES_TIMEOUT: ${WAIT_FOR_SERVICES_TIMEOUT:-120}
     volumes:
       - ./logs:/app/logs

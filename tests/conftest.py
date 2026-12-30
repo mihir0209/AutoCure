@@ -16,9 +16,53 @@ from httpx import AsyncClient
 
 _root = tempfile.TemporaryDirectory(prefix='autocure-tests-')
 _root_path = Path(_root.name).resolve()
-os.environ.update(AUTOCURE_DATA_ROOT=str(_root_path), DB_TYPE='sqlite', AI_PROVIDER='mock',
+_H2A_KEYS = {
+    'AUTOCURE_PROFILE', 'AUTOCURE_BIND_NON_LOOPBACK', 'AUTOCURE_TRUSTED_LOCAL_CONTAINER',
+    'AUTOCURE_BOOTSTRAP_ADMIN_USERNAME', 'AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD',
+    'CORS_ORIGINS', 'AUTOCURE_COOKIE_SECURE',
+    'AUTOCURE_TOKEN_KEY', 'AUTOCURE_TOKEN_KEY_PREVIOUS',
+    'AUTOCURE_MAX_REQUEST_BYTES', 'AUTOCURE_MAX_UPLOAD_BYTES',
+    'AUTOCURE_MAX_ZIP_ENTRIES', 'AUTOCURE_MAX_ZIP_UNCOMPRESSED_BYTES',
+    'AUTOCURE_MAX_ZIP_FILE_BYTES', 'AUTOCURE_MAX_WS_MESSAGE_BYTES',
+    'AUTOCURE_MAX_LOG_MESSAGE_BYTES', 'AUTOCURE_WORKERS',
+}
+for _key in list(os.environ):
+    if _key.upper() in _H2A_KEYS:
+        del os.environ[_key]
+os.environ.update(AUTOCURE_PROFILE='trusted-local', AUTOCURE_DATA_ROOT=str(_root_path), DB_TYPE='sqlite', AI_PROVIDER='mock',
                   ENABLE_EMAIL_NOTIFICATIONS='false', GIT_PULL_INTERVAL='0', GITHUB_TOKEN='',
                   GITHUB_WEBHOOK_SECRET='', PYTHON_DOTENV_DISABLED='1')
+
+
+@pytest.fixture(autouse=True)
+def _reset_local_rate_limits():
+    from request_limits import reset_local_rate_limiter
+    reset_local_rate_limiter()
+    yield
+    reset_local_rate_limiter()
+
+
+@pytest.fixture(autouse=True)
+def _clear_active_job_store_rows():
+    def clear_rows():
+        import sys
+        job_store = sys.modules.get('database.job_store')
+        if job_store is None:
+            return
+        store = getattr(job_store, '_store', None)
+        if not isinstance(store, getattr(job_store, 'JobStore', ())):
+            return
+        try:
+            import sqlite3
+            with sqlite3.connect(store.db_path) as conn:
+                conn.execute('DELETE FROM jobs')
+                conn.commit()
+        except Exception:
+            pass
+
+    clear_rows()
+    yield
+    clear_rows()
 
 
 def pytest_unconfigure(config):
@@ -53,7 +97,7 @@ def make_log(
 def offline_server(tmp_path_factory):
     import main
     from database.redis_service import redis_service
-    from database import report_store, token_store
+    from database import report_store, token_store, job_store
     from services.github_service import GitHubService
     from utils.models import RepositoryInfo
 
@@ -70,11 +114,21 @@ def offline_server(tmp_path_factory):
     with (patch.object(main, 'get_github_service', return_value=github),
           patch.object(redis_service, 'initialize', AsyncMock()),
           patch.object(token_store, '_token_store', token_store.TokenStore(data / 'tokens.db')),
+          patch.object(job_store, '_store', job_store.JobStore(data / 'jobs.db')),
           patch.object(report_store, '_store', report_store.ReportStore(data / 'reports.db'))):
         yield main, github, repo
     main.user_registrations.clear()
     main.user_repos.clear()
     main._registration_owners.clear()
+    main._publishing_reports.clear()
+    main._publishing_claim_owners.clear()
+    main._registration_state_lock = None
+    main._checkout_local_locks.clear()
+    main._checkout_holder_tasks.clear()
+    main._checkout_attach_requests.clear()
+    main._checkout_attachment_tasks.clear()
+    main._checkout_attach_failures.clear()
+    job_store.reset_job_store_for_tests()
 
 
 @contextmanager

@@ -40,9 +40,10 @@ def preflight(mode):
         'GIT_ALLOW_PROTOCOL': 'file', 'AI_PROVIDER': 'mock', 'ENABLE_EMAIL_NOTIFICATIONS': 'false',
         'GIT_PULL_INTERVAL': '0', 'AUTOCURE_DATA_ROOT': '/app', 'DB_TYPE': 'postgres',
         'DB_HOST': 'postgres', 'DB_PORT': '5432', 'REDIS_HOST': 'redis', 'REDIS_PORT': '6379',
-        'REDIS_DB': '0', 'REDIS_PASSWORD': '',
+        'REDIS_DB': '0',
     }.items():
         assert os.getenv(key) == expected, f'Unexpected verifier setting: {key}'
+    assert os.getenv('REDIS_PASSWORD'), 'Missing verifier Redis password'
     for path in APP.rglob('*'):
         # The seed creates two Git working trees on the writable binds.
         if mode == 'restore' and path.name == '.git' and (
@@ -116,7 +117,7 @@ def error_entry():
 
 def send_log(cache, entry):
     def buffered():
-        latest = json.loads(cache.lindex(f'logs:{USER}:', 0) or '{}')
+        latest = json.loads(cache.lindex(f'autocure:logs:{USER}', -1) or '{}')
         return latest.get('message') == entry['message'] and latest.get('level') == entry['level']
 
     with connect(WS, proxy=None, open_timeout=5, close_timeout=2) as ws:
@@ -129,6 +130,7 @@ def send_log(cache, entry):
             assert event['payload']['email_sent'] is False, 'Unexpected mail delivery'
             rid = event['payload']['report_id']
         wait_for(buffered, 'WebSocket log missing from Redis')
+        assert not cache.exists(f'logs:{USER}:'), 'Legacy log buffer was written'
         return rid
 
 
@@ -182,7 +184,10 @@ def run(mode, http, cache):
     assert status['ai_provider'] == 'mock', 'Application must use mock AI'
     seed = mode == 'seed'
     if seed:
-        assert not STATE.exists() and not cache.exists(SENTINEL, f'logs:{USER}:'), 'Stale seed state'
+        assert not STATE.exists() and not cache.exists(
+            SENTINEL, f'logs:{USER}:', f'autocure:logs:{USER}',
+            f'autocure:live:connection:{USER}'), 'Stale seed state'
+        assert not cache.keys('autocure:live:connection:*'), 'Stale live connection state'
         register(http)
     path, head = checkout(http)
     marker = path / 'checkout-marker.txt'
@@ -220,6 +225,7 @@ if __name__ == '__main__':
         with (
             httpx.Client(base_url='http://127.0.0.1:9292', trust_env=False, follow_redirects=False, timeout=5) as client,
             Redis(host='redis', socket_timeout=3, socket_connect_timeout=3,
+                  password=os.environ['REDIS_PASSWORD'],
                   decode_responses=True, retry=Retry(NoBackoff(), 0)) as redis,
         ):
             result = run(sys.argv[1], client, redis)
