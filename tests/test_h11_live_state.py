@@ -910,3 +910,126 @@ async def test_registration_lifecycle_clears_durable_logs_and_sync_is_local_only
         except Exception:
             pass
         fake.lists.pop(f'autocure:logs:{uid}', None)
+
+
+@pytest.mark.asyncio
+async def test_renew_stale_claim_release_failure_retries_via_pending_set(
+        redis_env, monkeypatch):
+    main, fake, service = redis_env
+    manager = main.ConnectionManager()
+    ws = FakeSocket()
+    manager.register_connection(ws, 'stale-release', connection_id='stale-cid')
+    assert await manager.claim_live_socket(
+        ws, 'stale-release', 'stale-cid') is True
+    value = fake.data[live_connection_key('stale-release')]
+    manager.websockets['stale-release'] = FakeSocket()
+    original_release = main.release_live_connection
+    calls = []
+
+    async def flaky_release(redis, service_id, claim_value):
+        calls.append((service_id, claim_value))
+        if len(calls) <= 2:
+            raise RuntimeError('redis down')
+        return await original_release(redis, service_id, claim_value)
+
+    monkeypatch.setattr(main, 'release_live_connection', flaky_release)
+    await manager.renew_live_claims(fake)
+    assert ws not in manager.live_claims
+    assert ('stale-release', value) in manager.live_claim_releases
+    tasks = list(manager.live_release_tasks)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert len(calls) == 2
+    assert ('stale-release', value) in manager.live_claim_releases
+    await manager.drain_pending_claim_releases(fake)
+    assert calls[-1] == ('stale-release', value)
+    assert ('stale-release', value) not in manager.live_claim_releases
+    assert live_connection_key('stale-release') not in fake.data
+
+
+@pytest.mark.asyncio
+async def test_clear_tail_removed_after_success_and_failure(redis_env,
+                                                            monkeypatch):
+    main, fake, service = redis_env
+    manager = main.ConnectionManager()
+    for uid in ('tail-ok', 'tail-fail'):
+        manager.add_log(uid, LogEntry(level='INFO', user_id=uid, message=uid))
+    await manager.flush_all_service_log_writes()
+    assert await manager.clear_service_logs(
+        'tail-ok', publish=False, best_effort=False) is True
+    assert 'tail-ok' not in manager._log_write_tails
+    assert 'autocure:logs:tail-ok' not in fake.lists
+    monkeypatch.setattr(cache_module, 'clear_service_logs',
+                        AsyncMock(return_value=False))
+    assert await manager.clear_service_logs(
+        'tail-fail', publish=False, best_effort=False) is False
+    assert 'tail-fail' not in manager._log_write_tails
+    assert [entry.message for entry in manager.log_buffers['tail-fail']] == [
+        'tail-fail']
+
+
+@pytest.mark.asyncio
+async def test_trigger_analysis_reads_durable_logs_after_restart(
+        redis_env, offline_server, monkeypatch):
+    main, fake, service = redis_env
+    uid = 'h11-durable-analysis'
+    _add_registration(main, uid)
+    manager = main.manager
+    manager.add_log(uid, LogEntry(
+        level='ERROR', user_id=uid, message='durable analysis error'))
+    await manager.flush_service_log_writes(uid)
+    manager.log_buffers.pop(uid, None)
+    manager._has_errors.pop(uid, None)
+    manager._log_sequences.pop(uid, None)
+    analyze = AsyncMock(return_value={'status': 'completed', 'report_id': 'rid'})
+    monkeypatch.setattr(main, 'analyze_error', analyze)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=main.app),
+                               base_url='http://testserver') as http:
+            response = await http.post(f'/api/v1/analyze/{uid}')
+        assert response.status_code == 200
+        body = response.json()
+        assert body['status'] == 'queued' and body['error_count'] == 1
+        assert analyze.await_count == 1
+    finally:
+        _cleanup_registration(main, uid)
+        manager._log_sequences.pop(uid, None)
+        manager._log_write_tails.pop(uid, None)
+        manager._log_write_failed.pop(uid, None)
+        fake.lists.pop(f'autocure:logs:{uid}', None)
+
+
+@pytest.mark.asyncio
+async def test_trigger_analysis_revalidates_registration_after_durable_read(
+        redis_env, offline_server, monkeypatch):
+    main, fake, service = redis_env
+    uid = 'h11-analysis-revalidate'
+    _add_registration(main, uid)
+    manager = main.manager
+    manager.add_log(uid, LogEntry(
+        level='ERROR', user_id=uid, message='replace during read'))
+    await manager.flush_service_log_writes(uid)
+    original_get = manager.get_service_logs
+
+    async def replace_during_read(user_id):
+        logs = await original_get(user_id)
+        main.user_registrations.pop(user_id, None)
+        main._registration_owners.pop(user_id, None)
+        return logs
+
+    monkeypatch.setattr(manager, 'get_service_logs', replace_during_read)
+    analyze = AsyncMock(return_value={'status': 'completed', 'report_id': 'rid'})
+    monkeypatch.setattr(main, 'analyze_error', analyze)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=main.app),
+                               base_url='http://testserver') as http:
+            response = await http.post(f'/api/v1/analyze/{uid}')
+        assert response.status_code == 409
+        assert analyze.await_count == 0
+        assert not main.get_job_store().list_jobs(kind=main.ANALYSIS_JOB_KIND)
+    finally:
+        _cleanup_registration(main, uid)
+        manager._log_sequences.pop(uid, None)
+        manager._log_write_tails.pop(uid, None)
+        manager._log_write_failed.pop(uid, None)
+        fake.lists.pop(f'autocure:logs:{uid}', None)
