@@ -152,6 +152,7 @@ class _FakePGDatabase:
     def __init__(self):
         self.users = {}
         self.sessions = {}
+        self.service_tokens = {}
         self.next_user_id = 1
         self.next_conn_id = 1
         self.connections = []
@@ -195,6 +196,8 @@ class _FakePGCursor:
             if 'autocure_auth_schema' in text:
                 db.schema_holder = threading.get_ident()
             return
+        if text.startswith('SELECT pg_advisory_xact_lock'):
+            return
         if text.startswith('SELECT pg_advisory_unlock'):
             lock = db.schema_lock if 'autocure_auth_schema' in text else db.bootstrap_lock
             if 'autocure_auth_schema' in text:
@@ -203,12 +206,41 @@ class _FakePGCursor:
                 db.schema_holder = None
             lock.release()
             return
-        if text.startswith('CREATE TABLE') or text.startswith('ALTER TABLE'):
+        if text.startswith('CREATE TABLE') or text.startswith('ALTER TABLE') or text.startswith('CREATE INDEX'):
             if db.schema_holder != threading.get_ident():
                 db.schema_violations += 1
             return
         if text.startswith('SELECT COUNT(*) FROM auth_users'):
             self._rows = [(len(db.users),)]
+        elif text.startswith('SELECT st.service_id'):
+            token = db.service_tokens.get(params[0])
+            user = db.users.get(token['username']) if token else None
+            self._rows = ([dict(token)]
+                          if token and user and not user.get('disabled', False)
+                          else [])
+        elif text.startswith('DELETE FROM service_tokens WHERE service_id'):
+            matches = {h: row for h, row in db.service_tokens.items()
+                       if row['service_id'] == params[0]}
+            for h in matches:
+                db.service_tokens.pop(h, None)
+            self._rows = [(h,) for h in matches]
+            self.rowcount = len(matches)
+        elif text.startswith('DELETE FROM service_tokens WHERE username'):
+            matches = {h: row for h, row in db.service_tokens.items()
+                       if row['username'] == params[0]}
+            for h in matches:
+                db.service_tokens.pop(h, None)
+            self._rows = [(h,) for h in matches]
+            self.rowcount = len(matches)
+        elif text.startswith('INSERT INTO service_tokens'):
+            db.service_tokens[params[0]] = {
+                'token_hash': params[0], 'service_id': params[1],
+                'username': params[2], 'created_at': params[3],
+            }
+            self.rowcount = 1
+        elif text.startswith('SELECT token_hash FROM service_tokens WHERE username'):
+            self._rows = sorted((h,) for h, row in db.service_tokens.items()
+                                if row['username'] == params[0])
         elif text.startswith('SELECT * FROM auth_users WHERE username = %s'):
             row = db.users.get(params[0])
             self._rows = [dict(row)] if row else []
@@ -283,6 +315,8 @@ class _FakePGCursor:
             keys = [h for h, (u, _) in db.sessions.items() if u == params[0]]
             for h in keys:
                 db.sessions.pop(h, None)
+            if 'RETURNING' in text:
+                self._rows = [(h,) for h in keys]
             self.rowcount = len(keys)
         elif text.startswith('DELETE FROM auth_sessions'):
             self.rowcount = len(db.sessions)
@@ -304,9 +338,17 @@ class _FakePGConnection:
         db.next_conn_id += 1
         self.autocommit = False
         self.closed = False
+        self.commits = 0
+        self.rollbacks = 0
 
     def cursor(self, cursor_factory=None):
         return _FakePGCursor(self)
+
+    def commit(self):
+        self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
 
     def close(self):
         self.closed = True
@@ -1397,3 +1439,94 @@ async def test_multi_worker_registration_sync_converges(offline_server, tmp_path
         assert main.user_registrations['dist-missing'].repo_token == reg['repo_token']
         restored = await http.get('/api/v1/user/dist-missing')
         assert restored.status_code == 200 and restored.json()['repo_url'] == reg['repo_url']
+
+
+def test_pg_service_token_store_parity_transactions_and_schema(monkeypatch):
+    from database import pg_auth
+    db = _FakePGDatabase()
+    pg_auth = _fake_pg(monkeypatch, db)
+    manager = pg_auth.PgAuthManager(profile='production')
+    manager.create_user('alice', 'alice-pass-123', role='viewer')
+    alice = manager.get_user_by_username('alice')
+
+    before_conns = len(db.connections)
+    raw, old = manager.rotate_service_token('pg-svc', 'alice')
+    assert old == [] and raw.startswith('acs_')
+    assert _hash(raw) in db.service_tokens
+    assert raw not in str(db.service_tokens)
+    record = manager.verify_service_token(raw)
+    assert record.service_id == 'pg-svc' and record.username == 'alice'
+    tx_conns = db.connections[before_conns:]
+    assert tx_conns and any(c.commits == 1 and c.autocommit is False
+                            for c in tx_conns)
+
+    raw2, old2 = manager.rotate_service_token('pg-svc', 'alice')
+    assert old2 == [_hash(raw)]
+    assert manager.verify_service_token(raw) is None
+    assert manager.verify_service_token(raw2).service_id == 'pg-svc'
+    assert manager.revoked_service_token_hashes('alice') == [_hash(raw2)]
+    db.users['alice']['disabled'] = True
+    assert manager.verify_service_token(raw2) is None
+    db.users['alice']['disabled'] = False
+
+    session = manager.create_session(alice)
+    before_conns = len(db.connections)
+    deleted, session_hashes, service_hashes = (
+        manager.delete_user_with_revoked_hashes(alice.id))
+    assert deleted is True
+    assert session_hashes == [_hash(session)]
+    assert service_hashes == [_hash(raw2)]
+    assert not db.service_tokens and not db.sessions
+    assert any(c.commits == 1 and c.autocommit is False
+               for c in db.connections[before_conns:])
+
+    texts = [query[2] for query in db.queries]
+    assert any('CREATE TABLE IF NOT EXISTS service_tokens' in text for text in texts)
+    assert any('CREATE INDEX IF NOT EXISTS idx_service_tokens_username' in text
+               for text in texts)
+    assert any(text.startswith('SELECT pg_advisory_xact_lock') for text in texts)
+
+    # Transaction rollback path: failure before any mutation rolls back/closes.
+    manager.create_user('bob', 'bob-pass-123', role='viewer')
+    raw_rb, _ = manager.rotate_service_token('pg-svc-rb', 'bob')
+    original_connect = pg_auth.psycopg2.connect
+    created = []
+
+    class FailCursor(_FakePGCursor):
+        def execute(self, sql, params=()):
+            if sql.startswith('SELECT pg_advisory_xact_lock'):
+                raise RuntimeError('lock failure')
+            return super().execute(sql, params)
+
+    class FailConnection(_FakePGConnection):
+        def cursor(self, cursor_factory=None):
+            return FailCursor(self)
+
+    def failing_connect(**kwargs):
+        connection = FailConnection(db)
+        db.connections.append(connection)
+        created.append(connection)
+        return connection
+
+    monkeypatch.setattr(pg_auth.psycopg2, 'connect', failing_connect)
+    with pytest.raises(RuntimeError, match='lock failure'):
+        manager.rotate_service_token('pg-svc-rb', 'bob')
+    assert created and created[-1].rollbacks == 1
+    assert created[-1].commits == 0 and created[-1].closed is True
+    monkeypatch.setattr(pg_auth.psycopg2, 'connect', original_connect)
+    assert manager.verify_service_token(raw_rb).service_id == 'pg-svc-rb'
+
+    # Revoke and delete-user transaction rollback paths.
+    for label, operation in (
+        ('revoke', lambda: manager.revoke_service_token('pg-svc-rb')),
+        ('delete', lambda: manager.delete_user_with_revoked_hashes(
+            manager.get_user_by_username('bob').id)),
+    ):
+        created.clear()
+        monkeypatch.setattr(pg_auth.psycopg2, 'connect', failing_connect)
+        with pytest.raises(RuntimeError, match='lock failure'):
+            operation()
+        assert created and created[-1].rollbacks == 1
+        assert created[-1].commits == 0 and created[-1].closed is True
+        monkeypatch.setattr(pg_auth.psycopg2, 'connect', original_connect)
+        assert manager.verify_service_token(raw_rb).service_id == 'pg-svc-rb'

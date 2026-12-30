@@ -2,16 +2,22 @@
 PostgreSQL-backed AuthManager — same interface as auth.AuthManager.
 """
 
+import hmac
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from contextlib import closing
+from contextlib import closing, contextmanager
 from typing import Callable, Dict, Optional
 
 import psycopg2
 import psycopg2.extras
 
-from auth import SESSION_TTL_SECONDS, hash_password, new_session_token, row_disabled, verify_password
+from auth import (
+    SERVICE_TOKEN_MAX_LENGTH, SESSION_TTL_SECONDS, ServiceToken,
+    _service_token_hash, hash_password, new_service_token,
+    new_session_token, row_disabled, valid_service_token_format,
+    verify_password,
+)
 from config import get_config
 from runtime_profile import PROFILES, validate_bootstrap_credentials
 from utils.logger import setup_colored_logger
@@ -62,6 +68,25 @@ class PgAuthManager:
         c.autocommit = True
         return closing(c)
 
+    @contextmanager
+    def _tx_conn(self):
+        c = psycopg2.connect(**self._connection)
+        c.autocommit = False
+        try:
+            yield c
+            c.commit()
+        except Exception:
+            try:
+                c.rollback()
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
+
     def _ensure_schema(self):
         with self._conn() as conn:
             with conn.cursor() as cur:
@@ -85,6 +110,18 @@ class PgAuthManager:
                         expires_at DOUBLE PRECISION NOT NULL
                     )
                 """)
+                cur.execute("""
+                    CREATE TABLE IF NOT EXISTS service_tokens (
+                        token_hash TEXT PRIMARY KEY,
+                        service_id TEXT NOT NULL UNIQUE,
+                        username TEXT NOT NULL,
+                        created_at TEXT NOT NULL
+                    )
+                """)
+                cur.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_service_tokens_username "
+                    "ON service_tokens(username)"
+                )
         logger.info("PG auth schema ready")
 
     def _seed_admin(self):
@@ -140,24 +177,132 @@ class PgAuthManager:
                      disabled=row_disabled(r)) for r in rows]
 
     def delete_user(self, user_id: int) -> bool:
-        with self._conn() as conn:
+        return self.delete_user_with_revoked_hashes(user_id)[0]
+
+    def delete_user_with_revoked_hashes(
+            self, user_id: int) -> tuple[bool, list[str], list[str]]:
+        session_hashes: list[str] = []
+        service_hashes: list[str] = []
+        username = None
+        with self._tx_conn() as conn:
             with conn.cursor() as cur:
                 cur.execute(
-                    "SELECT username FROM auth_users WHERE id = %s AND username != 'admin'",
+                    "SELECT pg_advisory_xact_lock("
+                    "hashtext('autocure_service_token_mutations'))"
+                )
+                cur.execute(
+                    "SELECT username FROM auth_users "
+                    "WHERE id = %s AND username != 'admin'",
                     (user_id,),
                 )
                 row = cur.fetchone()
                 if not row:
-                    return False
+                    return False, [], []
                 username = row[0]
+                cur.execute(
+                    "DELETE FROM service_tokens WHERE username = %s "
+                    "RETURNING token_hash",
+                    (username,),
+                )
+                service_hashes = [r[0] for r in cur.fetchall()]
+                cur.execute(
+                    "DELETE FROM auth_sessions WHERE username = %s "
+                    "RETURNING token_hash",
+                    (username,),
+                )
+                session_hashes = [r[0] for r in cur.fetchall()]
                 cur.execute(
                     "DELETE FROM auth_users WHERE id = %s AND username != 'admin'",
                     (user_id,),
                 )
-                deleted = cur.rowcount == 1
-        if deleted:
-            self.delete_user_sessions(username)
-        return deleted
+                if cur.rowcount != 1:
+                    raise RuntimeError("User deletion changed concurrently")
+        if username:
+            self._sessions = {
+                k: v for k, v in self._sessions.items()
+                if v[0].username != username
+            }
+        return True, session_hashes, service_hashes
+
+    def rotate_service_token(self, service_id: str,
+                             username: str) -> tuple[str, list[str]]:
+        if (not isinstance(service_id, str) or not isinstance(username, str)
+                or not service_id or not username
+                or len(service_id) > SERVICE_TOKEN_MAX_LENGTH):
+            raise ValueError("Invalid service token binding")
+        raw_token = new_service_token()
+        token_hash = _service_token_hash(raw_token)
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._tx_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock("
+                    "hashtext('autocure_service_token_mutations'))"
+                )
+                cur.execute(
+                    "DELETE FROM service_tokens WHERE service_id = %s "
+                    "RETURNING token_hash",
+                    (service_id,),
+                )
+                old_hashes = [r[0] for r in cur.fetchall()]
+                cur.execute(
+                    "INSERT INTO service_tokens "
+                    "(token_hash, service_id, username, created_at) "
+                    "VALUES (%s, %s, %s, %s)",
+                    (token_hash, service_id, username, created_at),
+                )
+        return raw_token, old_hashes
+
+    def verify_service_token(self, token: str) -> Optional[ServiceToken]:
+        if not valid_service_token_format(token):
+            return None
+        expected = _service_token_hash(token)
+        with self._conn() as conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(
+                    "SELECT st.service_id, st.username, st.token_hash, st.created_at "
+                    "FROM service_tokens st JOIN auth_users u "
+                    "ON u.username = st.username "
+                    "WHERE st.token_hash = %s AND u.disabled = FALSE",
+                    (expected,),
+                )
+                row = cur.fetchone()
+        if not row or not hmac.compare_digest(str(row["token_hash"]), expected):
+            return None
+        return ServiceToken(
+            service_id=row["service_id"],
+            username=row["username"],
+            token_hash=row["token_hash"],
+            created_at=row["created_at"],
+        )
+
+    def revoke_service_token(self, service_id: str) -> list[str]:
+        if not isinstance(service_id, str) or not service_id:
+            return []
+        with self._tx_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT pg_advisory_xact_lock("
+                    "hashtext('autocure_service_token_mutations'))"
+                )
+                cur.execute(
+                    "DELETE FROM service_tokens WHERE service_id = %s "
+                    "RETURNING token_hash",
+                    (service_id,),
+                )
+                return [r[0] for r in cur.fetchall()]
+
+    def revoked_service_token_hashes(self, username: str) -> list[str]:
+        if not isinstance(username, str) or not username:
+            return []
+        with self._conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT token_hash FROM service_tokens WHERE username = %s "
+                    "ORDER BY token_hash",
+                    (username,),
+                )
+                return [row[0] for row in cur.fetchall()]
 
     def get_user_by_username(self, username: str) -> Optional[User]:
         with self._conn() as conn:

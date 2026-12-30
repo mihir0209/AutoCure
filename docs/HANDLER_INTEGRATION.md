@@ -4,9 +4,9 @@
 
 Use one active connection per service ID. A second connection replaces the first. For multiple workers, give each sender its own registration or forward logs through one shared process. A path such as `src/catalog.py` must identify the same source on the registered branch.
 
-The examples below use the permissive trusted-local profile. Production `/ws/logs/{user_id}` requires a session (same-origin cookie or `Authorization: Bearer <session_token>`), a registered/visible service ID for the authenticated account, and a same-host Origin when Origin is present; bundled clients do not add auth headers/cookies themselves, so production senders need a custom WebSocket transport/wrapper that supplies the session header or cookie. See [H9 security residuals](development/H9_SECURITY_RESIDUALS.md).
+The examples below use the permissive trusted-local profile. Production `/ws/logs/{user_id}` accepts either a human session (same-origin cookie or `Authorization: Bearer <session_token>`) or an admin-provisioned scoped service token (`Authorization: Bearer acs_...` from `POST /api/v1/repo/{id}/service-token`) for a registered/visible service, plus a same-host Origin when Origin is present. Prefer service tokens for senders: pass `token=` to Python `SelfHealerClient`/`AutoCureHandler` or `attach_autocure`, `token` to Node `SelfHealerClient`/`attach`, or set `AUTOCURE_SERVICE_TOKEN` for the adapters. See [H9 security residuals](development/H9_SECURITY_RESIDUALS.md) and [H10 service tokens](development/H10_SERVICE_TOKENS.md).
 
-The logging adapters read `AUTOCURE_WS_URL` and `AUTOCURE_SERVICE` from the process environment. Set them before startup or pass the values in code. The adapters do not load `.env` files themselves. The bundled [demo launcher](../README.md#run-the-demos) uses its own URL settings.
+The logging adapters read `AUTOCURE_WS_URL`, `AUTOCURE_SERVICE` and optional `AUTOCURE_SERVICE_TOKEN` from the process environment. Set them before startup or pass the values in code. The adapters do not load `.env` files themselves. The bundled [demo launcher](../README.md#run-the-demos) uses its own URL settings.
 
 To exercise all seven paths against a temporary AutoCure server, follow the
 [integration setup](DEVELOPMENT.md#opt-in-integration-checks) and run
@@ -185,7 +185,7 @@ Call `shutdown()` when the service stops. Inspect `connected`, `dropped`, `lastE
 
 ## Raw WebSocket protocol
 
-Connect to `/ws/logs/{user_id}` using `ws` or `wss`. In production, the service ID must be registered and visible to the authenticated account, and the handshake must carry a same-origin session cookie or `Authorization: Bearer <session_token>` plus a same-host `Origin` when Origin is present (trusted-local remains unauthenticated). Send one JSON object per text or UTF-8 binary frame. For example, a service with a failing lookup at `src/catalog.py` line 12 could send this frame.
+Connect to `/ws/logs/{user_id}` using `ws` or `wss`. In production, the service ID must be registered and visible to the authenticated account, and the handshake must carry a same-host Origin when Origin is present plus either a same-origin session cookie, `Authorization: Bearer <session_token>`, or a scoped admin-provisioned `Authorization: Bearer acs_...` service token (service tokens cannot access HTTP APIs or `/ws/dashboard`; trusted-local remains unauthenticated). Send one JSON object per text or UTF-8 binary frame. For example, a service with a failing lookup at `src/catalog.py` line 12 could send this frame.
 
 ```json
 {

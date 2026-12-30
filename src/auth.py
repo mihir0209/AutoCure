@@ -12,6 +12,7 @@ import re
 import secrets
 import sqlite3
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,6 +28,8 @@ _cfg = get_config()
 _AUTH_DB = Path(_cfg.logs_path).parent / "data" / "auth.db"
 
 SESSION_TTL_SECONDS = 28800
+SERVICE_TOKEN_PREFIX = "acs_"
+SERVICE_TOKEN_MAX_LENGTH = 128
 PASSWORD_SCHEME = "pbkdf2_sha256"
 PBKDF2_ITERATIONS = 600000
 LEGACY_PBKDF2_ITERATIONS = 120000
@@ -76,6 +79,23 @@ def new_session_token() -> str:
     return secrets.token_urlsafe(32)
 
 
+def new_service_token() -> str:
+    return SERVICE_TOKEN_PREFIX + secrets.token_urlsafe(32)
+
+
+def _service_token_hash(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def valid_service_token_format(token) -> bool:
+    return (
+        isinstance(token, str)
+        and token.startswith(SERVICE_TOKEN_PREFIX)
+        and len(token) <= SERVICE_TOKEN_MAX_LENGTH
+        and not any(ch.isspace() for ch in token)
+    )
+
+
 @dataclass
 class User:
     id: int
@@ -83,6 +103,14 @@ class User:
     role: str
     created_at: str
     disabled: bool = False
+
+
+@dataclass
+class ServiceToken:
+    service_id: str
+    username: str
+    token_hash: str
+    created_at: str
 
 
 def row_disabled(row) -> bool:
@@ -114,6 +142,28 @@ class AuthManager:
         c.row_factory = sqlite3.Row
         return c
 
+    @contextmanager
+    def _tx_conn(self):
+        c = sqlite3.connect(
+            str(self.db_path), timeout=10, isolation_level=None)
+        c.row_factory = sqlite3.Row
+        try:
+            c.execute("PRAGMA busy_timeout=10000")
+            c.execute("BEGIN IMMEDIATE")
+            yield c
+            c.execute("COMMIT")
+        except Exception:
+            try:
+                c.execute("ROLLBACK")
+            except Exception:
+                pass
+            raise
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
+
     def _init_db(self):
         conn = self._conn()
         conn.executescript("""
@@ -130,6 +180,14 @@ class AuthManager:
                 username   TEXT NOT NULL,
                 expires_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS service_tokens (
+                token_hash TEXT PRIMARY KEY,
+                service_id TEXT NOT NULL UNIQUE,
+                username   TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_service_tokens_username
+                ON service_tokens(username);
         """)
         conn.commit()
         if "disabled" not in {row["name"] for row in conn.execute("PRAGMA table_info(users)").fetchall()}:
@@ -189,24 +247,114 @@ class AuthManager:
                      disabled=row_disabled(r)) for r in rows]
 
     def delete_user(self, user_id: int) -> bool:
+        return self.delete_user_with_revoked_hashes(user_id)[0]
+
+    def delete_user_with_revoked_hashes(
+            self, user_id: int) -> tuple[bool, list[str], list[str]]:
+        session_hashes: list[str] = []
+        service_hashes: list[str] = []
+        username = None
+        with self._tx_conn() as conn:
+            row = conn.execute(
+                "SELECT username FROM users WHERE id = ? AND username != 'admin'",
+                (user_id,),
+            ).fetchone()
+            if not row:
+                return False, [], []
+            username = row["username"]
+            service_rows = conn.execute(
+                "DELETE FROM service_tokens WHERE username = ? RETURNING token_hash",
+                (username,),
+            ).fetchall()
+            service_hashes = [r["token_hash"] for r in service_rows]
+            session_rows = conn.execute(
+                "DELETE FROM auth_sessions WHERE username = ? RETURNING token_hash",
+                (username,),
+            ).fetchall()
+            session_hashes = [r["token_hash"] for r in session_rows]
+            cur = conn.execute(
+                "DELETE FROM users WHERE id = ? AND username != 'admin'",
+                (user_id,),
+            )
+            if cur.rowcount != 1:
+                raise RuntimeError("User deletion changed concurrently")
+        if username:
+            self._sessions = {
+                k: v for k, v in self._sessions.items()
+                if v[0].username != username
+            }
+        return True, session_hashes, service_hashes
+
+    def rotate_service_token(self, service_id: str,
+                             username: str) -> tuple[str, list[str]]:
+        if (not isinstance(service_id, str) or not isinstance(username, str)
+                or not service_id or not username
+                or len(service_id) > SERVICE_TOKEN_MAX_LENGTH):
+            raise ValueError("Invalid service token binding")
+        raw_token = new_service_token()
+        token_hash = _service_token_hash(raw_token)
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self._tx_conn() as conn:
+            rows = conn.execute(
+                "DELETE FROM service_tokens WHERE service_id = ? RETURNING token_hash",
+                (service_id,),
+            ).fetchall()
+            old_hashes = [r["token_hash"] for r in rows]
+            conn.execute(
+                "INSERT INTO service_tokens "
+                "(token_hash, service_id, username, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (token_hash, service_id, username, created_at),
+            )
+        return raw_token, old_hashes
+
+    def verify_service_token(self, token: str) -> Optional[ServiceToken]:
+        if not valid_service_token_format(token):
+            return None
+        expected = _service_token_hash(token)
         conn = self._conn()
         try:
             row = conn.execute(
-                "SELECT username FROM users WHERE id = ? AND username != 'admin'", (user_id,)
+                "SELECT st.service_id, st.username, st.token_hash, st.created_at "
+                "FROM service_tokens st JOIN users u ON u.username = st.username "
+                "WHERE st.token_hash = ? "
+                "AND (u.disabled IS NULL OR u.disabled = 0)",
+                (expected,),
             ).fetchone()
-            if not row:
-                return False
-            cur = conn.execute(
-                "DELETE FROM users WHERE id = ? AND username != 'admin'", (user_id,)
-            )
-            conn.commit()
-            deleted = cur.rowcount == 1
-            username = row["username"]
         finally:
             conn.close()
-        if deleted:
-            self.delete_user_sessions(username)
-        return deleted
+        if not row or not hmac.compare_digest(str(row["token_hash"]), expected):
+            return None
+        return ServiceToken(
+            service_id=row["service_id"],
+            username=row["username"],
+            token_hash=row["token_hash"],
+            created_at=row["created_at"],
+        )
+
+    def revoke_service_token(self, service_id: str) -> list[str]:
+        if not isinstance(service_id, str) or not service_id:
+            return []
+        with self._tx_conn() as conn:
+            rows = conn.execute(
+                "DELETE FROM service_tokens WHERE service_id = ? RETURNING token_hash",
+                (service_id,),
+            ).fetchall()
+            return [r["token_hash"] for r in rows]
+
+    def revoked_service_token_hashes(self, username: str) -> list[str]:
+        if not isinstance(username, str) or not username:
+            return []
+        conn = self._conn()
+        try:
+            rows = conn.execute(
+                "SELECT token_hash FROM service_tokens WHERE username = ? "
+                "ORDER BY token_hash",
+                (username,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [row["token_hash"] for row in rows]
 
     def get_user_by_username(self, username: str) -> Optional[User]:
         conn = self._conn()

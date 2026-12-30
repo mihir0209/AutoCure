@@ -381,6 +381,16 @@ CREATE TABLE IF NOT EXISTS auth_sessions (
     username TEXT NOT NULL,
     expires_at DOUBLE PRECISION NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS service_tokens (
+    token_hash TEXT PRIMARY KEY,
+    service_id TEXT NOT NULL UNIQUE,
+    username TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_service_tokens_username
+    ON service_tokens(username);
 CREATE TABLE IF NOT EXISTS jobs (
     job_id TEXT PRIMARY KEY,
     kind TEXT NOT NULL,

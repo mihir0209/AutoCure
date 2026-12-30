@@ -17,10 +17,13 @@ durable publication outbox with crash recovery and replay-idempotent Git
 publishing; H7 synchronizes persisted registrations/owners/checkouts; H8 reuses
 the durable outbox for automatic/manual analysis, branch/PR/commit reviews,
 explicit clone/sync and periodic pulls with deterministic report IDs and
-privacy-safe payload/logging. There is still no hosted production-readiness
-claim, Redis cluster support, durable live sockets/log buffers, or guaranteed
-notification delivery. Treat backups, logs, reports, error payloads and source
-as private. Keep access to their directories restricted to the operator.
+privacy-safe payload/logging; H9 secures production log
+WebSocket auth and POST logout; H10 adds admin-only, hash-only service
+ingestion tokens and client Bearer support. There is still no hosted
+production-readiness claim, Redis cluster support, durable live sockets/log
+buffers, or guaranteed notification delivery. Treat backups, logs, reports,
+error payloads and source as private. Keep access to their directories
+restricted to the operator.
 
 ## Production access-control operations (H2b)
 
@@ -51,6 +54,20 @@ as private. Keep access to their directories restricted to the operator.
   in the auth database and bridges dashboard and service-socket revocation
   events across workers using token hashes when authenticated Redis is healthy.
   Trusted-local keeps permissive WebSocket/logout behavior.
+- Production senders should use H10 service tokens instead of sharing a human
+  session. An admin creates/rotates a token with
+  `POST /api/v1/repo/{service_id}/service-token` (sends `X-CSRF-Token`; response
+  includes the raw token once with `Cache-Control: no-store` and never stores
+  it) and revokes it with `DELETE /api/v1/repo/{service_id}/service-token`.
+  Send it as `Authorization: Bearer acs_...` on `/ws/logs/{service_id}`; it works
+  only for that service while its binding account is active/visible, never for
+  HTTP APIs or `/ws/dashboard`, and rotation/revocation/deletion closes matching
+  sockets with code `1008` while preserving log buffers. Token tables store only
+  SHA-256 hashes; duplicate registration does not revoke a live token. Python
+  clients accept `token=`/`AUTOCURE_SERVICE_TOKEN`; Node clients accept
+  `token`/`AUTOCURE_SERVICE_TOKEN`. Multi-worker registration-provisioning
+  races are bounded by post-rotation re-checks and cleanup on next create/delete
+  (see H10 spec).
 
 ## H4 limits, webhooks and container operations
 

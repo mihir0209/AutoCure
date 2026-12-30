@@ -40,7 +40,8 @@ Reviews are read-only; the lead records and resolves findings.
   outbox/recovery to analysis, review, clone/sync and periodic-pull jobs while
   live sockets/status and log buffers remain process-local snapshots; H9 secures
   production service-ingestion sockets with session/ownership/Origin checks and
-  token-hash revocation, and requires a CSRF-protected POST logout (see
+  token-hash revocation, and requires a CSRF-protected POST logout; H10 adds
+  admin-only hash-only `acs_` service tokens and Python/Node Bearer support (see
   architecture/operations limits).
 - Experimental healers remain explicit imports; cascading previews stay read-only.
 

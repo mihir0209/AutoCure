@@ -3,13 +3,67 @@
 import asyncio
 from collections import deque
 from datetime import datetime, timezone
+import inspect
 import json
+import logging
+import re
 from pathlib import Path
 import threading
 import traceback
 
 import websockets
 from websockets.exceptions import WebSocketException
+
+
+_WS_LOGGER = logging.getLogger('autocure.websocket_client')
+_WS_LOGGER.propagate = False
+if not _WS_LOGGER.handlers:
+    _WS_LOGGER.addHandler(logging.NullHandler())
+_BEARER_RE = re.compile(r'(?i)\bBearer[ \t]+[^\r\n]+')
+
+
+def _redact_log_value(value, token=None):
+    if isinstance(value, str):
+        if isinstance(token, str) and token:
+            value = value.replace(token, '[redacted]')
+        return _BEARER_RE.sub('Bearer [redacted]', value)
+    if isinstance(value, tuple):
+        return tuple(_redact_log_value(item, token) for item in value)
+    if isinstance(value, list):
+        return [_redact_log_value(item, token) for item in value]
+    if isinstance(value, set):
+        return {_redact_log_value(item, token) for item in value}
+    if isinstance(value, dict):
+        return {key: _redact_log_value(item, token)
+                for key, item in value.items()}
+    return value
+
+
+class _BearerRedactFilter(logging.Filter):
+    def filter(self, record):
+        if isinstance(record.msg, str):
+            record.msg = _redact_log_value(record.msg)
+        if record.args:
+            record.args = _redact_log_value(record.args)
+        return True
+
+
+_WS_LOGGER.addFilter(_BearerRedactFilter())
+
+
+def _connect_headers(token):
+    if isinstance(token, str) and token:
+        return {'Authorization': f'Bearer {token}'}
+    return None
+
+
+def _connect_kwargs(connect_callable, token):
+    headers = _connect_headers(token)
+    if headers is None:
+        return {}
+    parameters = inspect.signature(connect_callable).parameters
+    key = 'additional_headers' if 'additional_headers' in parameters else 'extra_headers'
+    return {key: headers}
 
 
 def source_name(path, root):
@@ -35,12 +89,15 @@ def exception_details(exc, root, tb=None):
 class LogStream:
     """Single-loop socket with a thread-safe queue and one sender at a time."""
 
-    def __init__(self, url, capacity=256, auto_reconnect=True, reconnect_delay=1):
+    def __init__(self, url, capacity=256, auto_reconnect=True, reconnect_delay=1, *, token=None):
         if capacity < 1 or reconnect_delay <= 0:
             raise ValueError('capacity and reconnect_delay must be positive')
+        if token is not None and not isinstance(token, str):
+            raise ValueError('token must be a string')
         self.server_url = url
         self.auto_reconnect = auto_reconnect
         self.reconnect_delay = reconnect_delay
+        self.token = token or None
         self.is_connected = False
         self.last_result = None
         self.last_error = None
@@ -86,7 +143,11 @@ class LogStream:
         delay = self.reconnect_delay
         while True:
             try:
-                async with websockets.connect(self.server_url, open_timeout=3, close_timeout=1) as ws:
+                connect_kwargs = _connect_kwargs(websockets.connect, self.token)
+                async with websockets.connect(
+                    self.server_url, open_timeout=3, close_timeout=1,
+                    logger=_WS_LOGGER, **connect_kwargs,
+                ) as ws:
                     self.is_connected = True
                     self.last_error = None
                     delay = self.reconnect_delay
@@ -101,7 +162,7 @@ class LogStream:
                             task.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
             except (OSError, asyncio.TimeoutError, WebSocketException, ValueError) as exc:
-                self.last_error = str(exc)
+                self.last_error = _redact_log_value(str(exc), self.token)
             if not self.auto_reconnect:
                 return
             await asyncio.sleep(delay)
@@ -136,8 +197,8 @@ class SelfHealerClient(LogStream):
     """Synchronous logging API with one owned background thread per connection."""
 
     def __init__(self, server_url, service_name='unknown', auto_reconnect=True, reconnect_delay=5.0,
-                 *, capacity=256, source_root=None):
-        super().__init__(server_url, capacity, auto_reconnect, reconnect_delay)
+                 *, capacity=256, source_root=None, token=None):
+        super().__init__(server_url, capacity, auto_reconnect, reconnect_delay, token=token)
         self.service_name = service_name
         self.source_root = Path(source_root or Path.cwd()).resolve()
         self._thread = None

@@ -1,7 +1,9 @@
 # H9 security residuals: log WebSocket auth and POST logout
 
 Status: READY after independent spec re-review; implementation complete locally.
-Baseline H8 commit `42ee5e4b9c1a6b549832ae1bfd44ea9a160e6e68`.
+Baseline H8 commit `42ee5e4b9c1a6b549832ae1bfd44ea9a160e6e68`. H10 extends this
+work with scoped hash-only service tokens (`H10_SERVICE_TOKENS.md`) while
+preserving the session-token and socket contracts below.
 
 Completion evidence (2026-12-29): fresh zero-context implementation review
 returned READY; its low-severity `Mapping` validation observation in

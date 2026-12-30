@@ -98,3 +98,45 @@ test('an outage leaves no pending reconnect after disconnect', { timeout: 5000 }
     stream.disconnect();
     assert.equal(stream.connected, false);
 });
+
+test('bearer token option and env header without leakage', { timeout: 6000 }, async t => {
+    const seen = [];
+    const server = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+    t.after(() => {
+        for (const socket of server.clients) socket.terminate();
+        server.close();
+    });
+    server.on('connection', (socket, req) => {
+        seen.push(req.headers.authorization);
+        socket.close();
+    });
+    await once(server, 'listening');
+    const serverUrl = `ws://127.0.0.1:${server.address().port}/ws/logs/token`;
+    const token = 'acs_node_secret_marker';
+
+    const client = new Client({ serverUrl, token, autoReconnect: false });
+    const clientClosed = once(client, 'disconnected');
+    client.connect();
+    await clientClosed;
+    assert.equal(seen[0], `Bearer ${token}`);
+    assert.ok(!JSON.stringify(client.lastError || {}).includes(token));
+
+    const plain = new Client({ serverUrl, autoReconnect: false });
+    const plainClosed = once(plain, 'disconnected');
+    plain.connect();
+    await plainClosed;
+    assert.equal(seen[1], undefined);
+
+    const previous = process.env.AUTOCURE_SERVICE_TOKEN;
+    process.env.AUTOCURE_SERVICE_TOKEN = token;
+    t.after(() => {
+        handler.detach();
+        if (previous === undefined) delete process.env.AUTOCURE_SERVICE_TOKEN;
+        else process.env.AUTOCURE_SERVICE_TOKEN = previous;
+    });
+    const stream = handler.attach({ wsUrl: serverUrl, serviceName: 'token-job' });
+    const attachedClosed = once(stream, 'disconnected');
+    await attachedClosed;
+    assert.equal(seen[2], `Bearer ${token}`);
+    handler.detach();
+});

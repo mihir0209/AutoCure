@@ -18,8 +18,10 @@ function attach(options = {}) {
     if (client) return client;
     const serverUrl = options.wsUrl || process.env.AUTOCURE_WS_URL;
     if (!serverUrl) return null;
+    const token = options.token || process.env.AUTOCURE_SERVICE_TOKEN;
     const stream = new SelfHealerClient({ ...options, serverUrl,
-        serviceName: options.serviceName || process.env.AUTOCURE_SERVICE || 'node-service' });
+        serviceName: options.serviceName || process.env.AUTOCURE_SERVICE || 'node-service',
+        ...(token ? { token } : {}) });
     stream.connect();
     client = stream;
     // Observe fatal errors without overriding Node's normal exit behavior.

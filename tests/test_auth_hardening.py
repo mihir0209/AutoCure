@@ -2,7 +2,7 @@
 
 import hashlib
 import re
-from contextlib import closing
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -201,6 +201,7 @@ class _FakePgDB:
     def __init__(self):
         self.sessions = {}
         self.users = {}
+        self.service_tokens = {}
 
     def add_user(self, username, *, role="viewer", id=1, created_at="now", disabled=False):
         row = {
@@ -236,7 +237,40 @@ class _FakeCursor:
         self._row = None
         self._rows = []
         db = self.conn.db
-        if sql.startswith("SELECT pg_advisory_lock") or sql.startswith("SELECT pg_advisory_unlock"):
+        if sql.startswith("SELECT pg_advisory_lock") or sql.startswith("SELECT pg_advisory_unlock") or sql.startswith("SELECT pg_advisory_xact_lock"):
+            return
+        if sql.startswith("SELECT st.service_id"):
+            token = db.service_tokens.get(params[0])
+            user = db.users.get(token["username"]) if token else None
+            if token and user and not user.get("disabled", False):
+                self._row = dict(token)
+            return
+        if sql.startswith("DELETE FROM service_tokens WHERE service_id"):
+            matches = {h: row for h, row in db.service_tokens.items()
+                       if row["service_id"] == params[0]}
+            for h in matches:
+                db.service_tokens.pop(h, None)
+            self._rows = [(h,) for h in matches]
+            self.rowcount = len(matches)
+            return
+        if sql.startswith("DELETE FROM service_tokens WHERE username"):
+            matches = {h: row for h, row in db.service_tokens.items()
+                       if row["username"] == params[0]}
+            for h in matches:
+                db.service_tokens.pop(h, None)
+            self._rows = [(h,) for h in matches]
+            self.rowcount = len(matches)
+            return
+        if sql.startswith("INSERT INTO service_tokens"):
+            db.service_tokens[params[0]] = {
+                "token_hash": params[0], "service_id": params[1],
+                "username": params[2], "created_at": params[3],
+            }
+            self.rowcount = 1
+            return
+        if sql.startswith("SELECT token_hash FROM service_tokens WHERE username"):
+            self._rows = sorted((h,) for h, row in db.service_tokens.items()
+                                if row["username"] == params[0])
             return
         if sql.startswith("SELECT * FROM auth_users"):
             row = db.users.get(params[0]) if params else None
@@ -270,6 +304,8 @@ class _FakeCursor:
             keys = [h for h, (u, _) in db.sessions.items() if u == params[0]]
             for h in keys:
                 db.sessions.pop(h, None)
+            if "RETURNING" in sql:
+                self._rows = [(h,) for h in keys]
             self.rowcount = len(keys)
         elif sql.startswith("DELETE FROM auth_sessions"):
             self.rowcount = len(db.sessions)
@@ -294,12 +330,16 @@ class _FakeConnection:
         self.closed = False
         self.autocommit = True
         self.commits = 0
+        self.rollbacks = 0
 
     def cursor(self, cursor_factory=None):
         return _FakeCursor(self, cursor_factory is not None)
 
     def commit(self):
         self.commits += 1
+
+    def rollback(self):
+        self.rollbacks += 1
 
     def close(self):
         self.closed = True
@@ -318,8 +358,24 @@ def _fake_pg_manager(monkeypatch, now=lambda: 1000.0, conn=None, db=None):
     manager = pg_auth.PgAuthManager(now=now)
     if conn is None:
         conn = _FakeConnection(db=db)
-    monkeypatch.setattr(manager, "_conn", lambda: closing(conn))
+    _bind_conn(manager, conn)
     return manager
+
+
+def _bind_conn(manager, conn):
+    manager._conn = lambda: closing(conn)
+
+    @contextmanager
+    def tx():
+        conn.autocommit = False
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+    manager._tx_conn = tx
 
 
 def _same_user(loaded, expected):
@@ -405,7 +461,7 @@ def test_pg_change_password_and_delete_user_revoke_sessions(monkeypatch):
     token = manager.create_session(victim)
     other_token = manager.create_session(other)
     conn = _FakeConnection(db=db, username_row=("victim",), delete_rowcount=1)
-    manager._conn = lambda: closing(conn)
+    _bind_conn(manager, conn)
     manager.change_password(9, "new-pg-pass")
     assert manager.get_session(token) is None and _same_user(manager.get_session(other_token), other)
     select = next((sql, params) for sql, params in conn.queries if sql.startswith("SELECT username FROM auth_users"))
@@ -419,7 +475,7 @@ def test_pg_change_password_and_delete_user_revoke_sessions(monkeypatch):
 
     token2 = manager.create_session(victim)
     conn2 = _FakeConnection(db=db, username_row=("victim",), delete_rowcount=1)
-    manager._conn = lambda: closing(conn2)
+    _bind_conn(manager, conn2)
     assert manager.delete_user(9) is True
     assert manager.get_session(token2) is None and _same_user(manager.get_session(other_token), other)
     delete_select = next((sql, params) for sql, params in conn2.queries
@@ -429,23 +485,26 @@ def test_pg_change_password_and_delete_user_revoke_sessions(monkeypatch):
     assert "%s" in delete_select[0] and delete_select[1] == (9,)
     assert "username != 'admin'" in delete_select[0] and "username != 'admin'" in delete_query[0]
     assert "%s" in delete_query[0] and delete_query[1] == (9,)
-    assert conn2.commits == 0
+    assert conn2.commits == 1 and conn2.rollbacks == 0
+    assert any(sql.startswith("SELECT pg_advisory_xact_lock") for sql, _ in conn2.queries)
 
     admin_token = manager.create_session(admin)
     conn3 = _FakeConnection(db=db, username_row=None, delete_rowcount=0)
-    manager._conn = lambda: closing(conn3)
+    _bind_conn(manager, conn3)
     assert manager.delete_user(1) is False
     assert _same_user(manager.get_session(admin_token), admin) and _same_user(manager.get_session(other_token), other)
     assert not any(sql.startswith("DELETE FROM auth_users") for sql, _ in conn3.queries)
-    admin_select = conn3.queries[0]
+    admin_select = next((sql, params) for sql, params in conn3.queries
+                        if sql.startswith("SELECT username FROM auth_users"))
     assert "%s" in admin_select[0] and "username != 'admin'" in admin_select[0] and admin_select[1] == (1,)
 
     conn4 = _FakeConnection(db=db, username_row=None, delete_rowcount=0)
-    manager._conn = lambda: closing(conn4)
+    _bind_conn(manager, conn4)
     assert manager.delete_user(999) is False
     assert _same_user(manager.get_session(other_token), other) and _same_user(manager.get_session(admin_token), admin)
     assert not any(sql.startswith("DELETE FROM auth_users") for sql, _ in conn4.queries)
-    missing_select = conn4.queries[0]
+    missing_select = next((sql, params) for sql, params in conn4.queries
+                          if sql.startswith("SELECT username FROM auth_users"))
     assert "%s" in missing_select[0] and missing_select[1] == (999,)
 
     conn5 = _FakeConnection(db=db, username_row=None)

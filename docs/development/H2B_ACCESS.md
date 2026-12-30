@@ -28,8 +28,11 @@ distributed), and `GET /logout` was initially accepted as a safe-method residual
 H9 closed both: production `/ws/logs/{user_id}` now requires a session cookie or
 `Authorization: Bearer <session_token>`, registered/visible service ownership,
 same-host Origin when present, and token-hash socket binding/revocation; logout
-is a CSRF-protected `POST /logout` form (GET returns 405). Trusted-local remains
-permissive.
+is a CSRF-protected `POST /logout` form (GET returns 405). H10 adds scoped
+admin-provisioned `Authorization: Bearer acs_...` service tokens with hash-only
+SQLite/PostgreSQL storage and token-kind socket isolation (token sockets survive
+human logout/login rotation, close on token/service/user deletion). Trusted-local
+remains permissive.
 
 ## 1. Pure access-control helpers
 
@@ -307,17 +310,24 @@ handshake denial does not broadcast connection events.
 
 H9 extends the same revocation model to production service ingestion:
 `ConnectionManager` tracks socket-keyed `service_tokens` (hash only),
-`service_users` (account username) and `service_ids` (service ID), installed
-only for production authenticated sockets; `close_service_for(username)` matches
-only `service_users`, while `close_service_for_token_hashes`/`close_service_for_token`
-close token-bound service sockets with code 1008 and preserve log buffers.
+`service_users` (account username), `service_ids` (service ID) and H10
+`service_kinds` (`session` or `service_token`), installed only for production
+authenticated sockets; `close_service_for(username)` matches only
+`service_users` and skips `service_token` sockets, while
+`close_service_for_token_hashes`/`close_service_for_token` close token-bound
+service sockets with code 1008 and preserve log buffers.
 `close_dashboard_tokens` remote events close matching dashboard and service
-sockets; `page_logout`, login rotation, signup and user deletion close both
-socket classes. Lifespan shutdown clears the service metadata maps too.
+sockets; `page_logout`, login rotation and signup close session-bound sockets,
+while user deletion closes both classes using atomic session/service-token
+hashes returned by `delete_user_with_revoked_hashes`. Lifespan shutdown clears
+all service metadata maps including `service_kinds`.
 Production `/ws/logs/{user_id}` pre-validates Origin (`valid_websocket_origin`),
-session cookie or strict Bearer header, and `_visible_user_ids` ownership,
-revalidates after `accept()` before synchronous map/metadata registration, and
-rejects with 1008 before accept on any failure. See `H9_SECURITY_RESIDUALS.md`.
+session cookie or strict Bearer header (any `Bearer acs_...` enters the
+service-token branch with no cookie/session fallback), and `_visible_user_ids`
+ownership; H10 service tokens bind `ServiceToken` records to an active account,
+must match the URL service ID and registration, and revalidate after `accept()`
+before synchronous map/metadata registration; all failures reject with 1008
+before accept. See `H9_SECURITY_RESIDUALS.md` and `H10_SERVICE_TOKENS.md`.
 
 Pages/templates/frontend:
 
@@ -386,9 +396,10 @@ assert no viewer auto-created; trusted-local assertions unchanged. Extend its
   default, Secure cookies require HTTPS/reverse proxy, docs disabled, admin-only
   dashboard WS). H3 closed token encoding, H4 added input/rate/webhook bounds,
   H5 added distributed sessions/Redis/multi-worker, H7 added distributed state,
-  H8 added durable non-publication jobs, and H9 closed service-ingestion WS
-  auth/ownership/Origin/revocation binding plus POST+CSRF logout. Trusted-local
-  quickstart behavior unchanged.
+  H8 added durable non-publication jobs, H9 closed service-ingestion WS
+  auth/ownership/Origin/revocation binding plus POST+CSRF logout, and H10 added
+  admin-provisioned hash-only service tokens and client Bearer support.
+  Trusted-local quickstart behavior unchanged.
 - `docs/ARCHITECTURE.md`: H2b section with middleware order, public/admin/
   viewer matrix, CSRF double-submit, cookie policy, CORS, ownership/scoping,
   admin WS, visualizer CSRF wrapper, viewer Reports/Logs template behavior

@@ -94,7 +94,7 @@
       </tbody>
     </table>
     </div>
-    <p>Set <code>AUTOCURE_ENABLED=1</code> in the demo terminal to stream all four services. For simulated errors, also set <code>AUTOCURE_INJECT_ERRORS=1</code>. To point the demos at this server, set <code>AUTOCURE_WS_BASE={{ ws_url }}/ws/logs</code>. These demos are trusted-local examples; in production every <code>/ws/logs/{user_id}</code> handshake requires a same-origin session cookie or <code>Authorization: Bearer &lt;session_token&gt;</code>, a registered service ID visible to that account, and a same-host Origin when present.</p>
+    <p>Set <code>AUTOCURE_ENABLED=1</code> in the demo terminal to stream all four services. For simulated errors, also set <code>AUTOCURE_INJECT_ERRORS=1</code>. To point the demos at this server, set <code>AUTOCURE_WS_BASE={{ ws_url }}/ws/logs</code>. These demos are trusted-local examples; in production every <code>/ws/logs/{user_id}</code> handshake requires a same-origin session cookie, <code>Authorization: Bearer &lt;session_token&gt;</code>, or an admin-provisioned scoped service token from <code>POST /api/v1/repo/&lt;service_id&gt;/service-token</code> (<code>Authorization: Bearer acs_...</code>, also supported via <code>AUTOCURE_SERVICE_TOKEN</code> or client <code>token</code> options), plus a registered service ID visible to that account and a same-host Origin when present.</p>
     <p class="mt-4">Run <code>python demo_services/start_all.py</code> from the project root. Each demo’s <code>/health</code> endpoint shows whether it has connected. Press Ctrl+C to stop the group.</p>
   </div>
 </div>

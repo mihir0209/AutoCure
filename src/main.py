@@ -77,7 +77,10 @@ from database.report_store import (
 from database.token_store import get_token_store
 from database.job_store import get_job_store
 from services.github_service import PublicationCheckpointError
-from auth import SESSION_TTL_SECONDS, get_auth_manager
+from auth import (
+    SERVICE_TOKEN_PREFIX, SESSION_TTL_SECONDS, get_auth_manager,
+    valid_service_token_format,
+)
 
 logger = setup_colored_logger("server")
 config.profile = runtime.profile
@@ -181,6 +184,7 @@ class ConnectionManager:
         self.service_tokens: Dict[WebSocket, str] = {}
         self.service_users: Dict[WebSocket, str] = {}
         self.service_ids: Dict[WebSocket, str] = {}
+        self.service_kinds: Dict[WebSocket, str] = {}
         self.tasks: set[asyncio.Task] = set()
 
     def schedule(self, coroutine):
@@ -197,10 +201,12 @@ class ConnectionManager:
         self.service_tokens.pop(websocket, None)
         self.service_users.pop(websocket, None)
         self.service_ids.pop(websocket, None)
+        self.service_kinds.pop(websocket, None)
 
     def register_connection(self, websocket: WebSocket, user_id: str, *,
                             username: Optional[str] = None,
-                            token: Optional[str] = None):
+                            token: Optional[str] = None,
+                            auth_kind: str = 'session'):
         """Install connection maps/metadata synchronously (no await)."""
         connection_id = str(uuid4())
         previous = self.websockets.get(user_id)
@@ -218,6 +224,8 @@ class ConnectionManager:
             self.service_users[websocket] = username
             self.service_tokens[websocket] = _token_hash(token)
             self.service_ids[websocket] = user_id
+            self.service_kinds[websocket] = (
+                'service_token' if auth_kind == 'service_token' else 'session')
         return previous, connection_id
 
     async def connect(self, websocket: WebSocket, user_id: str, *,
@@ -243,7 +251,7 @@ class ConnectionManager:
         self.active_connections.pop(user_id, None)
         self.websockets.pop(user_id, None)
             
-        logger.info(f"✗ WebSocket disconnected: user={user_id}")
+        logger.info(f"✗ WebSocket disconnected: user={truncate_text(user_id, 128)}")
         return True
         
     def _publish(self, kind: str, payload: dict):
@@ -323,6 +331,8 @@ class ConnectionManager:
             return
         for websocket in list(self.service_users):
             if self.service_users.get(websocket) != username:
+                continue
+            if self.service_kinds.get(websocket) == 'service_token':
                 continue
             user_id = self.service_ids.get(websocket)
             if isinstance(user_id, str) and user_id:
@@ -2151,6 +2161,7 @@ async def lifespan(app: FastAPI):
         manager.service_tokens.clear()
         manager.service_users.clear()
         manager.service_ids.clear()
+        manager.service_kinds.clear()
         manager.log_buffers.clear()
         manager._has_errors.clear()
         _publishing_reports.clear()
@@ -2636,7 +2647,7 @@ async def page_visualizer(request: Request, repo: Optional[str] = Query(None)):
 # WebSocket Endpoint - Log Streaming
 # ============================================================================
 
-def _log_websocket_token(websocket: WebSocket) -> Optional[str]:
+def _log_websocket_auth(websocket: WebSocket) -> tuple[Optional[str], Optional[str]]:
     headers = websocket.headers
     try:
         auth_values = headers.getlist("authorization")
@@ -2645,20 +2656,26 @@ def _log_websocket_token(websocket: WebSocket) -> Optional[str]:
         auth_values = [] if raw is None else [raw]
     if auth_values:
         if len(auth_values) != 1:
-            return None
+            return None, None
         value = auth_values[0]
         if not isinstance(value, str):
-            return None
+            return None, None
         match = re.fullmatch(
             r'[ \t]*[Bb][Ee][Aa][Rr][Ee][Rr][ \t]+(\S+)[ \t]*', value)
         if not match:
-            return None
+            return None, None
         token = match.group(1)
         if not token or any(ch.isspace() for ch in token):
-            return None
-        return token
+            return None, None
+        return 'bearer', token
     cookie = websocket.cookies.get("session_token")
-    return cookie if isinstance(cookie, str) and cookie else None
+    if isinstance(cookie, str) and cookie:
+        return 'cookie', cookie
+    return None, None
+
+
+def _log_websocket_token(websocket: WebSocket) -> Optional[str]:
+    return _log_websocket_auth(websocket)[1]
 
 
 async def _close_log_websocket(websocket: WebSocket, code: int = 1008) -> None:
@@ -2666,6 +2683,31 @@ async def _close_log_websocket(websocket: WebSocket, code: int = 1008) -> None:
         await websocket.close(code=code)
     except Exception:
         pass
+
+
+def _production_session_auth(token: Optional[str], user_id: str):
+    if not isinstance(token, str) or not token:
+        return None
+    user = _auth.get_session(token)
+    if user is None or user_id not in _visible_user_ids(user):
+        return None
+    return user
+
+
+def _production_service_token_auth(token: Optional[str], user_id: str):
+    if not valid_service_token_format(token):
+        return None
+    record = _auth.verify_service_token(token)
+    if record is None or record.service_id != user_id:
+        return None
+    if user_registrations.get(user_id) is None:
+        return None
+    account = _auth.get_user_by_username(record.username)
+    if account is None or getattr(account, 'disabled', False):
+        return None
+    if user_id not in _visible_user_ids(account):
+        return None
+    return record, account
 
 
 @app.websocket("/ws/logs/{user_id}")
@@ -2682,22 +2724,37 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
         if not valid_websocket_origin(origin, host):
             await _close_log_websocket(websocket, 1008)
             return
-        session_token = _log_websocket_token(websocket)
-        session_user = _auth.get_session(session_token) if session_token else None
-        if session_user is None or user_id not in _visible_user_ids(session_user):
+        source, credential = _log_websocket_auth(websocket)
+        service_branch = (
+            source == 'bearer' and isinstance(credential, str)
+            and credential.startswith(SERVICE_TOKEN_PREFIX))
+        auth = (_production_service_token_auth(credential, user_id)
+                if service_branch
+                else _production_session_auth(credential, user_id))
+        if auth is None:
             await _close_log_websocket(websocket, 1008)
             return
         try:
             await websocket.accept()
         except Exception:
             return
-        session_user = _auth.get_session(session_token) if session_token else None
-        if session_user is None or user_id not in _visible_user_ids(session_user):
-            await _close_log_websocket(websocket, 1008)
-            return
-        previous, connection_id = manager.register_connection(
-            websocket, user_id, username=session_user.username,
-            token=session_token)
+        if service_branch:
+            auth = _production_service_token_auth(credential, user_id)
+            if auth is None:
+                await _close_log_websocket(websocket, 1008)
+                return
+            _record, account = auth
+            previous, connection_id = manager.register_connection(
+                websocket, user_id, username=account.username,
+                token=credential, auth_kind='service_token')
+        else:
+            session_user = _production_session_auth(credential, user_id)
+            if session_user is None:
+                await _close_log_websocket(websocket, 1008)
+                return
+            previous, connection_id = manager.register_connection(
+                websocket, user_id, username=session_user.username,
+                token=credential, auth_kind='session')
         if previous is not None:
             try:
                 await previous.close(code=1000)
@@ -2705,7 +2762,7 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
                 pass
         if manager.websockets.get(user_id) is not websocket:
             return
-        logger.info(f"✓ WebSocket connected: user={user_id}, conn={connection_id[:8]}")
+        logger.info(f"✓ WebSocket connected: user={truncate_text(user_id, 128)}, conn={connection_id[:8]}")
     else:
         await manager.connect(websocket, user_id)
 
@@ -2894,7 +2951,15 @@ async def register_user(registration: UserRegistration, request: Request, backgr
     caller = _get_user(request)
     owner = caller.username if caller else ""
     old_socket = None
+    revoked_hashes = []
     async with _registration_lock():
+        try:
+            existing = get_token_store().get_registration(user_id)
+        except Exception as exc:
+            logger.warning("Failed to read registration store: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail='Registration could not be saved') from None
+        if existing is not None:
+            raise HTTPException(status_code=409, detail="User already registered")
         try:
             created = _create_registration(registration, owner=owner)
         except Exception as exc:
@@ -2902,11 +2967,24 @@ async def register_user(registration: UserRegistration, request: Request, backgr
             raise HTTPException(status_code=503, detail='Registration could not be saved') from None
         if not created:
             raise HTTPException(status_code=409, detail="User already registered")
+        try:
+            revoked_hashes = _auth.revoke_service_token(user_id)
+        except Exception as exc:
+            logger.warning("Failed to revoke stale service token: %s", type(exc).__name__)
+            try:
+                get_token_store().delete_registration(user_id)
+            except Exception as comp_exc:
+                logger.warning("Failed to compensate registration creation: %s",
+                               type(comp_exc).__name__)
+            raise HTTPException(status_code=503, detail='Registration could not be saved') from None
         old_socket = _clear_local_registration_extras_locked(user_id)
         user_repos.pop(user_id, None)
         _checkout_attach_failures.pop(user_id, None)
         _registration_owners[user_id] = owner
         user_registrations[user_id] = registration
+    if revoked_hashes:
+        await manager.close_service_for_token_hashes(revoked_hashes)
+        _publish_revoked(revoked_hashes)
     if old_socket is not None:
         manager.disconnect(user_id, old_socket)
         await _close_service_socket(old_socket)
@@ -2981,26 +3059,190 @@ async def get_user(user_id: str):
 async def unregister_user(user_id: str):
     """Unregister a user and clean up their data."""
     socket = None
+    revoked_hashes = []
+    delete_error = False
+    status_error = None
     async with _registration_lock():
+        try:
+            existing = get_token_store().get_registration(user_id)
+        except Exception as exc:
+            logger.warning("Failed to read registration: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail='Registration could not be deleted') from None
+        if existing is not None:
+            try:
+                revoked_hashes = _auth.revoke_service_token(user_id)
+            except Exception as exc:
+                logger.warning("Failed to revoke service token: %s", type(exc).__name__)
+                raise HTTPException(status_code=503, detail='Service token could not be revoked') from None
         try:
             deleted = get_token_store().delete_registration(user_id)
         except Exception as exc:
             logger.warning("Failed to delete registration: %s", type(exc).__name__)
-            raise HTTPException(status_code=503, detail='Registration could not be deleted') from None
-        if deleted:
-            _changed, socket = _remove_local_registration_locked(user_id)
-        elif user_id in user_registrations:
-            raise HTTPException(status_code=409, detail='Registration is missing from storage')
+            delete_error = True
         else:
-            raise HTTPException(status_code=404, detail="User not found")
+            if deleted:
+                _changed, socket = _remove_local_registration_locked(user_id)
+                if existing is None:
+                    try:
+                        revoked_hashes = _auth.revoke_service_token(user_id)
+                    except Exception as exc:
+                        logger.warning("Failed to revoke raced service token: %s",
+                                       type(exc).__name__)
+            elif user_id in user_registrations:
+                status_error = 409
+            else:
+                status_error = 404
+    if delete_error:
+        if revoked_hashes:
+            await manager.close_service_for_token_hashes(revoked_hashes)
+            _publish_revoked(revoked_hashes)
+        raise HTTPException(status_code=503, detail='Registration could not be deleted')
+    if status_error is not None:
+        if revoked_hashes:
+            await manager.close_service_for_token_hashes(revoked_hashes)
+            _publish_revoked(revoked_hashes)
+        if status_error == 409:
+            raise HTTPException(status_code=409, detail='Registration is missing from storage')
+        raise HTTPException(status_code=404, detail="User not found")
     if socket is not None:
         manager.disconnect(user_id, socket)
         await _close_service_socket(socket)
+    if revoked_hashes:
+        await manager.close_service_for_token_hashes(revoked_hashes)
+        _publish_revoked(revoked_hashes)
     _publish_registration_event('delete', user_id)
         
     logger.info(f"✓ User unregistered: {user_id}")
     
     return {"status": "success", "message": "User unregistered successfully"}
+
+
+def _service_token_binding_account(user_id: str, caller):
+    candidate = ""
+    if (caller is not None
+            and isinstance(getattr(caller, "username", None), str)
+            and caller.username):
+        candidate = caller.username
+    if not candidate:
+        owner = _registration_owners.get(user_id, "")
+        if isinstance(owner, str) and owner:
+            candidate = owner
+    if not candidate:
+        candidate = "admin"
+
+    def _active(username):
+        if not username:
+            return None
+        user = _auth.get_user_by_username(username)
+        if user is not None and not getattr(user, "disabled", False):
+            return user
+        return None
+
+    account = _active(candidate)
+    if account is not None:
+        return account
+    if candidate != "admin":
+        return _active("admin")
+    return None
+
+
+@app.post("/api/v1/repo/{user_id}/service-token")
+async def create_service_token(user_id: str, request: Request):
+    """Create or rotate the single production service ingestion token."""
+    if not valid_service_id(user_id) or len(user_id) > 128:
+        raise HTTPException(status_code=404, detail="Service not found")
+    caller = _get_user(request)
+    pending_hashes = []
+    response_data = None
+    error = None
+    async with _registration_lock():
+        if user_id not in user_registrations:
+            error = (404, "Service not found")
+        else:
+            try:
+                account = _service_token_binding_account(user_id, caller)
+            except ValueError:
+                account = None
+                error = (400, "Invalid service or account")
+            except Exception as exc:
+                logger.warning("Service token account lookup failed: %s",
+                               type(exc).__name__)
+                account = None
+                error = (503, "Service token store unavailable")
+            if error is None and account is None:
+                error = (503, "Account unavailable")
+            if error is None:
+                try:
+                    raw_token, old_hashes = _auth.rotate_service_token(
+                        user_id, account.username)
+                except ValueError:
+                    error = (400, "Invalid service or account")
+                except Exception as exc:
+                    logger.warning("Service token rotation failed: %s",
+                                   type(exc).__name__)
+                    error = (503, "Service token store unavailable")
+                else:
+                    pending_hashes.extend(old_hashes)
+                    try:
+                        existing = get_token_store().get_registration(user_id)
+                    except Exception as exc:
+                        logger.warning("Service token registration check failed: %s",
+                                       type(exc).__name__)
+                        try:
+                            pending_hashes.extend(_auth.revoke_service_token(user_id))
+                        except Exception as comp_exc:
+                            logger.warning("Service token compensation failed: %s",
+                                           type(comp_exc).__name__)
+                        error = (503, "Service token store unavailable")
+                    else:
+                        if existing is None:
+                            compensation_ok = True
+                            try:
+                                pending_hashes.extend(
+                                    _auth.revoke_service_token(user_id))
+                            except Exception as comp_exc:
+                                logger.warning("Service token compensation failed: %s",
+                                               type(comp_exc).__name__)
+                                compensation_ok = False
+                            error = ((404, "Service not found") if compensation_ok
+                                     else (503, "Service token store unavailable"))
+                        else:
+                            response_data = {
+                                "service_id": user_id,
+                                "token": raw_token,
+                                "binding_account": account.username,
+                            }
+    if pending_hashes:
+        await manager.close_service_for_token_hashes(pending_hashes)
+        _publish_revoked(pending_hashes)
+    if error is not None:
+        raise HTTPException(status_code=error[0], detail=error[1])
+    return JSONResponse(response_data, headers={"Cache-Control": "no-store"})
+
+
+@app.delete("/api/v1/repo/{user_id}/service-token")
+async def revoke_service_token_endpoint(user_id: str):
+    """Revoke the service ingestion token for a registered service."""
+    if not valid_service_id(user_id) or len(user_id) > 128:
+        raise HTTPException(status_code=404, detail="Service not found")
+    hashes = []
+    async with _registration_lock():
+        if user_id not in user_registrations:
+            raise HTTPException(status_code=404, detail="Service not found")
+        try:
+            hashes = _auth.revoke_service_token(user_id)
+        except ValueError:
+            raise HTTPException(status_code=400,
+                                detail="Invalid service or account") from None
+        except Exception as exc:
+            logger.warning("Service token revocation failed: %s",
+                           type(exc).__name__)
+            raise HTTPException(status_code=503,
+                                detail="Service token store unavailable") from None
+    if hashes:
+        await manager.close_service_for_token_hashes(hashes)
+        _publish_revoked(hashes)
+    return {"service_id": user_id, "revoked": bool(hashes)}
 
 
 # ============================================================================
@@ -5505,9 +5747,11 @@ async def delete_dashboard_user(username: str, request: Request):
         raise HTTPException(status_code=404, detail="User not found")
     if user.role == "admin":
         raise HTTPException(status_code=400, detail="Admin accounts cannot be deleted")
-    revoked = _auth.revoked_session_hashes(username)
-    if not _auth.delete_user(user.id):
+    deleted, session_hashes, service_hashes = (
+        _auth.delete_user_with_revoked_hashes(user.id))
+    if not deleted:
         raise HTTPException(status_code=409, detail="User could not be deleted")
+    revoked = list(dict.fromkeys(session_hashes + service_hashes))
     await manager.close_dashboard_for(username)
     await manager.close_service_for(username)
     await manager.close_dashboard_for_token_hashes(revoked)

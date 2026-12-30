@@ -159,7 +159,10 @@ Deferred to later separately reviewed phases:
   remaining security residuals: production `/ws/logs/{user_id}` service
   ingestion auth/ownership/Origin/token-hash revocation binding and
   POST+CSRF-form logout (see [H9_SECURITY_RESIDUALS](H9_SECURITY_RESIDUALS.md)).
-  No hosted CI, live provider or deployment validation is added by H8/H9.
+  H10 adds admin-only hash-only `acs_` service tokens, serialized auth-store
+  transactions, token-kind socket isolation and Python/Node Bearer support (see
+  [H10_SERVICE_TOKENS](H10_SERVICE_TOKENS.md)). No hosted CI, live provider or
+  deployment validation is added by H8/H9/H10.
 - Password hashing upgrades only on successful login or `change_password`;
   inactive legacy rows stay legacy until used or explicitly changed. No password
   minimum/weak-list policy change is included in H1 (H2 scope).

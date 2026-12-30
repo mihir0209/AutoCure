@@ -17,7 +17,12 @@ secures production log-ingestion `/ws/logs/{user_id}` with session auth
 (cookie or Bearer), ownership/Origin checks and token-hash socket revocation,
 and replaces GET `/logout` with a CSRF-protected POST form; focused coverage
 lives in `tests/test_h9_security_residuals.py` with updated auth/access/
-distributed tests and existing lifecycle/log-WS coverage retained.
+distributed tests and existing lifecycle/log-WS coverage retained. H10 adds
+admin-only hash-only `acs_` service-token provisioning/rotation/revocation,
+serialized SQLite/PostgreSQL token transactions, production service-token
+WebSocket auth/revocation and Python/Node client Bearer support; focused
+coverage lives in `tests/test_h10_service_tokens.py`, `tests/test_websocket_client.py`
+and the PostgreSQL fake tests in `tests/test_distributed_operations.py`.
 
 ## Full application lane
 

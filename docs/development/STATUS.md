@@ -38,5 +38,13 @@ CSRF-protected `POST /logout` form (GET 405). H9 verification artifacts:
 [healing](../../test-results/verification/20261229T172211.485930Z-77d534d03ac843188c408720316635d1/verification.json)
 (165 passed, 1 skipped), and
 [all 10 integration lanes](../../test-results/integration/20261229T173351Z-a046b763eaa64749b5b89b1f33144631/integration.json).
+H10 adds admin-only, hash-only service ingestion tokens with serialized
+SQLite/PostgreSQL mutations and Python/Node client Bearer support; its
+verification artifacts are
+[full](../../test-results/verification/20261230T002732.355727Z-661f8e7cddf549c9844c03e48177633b/verification.json)
+(1404 passed, 4 skipped, 9 warnings; Node 4 passed),
+[healing](../../test-results/verification/20261230T003900.725923Z-442c6c62b73e46379c74dc0757b3ec4d/verification.json)
+(165 passed, 1 skipped), and
+[all 10 integration lanes](../../test-results/integration/20261230T005146Z-fe29a6fe61484364a52eaf8e1fbeab35/integration.json).
 Live service sockets/log buffers remain per-worker local limits; no hosted CI
 or hosted publication is authorized or claimed.
