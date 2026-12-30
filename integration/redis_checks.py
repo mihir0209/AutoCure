@@ -222,6 +222,7 @@ def _check_app(app, observer: Redis, uid: str, origin: Path):
         _no_errors(app, uid)
     assert app.http.post(f"/api/v1/analyze/{uid}").status_code == 429
     assert observer.get(f"ratelimit:analysis:{uid}") == "11"
+    return entry
 
 
 async def _exercise(ctx: Context, snapshot: Path, observer: Redis):
@@ -242,7 +243,7 @@ async def _exercise(ctx: Context, snapshot: Path, observer: Redis):
                 await _check_distributed(ctx, client, observer)
                 await _check_cache(observer, 1)
                 app = connected.enter_context(Server(ctx))
-                _check_app(app, observer, "redis-before", origin)
+                before_entry = _check_app(app, observer, "redis-before", origin)
                 ctx.note("Verified buffer, trim, TTL, clear, expiry, WebSocket and 429")
 
             assert await cache.get_cached(SENTINEL) is None
@@ -270,6 +271,8 @@ async def _exercise(ctx: Context, snapshot: Path, observer: Redis):
             assert observer.ttl("autocure:logs:redis-before") == -1
             restored_log = json.loads(observer.lindex(
                 "autocure:logs:redis-before", -1))
+            assert restored_log == before_entry
+            assert restored_log["user_id"] == "redis-before"
             assert (restored_log["message"] == "Redis integration: redis-before"
                     and restored_log["level"] == "INFO")
             await _check_cache(observer, 2)

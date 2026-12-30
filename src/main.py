@@ -317,12 +317,14 @@ class ConnectionManager:
             logger.info(f"✓ WebSocket connected: user={truncate_text(user_id, 128)}, conn={connection_id[:8]}")
         return previous, connection_id
 
-    def _schedule_claim_release(self, service_id: str, value: str):
+    def _schedule_claim_release(self, service_id: str, value: str,
+                                redis=None):
         if not isinstance(service_id, str) or not service_id:
             return
         if not isinstance(value, str) or not value:
             return
-        redis = _active_redis()
+        if redis is None:
+            redis = _active_redis()
         if redis is None:
             return
         self.live_claim_releases.add((service_id, value))
@@ -575,6 +577,7 @@ class ConnectionManager:
                 except Exception as exc:
                     logger.warning("Live claim release failed: %s",
                                    type(exc).__name__)
+                    self._schedule_claim_release(user_id, value, redis=redis)
                 continue
             try:
                 renewed = await renew_live_connection(
@@ -861,6 +864,12 @@ class ConnectionManager:
                 self._publish(CLEAR_LOGS_EVENT_KIND, {"user_id": user_id})
             return True
         self._log_write_tails[user_id] = task
+
+        def _clear_tail(done_task):
+            if self._log_write_tails.get(user_id) is done_task:
+                self._log_write_tails.pop(user_id, None)
+
+        task.add_done_callback(_clear_tail)
         return await task
 
     def add_log(self, user_id: str, log_entry: LogEntry, *, publish: bool = True):
@@ -4146,7 +4155,8 @@ async def trigger_analysis(user_id: str, request: Request, background_tasks: Bac
     if not allowed:
         return _rate_limited_response()
     
-    logs = manager.log_buffers.get(user_id, [])
+    logs = await manager.get_service_logs(user_id)
+    registration = _job_registration(request)
     errors = [log for log in logs if log.level.upper() in ('ERROR', 'FATAL', 'CRITICAL')
               and not _is_non_actionable_log(log)]
     
