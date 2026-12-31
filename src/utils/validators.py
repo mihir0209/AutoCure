@@ -111,10 +111,11 @@ def validate_production_config(config) -> list[str]:
     # This would need to check the actual auth DB, skipping for now
     
     # Check AI provider credentials
-    if config.ai.provider == "groq" and not config.ai.groq_api_key:
-        warnings.append("🟡 WARNING: Groq API key not configured")
-    elif config.ai.provider == "cerebras" and not config.ai.cerebras_api_key:
-        warnings.append("🟡 WARNING: Cerebras API key not configured")
+    if (config.ai.provider in {"groq", "cerebras", "openai", "openrouter",
+                               "anthropic", "gemini"}
+            and not config.ai.active_api_key):
+        warnings.append(
+            f"🟡 WARNING: {config.ai.provider} API key not configured")
     elif config.ai.provider == "azure":
         if not config.ai.azure_openai_api_key:
             warnings.append("🟡 WARNING: Azure OpenAI API key not configured")

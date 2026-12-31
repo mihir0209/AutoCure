@@ -1,0 +1,6 @@
+apiVersion: v2
+name: autocure
+description: AutoCure verification-first incident remediation server
+type: application
+version: 0.1.0
+appVersion: "2.0.0"

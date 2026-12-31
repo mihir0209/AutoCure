@@ -13,7 +13,9 @@ Sends rich HTML emails with:
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
+import re
 import smtplib
 import ssl
 import uuid
@@ -394,7 +396,7 @@ def _build_interactive_ast_section(ast_trace, section_id: str = "ast_interactive
         pin_reason_for_js = (ast_trace.pin_reason or "AI-pinpointed root cause").replace("'", "\\'")
         pin_file_section = f"""
   <div class="card">
-    <h2><i class="ph ph-crosshair" style="color:#f85149;"></i> AI-Pinpointed Root Cause File</h2>
+    <h2><i aria-hidden="true" class="ph ph-crosshair" style="color:#f85149;"></i> AI-Pinpointed Root Cause File</h2>
     <p style="color:var(--fg2);font-size:13px;margin-bottom:8px;">
       The AI identified <code style="color:#f85149;">{_esc(ast_trace.pin_file)}</code> as the true origin of the error.
     </p>
@@ -403,7 +405,7 @@ def _build_interactive_ast_section(ast_trace, section_id: str = "ast_interactive
         <button class="ast-viz-btn-expand">Expand All</button>
         <button class="ast-viz-btn-collapse">Collapse All</button>
         <span style="color:#f85149;font-size:11px;margin-left:auto;">
-          <i class="ph ph-crosshair" style="font-size:11px;"></i> {_esc(ast_trace.pin_file)} &bull; Root cause at L{ast_trace.pin_line}</span>
+          <i aria-hidden="true" class="ph ph-crosshair" style="font-size:11px;"></i> {_esc(ast_trace.pin_file)} &bull; Root cause at L{ast_trace.pin_line}</span>
       </div>
       <div class="ast-viz-container"></div>
     </div>
@@ -415,7 +417,7 @@ def _build_interactive_ast_section(ast_trace, section_id: str = "ast_interactive
 
     return f"""
   <div class="card">
-    <h2><i class="ph ph-tree-structure"></i> Interactive AST Visualization</h2>
+    <h2><i aria-hidden="true" class="ph ph-tree-structure"></i> Interactive AST Visualization</h2>
     <p style="color:var(--fg2);font-size:13px;margin-bottom:8px;">
       Click nodes to expand/collapse. Drag to pan.</p>
     {pin_banner}
@@ -424,7 +426,7 @@ def _build_interactive_ast_section(ast_trace, section_id: str = "ast_interactive
         <button class="ast-viz-btn-expand">Expand All</button>
         <button class="ast-viz-btn-collapse">Collapse All</button>
         <span style="color:#8b949e;font-size:11px;margin-left:auto;">
-          <i class="ph ph-tree-structure" style="font-size:11px;"></i> {_esc(ast_trace.error_file)} &bull; Error at L{ast_trace.error_line}</span>
+          <i aria-hidden="true" class="ph ph-tree-structure" style="font-size:11px;"></i> {_esc(ast_trace.error_file)} &bull; Error at L{ast_trace.error_line}</span>
       </div>
       <div class="ast-viz-container"></div>
     </div>
@@ -643,6 +645,47 @@ class ASTAccordionBuilder:
 #  Standalone HTML Report Generator
 # ════════════════════════════════════════════════════════════════
 
+_PHOSPHOR_REPORT_CLASSES = (
+    "ph-books", "ph-brain", "ph-caret-right", "ph-chart-bar",
+    "ph-crosshair", "ph-file", "ph-first-aid-kit", "ph-lightbulb",
+    "ph-link", "ph-magnifying-glass", "ph-note-pencil", "ph-package",
+    "ph-question", "ph-test-tube", "ph-tree-structure", "ph-warning",
+    "ph-warning-circle",
+)
+_phosphor_report_css_cache: Optional[str] = None
+
+
+def _phosphor_report_css() -> str:
+    """Return a self-contained icon CSS subset with an inlined WOFF2 font."""
+    global _phosphor_report_css_cache
+    if _phosphor_report_css_cache is not None:
+        return _phosphor_report_css_cache
+    vendor = Path(__file__).resolve().parent.parent / "static" / "vendor" / "phosphor"
+    style_text = (vendor / "style.css").read_text(encoding="utf-8")
+    font_data = base64.b64encode((vendor / "Phosphor.woff2").read_bytes()).decode("ascii")
+    # Keep report text free of an accidental "1/1" substring from base64 data;
+    # CSS line continuation decodes back to the same data URL in browsers.
+    font_data = font_data.replace("1/1", "1\\\n/1")
+    rules = []
+    for cls in _PHOSPHOR_REPORT_CLASSES:
+        match = re.search(
+            rf"\.ph\.{re.escape(cls)}:before\s*\{{\s*content:\s*\"([^\"]+)\";\s*\}}",
+            style_text,
+        )
+        if match:
+            rules.append(f'.ph.{cls}:before{{content:"{match.group(1)}";}}')
+    _phosphor_report_css_cache = (
+        '@font-face{font-family:"Phosphor";src:url("data:font/woff2;base64,'
+        + font_data
+        + '") format("woff2");font-weight:normal;font-style:normal;font-display:block;}'
+        '.ph{font-family:"Phosphor" !important;speak:never;font-style:normal;'
+        'font-weight:normal;font-variant:normal;text-transform:none;line-height:1;'
+        '-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;}\n'
+        + "\n".join(rules)
+    )
+    return _phosphor_report_css_cache
+
+
 class ReportGenerator:
     """
     Builds a **full self-contained HTML page** that can be:
@@ -744,21 +787,20 @@ class ReportGenerator:
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1.0">
-<link rel="stylesheet" href="https://unpkg.com/@phosphor-icons/web@2.1.1/src/regular/style.css">
 <title>{_esc(title)}</title>
-<style>{cls.REPORT_CSS}</style>
+<style>{cls.REPORT_CSS}{_phosphor_report_css()}</style>
 </head>
 <body>
 <div class="rpt">
 
   <div class="hdr">
-    <h1><i class="ph ph-first-aid-kit" style="vertical-align:middle;"></i> {_esc(title)}</h1>
+    <h1><i aria-hidden="true" class="ph ph-first-aid-kit" style="vertical-align:middle;"></i> {_esc(title)}</h1>
     <p>{_esc(subtitle)} &bull; {ts_str}</p>
   </div>
 
   <!-- Error Summary -->
   <div class="card">
-    <h2><i class="ph ph-warning-circle"></i> Error Summary</h2>
+    <h2><i aria-hidden="true" class="ph ph-warning-circle"></i> Error Summary</h2>
     <table class="meta">
       <tr><td>Type</td><td><strong>{_esc(error_type)}</strong></td></tr>
       <tr><td>Severity</td><td><span class="badge" style="background:{severity_color};">{severity.upper()}</span></td></tr>
@@ -778,7 +820,7 @@ class ReportGenerator:
 
   <!-- Root Cause -->
   <div class="card">
-    <h2><i class="ph ph-magnifying-glass"></i> Root Cause Analysis</h2>
+    <h2><i aria-hidden="true" class="ph ph-magnifying-glass"></i> Root Cause Analysis</h2>
     <div style="background:rgba(88,166,255,.08);border-left:4px solid var(--accent);padding:14px;border-radius:0 6px 6px 0;">
       <p>{root_cause}</p>
     </div>
@@ -823,7 +865,7 @@ class ReportGenerator:
 
         return f"""
   <div class="card">
-    <h2><i class="ph ph-chart-bar"></i> Confidence Validation</h2>
+    <h2><i aria-hidden="true" class="ph ph-chart-bar"></i> Confidence Validation</h2>
     <div style="display:flex;justify-content:space-between;margin-bottom:4px;font-size:14px;">
       <span>Confidence Score</span><strong style="color:{bar_color};">{score:.0f}%</strong>
     </div>
@@ -870,7 +912,7 @@ class ReportGenerator:
             parts.append(
                 '<details open style="border-left:none;padding-left:0;">'
                 '<summary style="font-size:14px;font-weight:600;color:var(--fg);margin-bottom:6px;">'
-                '<i class="ph ph-note-pencil" style="font-size:13px;"></i> Code Context</summary>'
+                '<i aria-hidden="true" class="ph ph-note-pencil" style="font-size:13px;"></i> Code Context</summary>'
                 f'<div class="code-ctx" style="margin-top:6px;">{ctx_html}</div></details>'
             )
 
@@ -885,7 +927,7 @@ class ReportGenerator:
             parts.append(
                 '<details style="border-left:none;padding-left:0;">'
                 '<summary style="font-size:14px;font-weight:600;color:var(--fg);margin-bottom:6px;">'
-                '<i class="ph ph-tree-structure" style="font-size:13px;"></i> Full AST Tree (click to expand)</summary>'
+                '<i aria-hidden="true" class="ph ph-tree-structure" style="font-size:13px;"></i> Full AST Tree (click to expand)</summary>'
                 '<div style="background:#0d1117;border:1px solid var(--border);border-radius:6px;'
                 f'padding:14px;margin-top:6px;max-height:600px;overflow:auto;">'
                 f'{tree_html}</div></details>'
@@ -906,7 +948,7 @@ class ReportGenerator:
             parts.append(
                 '<details style="border-left:none;padding-left:0;">'
                 '<summary style="font-size:14px;font-weight:600;color:var(--fg);margin-bottom:6px;">'
-                f'<i class="ph ph-link" style="font-size:13px;"></i> Cross-File References ({len(trace.references)})</summary>'
+                f'<i aria-hidden="true" class="ph ph-link" style="font-size:13px;"></i> Cross-File References ({len(trace.references)})</summary>'
                 f'<div style="margin-top:6px;">{ref_items}</div></details>'
             )
 
@@ -920,7 +962,7 @@ class ReportGenerator:
                 ref_tree_parts.append(
                     '<details style="border-left:none;padding-left:0;margin:8px 0;">'
                     f'<summary style="font-size:13px;color:var(--accent);">'
-                    f'<i class="ph ph-file" style="font-size:12px;"></i> {_esc(os.path.basename(fpath))}'
+                    f'<i aria-hidden="true" class="ph ph-file" style="font-size:12px;"></i> {_esc(os.path.basename(fpath))}'
                     f' <small style="color:var(--fg2);">({_esc(fpath)})</small></summary>'
                     '<div style="background:#0d1117;border:1px solid var(--border);border-radius:6px;'
                     f'padding:10px;margin-top:4px;max-height:300px;overflow:auto;">'
@@ -929,7 +971,7 @@ class ReportGenerator:
             parts.append(
                 '<details style="border-left:none;padding-left:0;">'
                 '<summary style="font-size:14px;font-weight:600;color:var(--fg);margin-bottom:6px;">'
-                f'<i class="ph ph-books" style="font-size:13px;"></i> Referenced File ASTs ({len(trace.referenced_files)})</summary>'
+                f'<i aria-hidden="true" class="ph ph-books" style="font-size:13px;"></i> Referenced File ASTs ({len(trace.referenced_files)})</summary>'
                 f'<div style="margin-top:6px;">{"".join(ref_tree_parts)}</div></details>'
             )
 
@@ -940,7 +982,7 @@ class ReportGenerator:
             parts.append(
                 '<details style="border-left:none;padding-left:0;">'
                 '<summary style="font-size:14px;font-weight:600;color:var(--fg);margin-bottom:6px;">'
-                '<i class="ph ph-brain" style="font-size:13px;"></i> Context Sent to AI</summary>'
+                '<i aria-hidden="true" class="ph ph-brain" style="font-size:13px;"></i> Context Sent to AI</summary>'
                 '<div style="background:rgba(88,166,255,.06);border:1px solid var(--border);'
                 'border-radius:6px;padding:14px;margin-top:6px;max-height:600px;overflow:auto;">'
                 f'<pre style="white-space:pre-wrap;word-wrap:break-word;font-size:12px;'
@@ -952,7 +994,7 @@ class ReportGenerator:
             return ""
 
         return (
-            '<div class="card"><h2><i class="ph ph-tree-structure"></i> AST Parser Trace</h2>'
+            '<div class="card"><h2><i aria-hidden="true" class="ph ph-tree-structure"></i> AST Parser Trace</h2>'
             + "\n".join(parts)
             + '</div>'
         )
@@ -967,7 +1009,7 @@ class ReportGenerator:
             if p.side_effects:
                 side_fx = (
                     '<p style="color:var(--yellow);margin-top:8px;">'
-                    '<strong><i class="ph ph-warning" style="vertical-align:middle;"></i> Side Effects:</strong> '
+                    '<strong><i aria-hidden="true" class="ph ph-warning" style="vertical-align:middle;"></i> Side Effects:</strong> '
                     + ", ".join(_esc(e) for e in p.side_effects) + '</p>'
                 )
             # Edge test cases
@@ -989,7 +1031,7 @@ class ReportGenerator:
                 tests_html = (
                     f'<details open style="border-left:none;padding-left:0;margin-top:12px;">'
                     f'<summary style="font-size:13px;font-weight:600;color:var(--accent);cursor:pointer;">'
-                    f'<i class="ph ph-test-tube" style="font-size:12px;"></i> Edge Test Cases ({len(p.test_cases)})</summary>'
+                    f'<i aria-hidden="true" class="ph ph-test-tube" style="font-size:12px;"></i> Edge Test Cases ({len(p.test_cases)})</summary>'
                     f'{test_items}</details>'
                 )
             items += f"""
@@ -1005,7 +1047,7 @@ class ReportGenerator:
         {side_fx}
         {tests_html}
       </div>"""
-        return f'<div class="card"><h2><i class="ph ph-lightbulb"></i> Fix Proposals</h2>{items}</div>'
+        return f'<div class="card"><h2><i aria-hidden="true" class="ph ph-lightbulb"></i> Fix Proposals</h2>{items}</div>'
 
     @classmethod
     def _deps_section(cls, trace) -> str:
@@ -1023,7 +1065,7 @@ class ReportGenerator:
         if len(all_deps) > 20:
             items += f'<li style="color:var(--fg2);">... and {len(all_deps) - 20} more</li>'
         return (
-            f'<div class="card"><h2><i class="ph ph-package"></i> Dependencies</h2>'
+            f'<div class="card"><h2><i aria-hidden="true" class="ph ph-package"></i> Dependencies</h2>'
             f'<p style="color:var(--fg2);font-size:13px;margin-bottom:8px;">'
             f'From <code>{_esc(reqs.manifest_file)}</code> ({_esc(reqs.language)})</p>'
             f'<ul style="padding-left:20px;font-size:13px;">{items}</ul></div>'
@@ -1035,7 +1077,7 @@ class ReportGenerator:
             return ""
         items = ""
         for cause in vr.possible_causes[:6]:
-            items += f'<div class="cause"><strong><i class="ph ph-caret-right" style="color:var(--accent);"></i> Possible Cause</strong><p>{_esc(cause)}</p></div>'
+            items += f'<div class="cause"><strong><i aria-hidden="true" class="ph ph-caret-right" style="color:var(--accent);"></i> Possible Cause</strong><p>{_esc(cause)}</p></div>'
         divergent = ""
         if getattr(vr, 'divergent_findings', None):
             for finding in vr.divergent_findings[:3]:
@@ -1048,7 +1090,7 @@ class ReportGenerator:
                 '<h3 style="font-size:14px;color:var(--fg);margin-top:14px;">Divergent Findings</h3>'
                 + divergent
             )
-        return f'<div class="card"><h2><i class="ph ph-question"></i> Possible Causes</h2>{items}{divergent}</div>'
+        return f'<div class="card"><h2><i aria-hidden="true" class="ph ph-question"></i> Possible Causes</h2>{items}{divergent}</div>'
 
 
 # ════════════════════════════════════════════════════════════════

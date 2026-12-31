@@ -1,0 +1,10 @@
+line-length = 120
+target-version = "py312"
+
+[lint]
+select = ["E9", "F63", "F7", "F82"]
+
+[lint.per-file-ignores]
+# Legacy test modules rely on dynamic hermetic harness globals injected by their runner.
+"tests/test_regression.py" = ["F821"]
+"tests/test_stress_load.py" = ["F821"]

@@ -61,9 +61,6 @@ pytest-asyncio>=0.23.0
 black>=24.1.0
 isort>=5.13.0
 
-# Microsoft AutoGen multi-agent AI framework
-autogen-agentchat>=0.7.0
-autogen-ext[openai]>=0.7.0
 
 # Static type checking (development)
 mypy>=1.8.0

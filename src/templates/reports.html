@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Reports{% endblock %}
-{% block page_title %}<i class="ph ph-file-text"></i> Reports{% endblock %}
+{% block page_title %}<i aria-hidden="true" class="ph ph-file-text"></i> Reports{% endblock %}
 
 {% block head %}
 <style>
@@ -28,19 +28,19 @@
 {% block content %}
 <div class="stats-grid mb-6" id="reportStats">
   <div class="stat-card">
-    <div class="stat-icon yellow"><i class="ph ph-file-text"></i></div>
+    <div class="stat-icon yellow"><i aria-hidden="true" class="ph ph-file-text"></i></div>
     <div><div class="stat-value" id="rptTotal">--</div><div class="stat-label">Total Reports</div></div>
   </div>
   <div class="stat-card">
-    <div class="stat-icon blue"><i class="ph ph-chart-bar"></i></div>
+    <div class="stat-icon blue"><i aria-hidden="true" class="ph ph-chart-bar"></i></div>
     <div><div class="stat-value" id="rptConfidence">--</div><div class="stat-label">Avg Confidence</div></div>
   </div>
   <div class="stat-card">
-    <div class="stat-icon red"><i class="ph ph-warning-circle"></i></div>
+    <div class="stat-icon red"><i aria-hidden="true" class="ph ph-warning-circle"></i></div>
     <div><div class="stat-value" id="rptErrors">--</div><div class="stat-label">Unique Errors</div></div>
   </div>
   <div class="stat-card">
-    <div class="stat-icon green"><i class="ph ph-wrench"></i></div>
+    <div class="stat-icon green"><i aria-hidden="true" class="ph ph-wrench"></i></div>
     <div><div class="stat-value" id="rptFixes">--</div><div class="stat-label">Fix Proposals</div></div>
   </div>
 </div>
@@ -48,8 +48,8 @@
 <div class="filter-bar mb-4">
   <input class="form-input" id="rptFilterUser" aria-label="Filter by service ID" placeholder="Service ID" style="width:180px">
   <input class="form-input" id="rptFilterError" aria-label="Filter by error type" placeholder="Error type" style="width:180px">
-  <button class="btn btn-sm" onclick="rptPage=0;loadReports()"><i class="ph ph-funnel"></i> Apply</button>
-  <button class="btn btn-sm btn-ghost" style="margin-left:auto" onclick="loadStats();loadReports()"><i class="ph ph-arrows-clockwise"></i> Refresh</button>
+  <button class="btn btn-sm" onclick="rptPage=0;loadReports()"><i aria-hidden="true" class="ph ph-funnel"></i> Apply</button>
+  <button class="btn btn-sm btn-ghost" style="margin-left:auto" onclick="loadStats();loadReports()"><i aria-hidden="true" class="ph ph-arrows-clockwise"></i> Refresh</button>
 </div>
 
 <div class="card">
@@ -68,7 +68,7 @@
           </tr>
         </thead>
         <tbody id="rptTableBody">
-          <tr><td colspan="7"><div class="empty-state"><i class="ph ph-file-text"></i><p>No reports yet. Reports are generated when errors are analysed.</p></div></td></tr>
+          <tr><td colspan="7"><div class="empty-state"><i aria-hidden="true" class="ph ph-file-text"></i><p>No reports yet. Reports are generated when errors are analysed.</p></div></td></tr>
         </tbody>
       </table>
     </div>
@@ -79,7 +79,7 @@
 <!-- Show Changes Modal -->
 <dialog id="showChangesModal" aria-labelledby="changesTitle">
     <div style="padding:16px 20px;border-bottom:1px solid var(--border,#333);display:flex;align-items:center;justify-content:space-between;">
-      <h3 id="changesTitle" style="margin:0;font-size:1.1rem;"><i class="ph ph-git-branch"></i> Proposed changes</h3>
+      <h3 id="changesTitle" style="margin:0;font-size:1.1rem;"><i aria-hidden="true" class="ph ph-git-branch"></i> Proposed changes</h3>
       <button class="btn btn-sm btn-ghost" aria-label="Close proposed changes" onclick="closeChangesModal()">
         <svg width="14" height="14" viewBox="0 0 16 16" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M3 3l10 10M13 3L3 13"/></svg>
       </button>
@@ -109,13 +109,13 @@ var SEV_BADGE = {
 };
 
 var STATUS_BADGE = {
-  publishing: '<span class="badge badge-info"><i class="ph ph-clock"></i> Publishing</span>',
-  pushed: '<span class="badge badge-success" style="font-size:0.7rem;"><i class="ph ph-check-circle"></i> Pushed</span>',
-  failed: '<span class="badge badge-danger" style="font-size:0.7rem;"><i class="ph ph-x-circle"></i> Failed</span>',
-  no_token: '<span class="badge badge-warning" style="font-size:0.7rem;"><i class="ph ph-key"></i> No Token</span>',
-  no_repo: '<span class="badge badge-warning" style="font-size:0.7rem;"><i class="ph ph-folder-notch-minus"></i> No Repo</span>',
-  low_confidence: '<span class="badge badge-info" style="font-size:0.7rem;"><i class="ph ph-chart-bar"></i> Low Conf</span>',
-  pending: '<span class="badge" style="font-size:0.7rem;background:var(--bg-tertiary);"><i class="ph ph-clock"></i> Pending</span>',
+  publishing: '<span class="badge badge-info"><i aria-hidden="true" class="ph ph-clock"></i> Publishing</span>',
+  pushed: '<span class="badge badge-success" style="font-size:0.7rem;"><i aria-hidden="true" class="ph ph-check-circle"></i> Pushed</span>',
+  failed: '<span class="badge badge-danger" style="font-size:0.7rem;"><i aria-hidden="true" class="ph ph-x-circle"></i> Failed</span>',
+  no_token: '<span class="badge badge-warning" style="font-size:0.7rem;"><i aria-hidden="true" class="ph ph-key"></i> No Token</span>',
+  no_repo: '<span class="badge badge-warning" style="font-size:0.7rem;"><i aria-hidden="true" class="ph ph-folder-notch-minus"></i> No Repo</span>',
+  low_confidence: '<span class="badge badge-info" style="font-size:0.7rem;"><i aria-hidden="true" class="ph ph-chart-bar"></i> Low Conf</span>',
+  pending: '<span class="badge" style="font-size:0.7rem;background:var(--bg-tertiary);"><i aria-hidden="true" class="ph ph-clock"></i> Pending</span>',
 };
 
 async function loadStats() {
@@ -151,7 +151,7 @@ async function loadReports() {
     var tbody = document.getElementById('rptTableBody');
 
     if (reports.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="7"><div class="empty-state"><i class="ph ph-file-text"></i><p>No reports found.</p></div></td></tr>';
+      tbody.innerHTML = '<tr><td colspan="7"><div class="empty-state"><i aria-hidden="true" class="ph ph-file-text"></i><p>No reports found.</p></div></td></tr>';
     } else {
       tbody.innerHTML = reports.map(function(r) {
         var confPct = Math.min(r.confidence * 100, 100);
@@ -162,7 +162,7 @@ async function loadReports() {
         var changesBtn = '';
         if (r.proposals_count > 0) {
           changesBtn = '<button class="btn btn-sm btn-primary" onclick="openChangesModal(\'' +
-            r.report_id + '\')"><i class="ph ph-git-diff"></i> Show Changes</button> ';
+            r.report_id + '\')"><i aria-hidden="true" class="ph ph-git-diff"></i> Show Changes</button> ';
         }
         return '<tr>' +
           '<td><span class="badge ' + (SEV_BADGE[r.severity]||'badge-info') + '">' + escapeHtml(r.severity) + '</span></td>' +
@@ -172,7 +172,7 @@ async function loadReports() {
           '<td>' + r.proposals_count + ' ' + statusHtml + '</td>' +
           '<td class="text-sm text-muted">' + timeAgo(r.created_at) + '</td>' +
           '<td><div class="report-actions">' +
-            '<a href="'+r.view_url+'" target="_blank" class="btn btn-sm btn-primary"><i class="ph ph-eye"></i> View</a> ' +
+            '<a href="'+r.view_url+'" target="_blank" class="btn btn-sm btn-primary"><i aria-hidden="true" class="ph ph-eye"></i> View</a> ' +
             changesBtn +
             (USER_ROLE === 'admin' ? '<button class="btn btn-sm btn-danger" aria-label="Delete report" onclick="deleteReport(\''+r.report_id+'\')">Delete</button>' : '') +
           '</div></td>' +
@@ -183,9 +183,9 @@ async function loadReports() {
     var pag = document.getElementById('rptPagination');
     if (totalPages > 1) {
       pag.innerHTML =
-        '<button class="btn btn-sm" '+(rptPage===0?'disabled':'')+' onclick="rptPage--;loadReports()"><i class="ph ph-caret-left"></i> Prev</button>' +
+        '<button class="btn btn-sm" '+(rptPage===0?'disabled':'')+' onclick="rptPage--;loadReports()"><i aria-hidden="true" class="ph ph-caret-left"></i> Prev</button>' +
         '<span class="text-sm text-muted">Page '+(rptPage+1)+' / '+totalPages+'</span>' +
-        '<button class="btn btn-sm" '+(rptPage>=totalPages-1?'disabled':'')+' onclick="rptPage++;loadReports()">Next <i class="ph ph-caret-right"></i></button>';
+        '<button class="btn btn-sm" '+(rptPage>=totalPages-1?'disabled':'')+' onclick="rptPage++;loadReports()">Next <i aria-hidden="true" class="ph ph-caret-right"></i></button>';
     } else {
       pag.innerHTML = '';
     }
@@ -313,7 +313,7 @@ async function openChangesModal(reportId) {
     }
 
     if (proposals.length === 0) {
-      list.innerHTML = '<div class="empty-state"><i class="ph ph-info"></i><p>No fix proposals stored for this report.</p></div>';
+      list.innerHTML = '<div class="empty-state"><i aria-hidden="true" class="ph ph-info"></i><p>No fix proposals stored for this report.</p></div>';
       return;
     }
 

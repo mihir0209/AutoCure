@@ -115,6 +115,15 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help=("New JSON report path outside --repo; existing files and aliases are never overwritten"),
     )
+    heal_parser.add_argument(
+        "--isolate-network",
+        action="store_true",
+        help="Opt-in Linux network namespace isolation for verification tests",
+    )
+
+    subparsers.add_parser(
+        "sanitizers", help="List deterministic opt-in experimental sanitizers",
+    )
 
     return parser
 
@@ -197,7 +206,8 @@ def handle_heal(args: argparse.Namespace) -> int:
         return 1
 
     patcher = ASTPatcher(repo_path=repo_path)
-    verifier = RegressionVerifier(patcher=patcher)
+    verifier = RegressionVerifier(
+        patcher=patcher, isolate_network=bool(getattr(args, 'isolate_network', False)))
     patch: Optional[ASTPatch] = None
     baseline_code = 1
     baseline_output = ""
@@ -291,6 +301,12 @@ def handle_heal(args: argparse.Namespace) -> int:
     return _finish(result, output, repo_path)
 
 
+def handle_sanitizers() -> int:
+    from .experimental import list_sanitizers
+    print(json.dumps({"sanitizers": list_sanitizers()}, indent=2))
+    return 0
+
+
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -318,6 +334,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             if metadata.get('recovery_path'):
                 print(f"[AutoCure] Recovery snapshot: {metadata['recovery_path']}", file=sys.stderr)
             return 130
+    if args.subcommand == "sanitizers":
+        return handle_sanitizers()
 
     return 0
 

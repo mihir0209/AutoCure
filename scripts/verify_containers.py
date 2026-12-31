@@ -81,8 +81,12 @@ def stage(root, work, index):
     for record in index.rstrip('\0').split('\0'):
         metadata, name = record.split('\t', 1)
         if name not in REQUIRED and not re.fullmatch(
-                r'src/(?:(?:(?:database|healing|services|utils|websocket_client)/)?[\w-]+\.py'
-                r'|templates/[\w-]+\.html|static/(?:[\w-]+/)*[\w.-]+\.(?:js|css|html|svg))', name):
+                r'src/(?:(?:(?:api|database|healing|services|utils|websocket_client)/)?[\w-]+\.py'
+                r'|database/schema\.sql|templates/[\w-]+\.html'
+                r'|static/(?:css/[\w-][\w.-]*\.css'
+                r'|js/[\w-][\w.-]*\.js|visualizer/(?:[\w-][\w.-]*\.(?:html|svg)'
+                r'|assets/[\w-][\w.-]*\.(?:js|css))'
+                r'|vendor/(?:tailwind\.js|TAILWIND-LICENSE|phosphor/[\w.-]+)))', name):
             continue
         source = root / name
         require(metadata.split()[0] in ('100644', '100755') and metadata.endswith(' 0')

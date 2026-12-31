@@ -1,0 +1,65 @@
+{% extends "base.html" %}
+{% block title %}Incidents{% endblock %}
+{% block page_title %}<i aria-hidden="true" class="ph ph-warning-circle"></i> Incidents{% endblock %}
+
+{% block content %}
+<div class="card mb-6">
+  <div class="card-header" style="display:flex;justify-content:space-between;align-items:center;">
+    <h2><i aria-hidden="true" class="ph ph-list-checks"></i> Grouped incidents</h2>
+    <button class="btn btn-secondary" id="incidentRefresh" type="button">Refresh</button>
+  </div>
+  <div class="card-body" id="incidentBody">
+    <div class="empty-state"><p>Loading incidents...</p></div>
+  </div>
+</div>
+<script>
+(function () {
+  var tbody = null;
+  function text(value) { return document.createTextNode(value == null ? '' : String(value)); }
+  function render(data) {
+    var body = document.getElementById('incidentBody');
+    body.textContent = '';
+    var incidents = data.incidents || [];
+    if (!incidents.length) {
+      var empty = document.createElement('div');
+      empty.className = 'empty-state';
+      var p = document.createElement('p');
+      p.textContent = 'No incidents yet. Send error logs over WebSocket or OTLP.';
+      empty.appendChild(p); body.appendChild(empty); return;
+    }
+    var wrap = document.createElement('div'); wrap.className = 'table-wrap';
+    var table = document.createElement('table');
+    var head = document.createElement('thead');
+    var headRow = document.createElement('tr');
+    ['Severity', 'Service', 'Title', 'Status', 'Count', 'Last seen'].forEach(function (label) {
+      var th = document.createElement('th'); th.textContent = label; headRow.appendChild(th);
+    });
+    head.appendChild(headRow); table.appendChild(head);
+    tbody = document.createElement('tbody');
+    incidents.forEach(function (incident) {
+      var row = document.createElement('tr');
+      [incident.severity, incident.service_id, incident.title, incident.status,
+       incident.occurrence_count, incident.last_seen].forEach(function (value) {
+        var td = document.createElement('td'); td.textContent = value == null ? '' : String(value);
+        row.appendChild(td);
+      });
+      tbody.appendChild(row);
+    });
+    table.appendChild(tbody); wrap.appendChild(table); body.appendChild(wrap);
+  }
+  function load() {
+    fetch('/api/v1/incidents?limit=200', {credentials: 'same-origin'})
+      .then(function (r) { return r.json(); })
+      .then(render)
+      .catch(function () {
+        var body = document.getElementById('incidentBody');
+        body.textContent = '';
+        var p = document.createElement('p'); p.textContent = 'Unable to load incidents.';
+        body.appendChild(p);
+      });
+  }
+  document.getElementById('incidentRefresh').addEventListener('click', load);
+  load();
+})();
+</script>
+{% endblock %}

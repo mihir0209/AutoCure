@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Integration{% endblock %}
-{% block page_title %}<i class="ph ph-code-block"></i> Integration{% endblock %}
+{% block page_title %}<i aria-hidden="true" class="ph ph-code-block"></i> Integration{% endblock %}
 
 {% block head %}
 <style>
@@ -28,31 +28,31 @@
 <div class="grid-2 mb-6">
   <!-- Registration Form -->
   <div class="card">
-    <div class="card-header"><h2><i class="ph ph-user-plus"></i> Register New Service</h2></div>
+    <div class="card-header"><h2><i aria-hidden="true" class="ph ph-user-plus"></i> Register New Service</h2></div>
     <div class="card-body">
       <div id="regResult" aria-live="polite"></div>
       <form id="registerForm" onsubmit="registerService(event)" autocapitalize="none" spellcheck="false">
         <div class="form-group">
-          <label class="form-label" for="serviceId"><i class="ph ph-identification-card"></i> Service ID</label>
+          <label class="form-label" for="serviceId"><i aria-hidden="true" class="ph ph-identification-card"></i> Service ID</label>
           <input type="text" id="serviceId" name="user_id" class="form-input" placeholder="inventory-svc" required>
         </div>
         <div class="form-group">
-          <label class="form-label" for="repoUrl"><i class="ph ph-github-logo"></i> Repository URL</label>
+          <label class="form-label" for="repoUrl"><i aria-hidden="true" class="ph ph-github-logo"></i> Repository URL</label>
           <input type="text" id="repoUrl" name="repo_url" inputmode="url" class="form-input" placeholder="https://github.com/org/repo" required pattern=".*\S.*" title="Enter a Git repository URL.">
         </div>
         <div class="form-group">
-          <label class="form-label" for="repoToken"><i class="ph ph-key"></i> GitHub access token (optional)</label>
+          <label class="form-label" for="repoToken"><i aria-hidden="true" class="ph ph-key"></i> GitHub access token (optional)</label>
           <input type="password" id="repoToken" name="repo_token" class="form-input" placeholder="Leave blank for a local checkout">
         </div>
         <div class="form-group">
-          <label class="form-label" for="notificationEmail"><i class="ph ph-envelope"></i> Notification email (optional)</label>
+          <label class="form-label" for="notificationEmail"><i aria-hidden="true" class="ph ph-envelope"></i> Notification email (optional)</label>
           <input type="email" id="notificationEmail" name="notification_email" class="form-input" placeholder="dev@example.com">
         </div>
         <div class="form-group">
-          <label class="form-label" for="baseBranch"><i class="ph ph-git-branch"></i> Base branch</label>
+          <label class="form-label" for="baseBranch"><i aria-hidden="true" class="ph ph-git-branch"></i> Base branch</label>
           <input type="text" id="baseBranch" name="base_branch" class="form-input" placeholder="main" value="main" required pattern=".*\S.*" title="Enter the branch your service runs.">
         </div>
-        <button type="submit" class="btn btn-primary btn-block"><i class="ph ph-user-plus"></i> Register service</button>
+        <button type="submit" class="btn btn-primary btn-block"><i aria-hidden="true" class="ph ph-user-plus"></i> Register service</button>
       </form>
     </div>
   </div>
@@ -60,15 +60,15 @@
   <!-- Registered Services -->
   <div class="card">
     <div class="card-header">
-      <h2><i class="ph ph-list-checks"></i> Registered Services</h2>
-      <button class="btn btn-sm btn-ghost" onclick="loadRegistered()"><i class="ph ph-arrows-clockwise"></i> Refresh</button>
+      <h2><i aria-hidden="true" class="ph ph-list-checks"></i> Registered Services</h2>
+      <button class="btn btn-sm btn-ghost" onclick="loadRegistered()"><i aria-hidden="true" class="ph ph-arrows-clockwise"></i> Refresh</button>
     </div>
     <div class="card-body" id="registeredList" aria-live="polite">Loading services…</div>
   </div>
 </div>
 
 <div class="card mb-6">
-  <div class="card-header"><h2><i class="ph ph-flow-arrow"></i> Connect a service</h2></div>
+  <div class="card-header"><h2><i aria-hidden="true" class="ph ph-flow-arrow"></i> Connect a service</h2></div>
   <div class="card-body integration-guide">
     <ol>
       <li><strong>Register the branch your service runs.</strong> AutoCure clones it in the background. Refresh Registered Services until the checkout is <strong>Ready</strong>. If it stays unavailable, check the URL, branch and server logs.</li>
@@ -80,7 +80,7 @@
 </div>
 
 <div class="card mb-6">
-  <div class="card-header"><h2><i class="ph ph-lightning"></i> Run the demo services</h2></div>
+  <div class="card-header"><h2><i aria-hidden="true" class="ph ph-lightning"></i> Run the demo services</h2></div>
   <div class="card-body integration-guide">
     <p>Register each demo you want to analyze against the AutoCure repository. For a local checkout, run <code>python -c "from pathlib import Path; print(Path.cwd().as_uri())"</code> in the project root and use the resulting <code>file:///</code> URL.</p>
     <div class="table-wrap mt-4 mb-4">
@@ -101,7 +101,7 @@
 
 <!-- Server Info -->
 <div class="card mb-6">
-  <div class="card-header"><h2><i class="ph ph-info"></i> Server Information</h2></div>
+  <div class="card-header"><h2><i aria-hidden="true" class="ph ph-info"></i> Server Information</h2></div>
   <div class="card-body table-wrap server-info">
     <table>
       <tbody>
@@ -139,7 +139,7 @@ async function registerService(e) {
       '<div class="alert alert-success">' +
         '<strong>' + escapeHtml(data.user_id) + ' registered.</strong> Refresh Registered Services until the checkout is Ready.' +
         '<p class="mt-4"><code style="user-select:all">' + escapeHtml(data.websocket_url) + '</code></p>' +
-        '<button class="btn btn-sm mt-4" type="button"><i class="ph ph-copy"></i> Copy WebSocket URL</button>' +
+        '<button class="btn btn-sm mt-4" type="button"><i aria-hidden="true" class="ph ph-copy"></i> Copy WebSocket URL</button>' +
       '</div>';
     result.querySelector('button').onclick = function() { copyToClipboard(data.websocket_url, this); };
     form.reset();
@@ -163,7 +163,7 @@ async function loadRegistered() {
     var data = await api('/api/v1/repos/registered');
     var repos = data.repos || [];
     if (repos.length === 0) {
-      list.innerHTML = '<div class="empty-state"><i class="ph ph-users"></i><p>No services registered yet. Register a service to get its WebSocket URL.</p></div>';
+      list.innerHTML = '<div class="empty-state"><i aria-hidden="true" class="ph ph-users"></i><p>No services registered yet. Register a service to get its WebSocket URL.</p></div>';
     } else {
       list.innerHTML = repos.map(function(r) {
         var statusClass = r.status === 'ready' ? 'online' : 'offline';

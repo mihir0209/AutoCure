@@ -4,6 +4,15 @@ AutoCure turns application errors into reviewable reports. A FastAPI server rece
 
 The [local Python CLI](docs/HEALING.md) runs a separate workflow. It can try a single source change against pytest and restore the original bytes or retain a verified candidate. Streaming an error never starts the CLI, runs the project's tests or pushes code.
 
+## Product highlights
+
+- **Ingestion:** WebSocket log streaming (Python/Node clients) plus OTLP/HTTP JSON endpoints `/v1/logs` and `/v1/traces` with service-token authentication.
+- **Triage:** persistent incidents with fingerprinting, grouping, occurrence counts, severity, assignee and lifecycle status; REST API at `/api/v1/incidents` and an MCP stdio server (`python src/mcp_server.py`).
+- **Remediation:** AST root-cause tracing, AI fix proposals, GitHub checkout/review/publication, and verification-first local healing with repeatable evaluation (`python scripts/eval_healing.py`).
+- **Operations:** Prometheus `/metrics`, `/health`, `/readyz`, structured JSON logging (`AUTOCURE_LOG_JSON=1`), durable SQLite/PostgreSQL jobs, Redis live-state/distributed events, Helm chart under `deploy/helm/autocure`, nginx TLS example under `deploy/nginx`, and SQLite backup/restore (`scripts/backup_restore.py`). Backup archives include `data/token.key` when present and must be protected as credentials.
+- **Integrations:** GitHub App token/check-run helpers, Slack/Teams/PagerDuty/generic webhook notifications, and OpenAI-compatible provider presets (Groq, Cerebras, Azure, OpenAI, OpenRouter, Ollama, Anthropic-compatible, Gemini-compatible, mock).
+- **Security:** best-effort pattern redaction masks common API keys, bearer tokens, and secret-like fields server-side in stored incidents and evidence sent to AI providers; it is not a complete PII/secret guarantee, so avoid sending secrets in logs. See [SECURITY.md](SECURITY.md) and [CONTRIBUTING.md](CONTRIBUTING.md); public release candidate license is MIT.
+
 ## Start locally
 
 Use Git and Python 3.12 for the full application. The launcher accepts Python 3.10 or newer, but the pinned Tree-sitter grammars need compatible wheels. Node.js 18+ is needed only for the Node client and its tests.
@@ -83,7 +92,12 @@ Copy [.env.example](.env.example) to `.env` to customize startup. Environment va
 - `PUBLIC_URL` controls absolute report links. The registration response derives its WebSocket URL from the incoming request.
 - For PostgreSQL, select an existing database and a role that can create the application tables. Redis adds caching, buffering, fail-closed rate limits, the H5 event bridge, publication/checkout locks, H11 live socket leases and durable log buffers; multi-worker operation requires authenticated Redis (`REDIS_PASSWORD`). See [storage and startup](docs/ARCHITECTURE.md#storage-and-startup) for details, including Docker Compose, H7 registration/checkout synchronization and H11 live-state behavior.
 - Before an upgrade or after an interruption, see [Operating AutoCure locally](docs/OPERATIONS.md) for how to stop writers, restore a backup and check a pending publication.
-- Hosted analysis supports Groq, Cerebras and Azure OpenAI. Missing keys or `MOCK_AI=1` can select mock mode. Reports are saved even with email disabled.
+- Hosted analysis supports OpenAI-compatible presets (Groq, Cerebras, OpenAI,
+  OpenRouter, Anthropic-compatible, Gemini-compatible) plus Azure OpenAI and
+  local Ollama. Anthropic uses its experimental OpenAI-compatibility endpoint
+  and omits `temperature`; use a supported model family and validate output.
+  Missing keys, `provider=mock`, or `MOCK_AI=1` select mock mode. Reports are
+  saved even with email disabled.
 
 ## Review or verify a change
 

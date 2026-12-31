@@ -12,6 +12,7 @@ Live analysis produces proposals. The dashboard has a separate apply action.
 import asyncio
 import sys
 import time
+from time import perf_counter as _perf_counter
 import hmac
 import hashlib
 import os
@@ -70,6 +71,15 @@ from utils.models import (
     LogEntry, DetectedError, WebSocketMessage, WebSocketConnection,
     UserRegistration, RepositoryInfo, PRInfo, ErrorSeverity,
 )
+from observability import (
+    ObservabilityMiddleware, metrics, bind_trace_context, reset_request_context,
+    tracked_span, observe_analysis, observe_job, observe_ws_connection,
+)
+from services.incidents import record_log_incident
+from api.incidents import router as incidents_router
+from api.observability import router as observability_router
+from api.ingestion import router as ingestion_router
+from api.github_app import router as github_app_router
 from services import (
     get_log_analyzer, get_ast_service, get_ai_analyzer, get_email_service,
     get_github_service, LogAnalyzer, get_ast_trace_service, get_confidence_validator,
@@ -290,6 +300,7 @@ class ConnectionManager:
             connected_at=datetime.now(timezone.utc),
         )
         self.log_buffers.setdefault(user_id, [])
+        observe_ws_connection("connected", len(self.active_connections))
         if (isinstance(username, str) and username
                 and isinstance(token, str) and token):
             self.service_users[websocket] = username
@@ -358,6 +369,7 @@ class ConnectionManager:
             return False
         self.active_connections.pop(user_id, None)
         self.websockets.pop(user_id, None)
+        observe_ws_connection("disconnected", len(self.active_connections))
             
         logger.info(f"✗ WebSocket disconnected: user={truncate_text(user_id, 128)}")
         return True
@@ -1138,6 +1150,13 @@ def _remove_local_registration_locked(user_id: str):
     socket = _clear_local_registration_extras_locked(user_id)
     if had_task or had_failure or socket is not None:
         changed = True
+    if changed:
+        try:
+            from database.incident_store import get_incident_store
+            get_incident_store().delete_for_service(user_id)
+        except Exception as exc:
+            logger.warning("Incident cleanup failed for %s: %s",
+                           truncate_text(user_id, 128), type(exc).__name__)
     return changed, socket
 
 
@@ -1799,6 +1818,15 @@ def _normalize_job_payload(kind: str, payload, *, truncate: bool) -> dict:
         if not isinstance(level_value, str) or level_value.upper() not in _ACTIONABLE_LEVELS:
             bad()
         normalized['log_entry'] = entry.model_dump(mode='json')
+        metadata = entry.metadata if isinstance(entry.metadata, dict) else {}
+        trace_id = payload.get('trace_id', metadata.get('trace_id'))
+        if (isinstance(trace_id, str) and len(trace_id) == 32
+                and re.fullmatch(r'[0-9a-fA-F]{32}', trace_id)):
+            normalized['trace_id'] = trace_id.lower()
+        request_id = payload.get('request_id', metadata.get('request_id'))
+        if (isinstance(request_id, str) and len(request_id) <= 128
+                and re.fullmatch(r'[A-Za-z0-9._:-]+', request_id)):
+            normalized['request_id'] = request_id
     elif kind == REVIEW_BRANCH_JOB_KIND:
         normalized['branch'] = text_field(
             payload, 'branch', 255, allow_empty=False, truncate_overlong=False)
@@ -2805,6 +2833,11 @@ class SecurityMiddleware:
         if path == "/signup":
             await respond(JSONResponse({"detail": "Not Found"}, status_code=404))
             return
+        if path in ("/v1/logs", "/v1/traces", "/metrics"):
+            # OTLP and metrics routes authenticate service/metrics credentials or
+            # an admin session inside the route itself.
+            await self.app(scope, receive, send_with_cookie)
+            return
         if (method not in SAFE_METHODS and path != "/api/v1/webhook/github"
                 and path not in ("/login", "/signup", "/logout")):
             supplied = request.headers.get("X-CSRF-Token", "")
@@ -2863,6 +2896,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+app.add_middleware(ObservabilityMiddleware)
+app.include_router(observability_router)
+app.include_router(incidents_router)
+app.include_router(ingestion_router)
+app.include_router(github_app_router)
 
 # Jinja2 templates and auth
 _TEMPLATE_DIR = Path(__file__).parent / "templates"
@@ -3096,6 +3134,17 @@ async def page_logs(request: Request):
     return _render_template("logs.html", {"request": request, "user": user, "page": "logs"})
 
 
+@app.get("/incidents", include_in_schema=False)
+async def page_incidents(request: Request):
+    user = _get_user(request)
+    if not user:
+        return RedirectResponse("/login")
+    return _render_template("incidents.html", {
+        "request": request, "user": user, "page": "incidents",
+        "production_ui": PROFILE == "production",
+    })
+
+
 @app.get("/reports", include_in_schema=False)
 async def page_reports(request: Request):
     user = _get_user(request)
@@ -3248,6 +3297,11 @@ async def _close_log_websocket(websocket: WebSocket, code: int = 1008) -> None:
         pass
 
 
+async def _reject_log_websocket(websocket: WebSocket) -> None:
+    observe_ws_connection("rejected", len(manager.active_connections))
+    await _close_log_websocket(websocket, 1008)
+
+
 def _production_session_auth(token: Optional[str], user_id: str):
     if not isinstance(token, str) or not token:
         return None
@@ -3285,7 +3339,7 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
         origin = websocket.headers.get("origin")
         host = websocket.headers.get("host", "")
         if not valid_websocket_origin(origin, host):
-            await _close_log_websocket(websocket, 1008)
+            await _reject_log_websocket(websocket)
             return
         source, credential = _log_websocket_auth(websocket)
         service_branch = (
@@ -3295,7 +3349,7 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
                 if service_branch
                 else _production_session_auth(credential, user_id))
         if auth is None:
-            await _close_log_websocket(websocket, 1008)
+            await _reject_log_websocket(websocket)
             return
         try:
             await websocket.accept()
@@ -3304,7 +3358,7 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
         if service_branch:
             auth = _production_service_token_auth(credential, user_id)
             if auth is None:
-                await _close_log_websocket(websocket, 1008)
+                await _reject_log_websocket(websocket)
                 return
             _record, account = auth
             previous, connection_id = manager.register_connection(
@@ -3313,7 +3367,7 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
         else:
             session_user = _production_session_auth(credential, user_id)
             if session_user is None:
-                await _close_log_websocket(websocket, 1008)
+                await _reject_log_websocket(websocket)
                 return
             previous, connection_id = manager.register_connection(
                 websocket, user_id, username=session_user.username,
@@ -3364,6 +3418,10 @@ async def websocket_logs(websocket: WebSocket, user_id: str):
                 log_entry = LogEntry.model_validate(data)
                 log_entry.user_id = user_id
                 bounded_entry = manager.add_log(user_id, log_entry)
+                try:
+                    record_log_incident(user_id, bounded_entry)
+                except Exception as exc:
+                    logger.warning("Incident record failed: %s", type(exc).__name__)
 
                 # Broadcast ALL logs to dashboard so the Logs page shows live data
                 manager.schedule(manager.broadcast_dashboard({
@@ -4596,18 +4654,40 @@ async def _execute_analysis_payload(job, *, context: _JobContext) -> dict:
         entry = LogEntry.model_validate(payload['log_entry'])
     except Exception:
         raise JobError('Invalid job payload', retryable=False) from None
-    result = await analyze_error(user_id, entry, report_id=_job_report_id(job))
+    metadata = entry.metadata if isinstance(entry.metadata, dict) else {}
+    trace_id = payload.get('trace_id') or metadata.get('trace_id')
+    request_id = payload.get('request_id') or metadata.get('request_id')
+    previous = None
+    if isinstance(trace_id, str) or isinstance(request_id, str):
+        _rid, _tid, _sid, previous = bind_trace_context(
+            request_id if isinstance(request_id, str) else None,
+            trace_id if isinstance(trace_id, str) else None,
+        )
+    try:
+        try:
+            with tracked_span("analysis", {"kind": "analysis"}):
+                result = await analyze_error(user_id, entry, report_id=_job_report_id(job))
+        except Exception:
+            observe_analysis("failed")
+            raise
+    finally:
+        if previous is not None:
+            reset_request_context(previous)
     if not isinstance(result, dict):
+        observe_analysis("skipped")
         return {'status': 'skipped', 'reason': 'analysis_no_result'}
     status = result.get('status')
     if status == 'completed':
+        observe_analysis("completed")
         report_id = result.get('report_id') or _job_report_id(job)
         return {'status': 'completed', 'report_id': report_id}
     if status == 'skipped':
+        observe_analysis("skipped")
         reason = result.get('reason')
         if not isinstance(reason, str) or not reason:
             reason = 'analysis_skipped'
         return {'status': 'skipped', 'reason': reason}
+    observe_analysis("failed")
     existing = _existing_job_report(job, user_id, 'analysis')
     if existing is not None:
         return {'status': 'completed', 'report_id': existing.report_id,
@@ -4995,6 +5075,26 @@ async def _execute_nonpublication_payload(job, *, context: _JobContext) -> dict:
 
 
 async def _execute_claimed_job(job, *, mode: str, route_lock_resources=None) -> dict:
+    start = _perf_counter()
+    kind = getattr(job, 'kind', '')
+    status = 'failed'
+    try:
+        result = await _execute_claimed_job_impl(
+            job, mode=mode, route_lock_resources=route_lock_resources)
+        if isinstance(result, dict):
+            raw = result.get('status')
+            if raw in ('completed', 'skipped', 'failed', 'lease_lost'):
+                status = raw
+            elif kind == PUBLISH_JOB_KIND and raw in ('pushed', 'already_pushed'):
+                status = 'completed'
+        return result
+    except asyncio.CancelledError:
+        raise
+    finally:
+        observe_job(kind, status, _perf_counter() - start)
+
+
+async def _execute_claimed_job_impl(job, *, mode: str, route_lock_resources=None) -> dict:
     store = None
     owner = getattr(job, 'lease_owner', '')
     kind = getattr(job, 'kind', '')

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
 from .ast_patcher import ASTPatcher, ASTPatch
+from .sandbox import SandboxUnavailable, wrap_command
 from .test_runner import TestRun, run_tests
 from .transaction import TransactionError, WorkspaceLease
 
@@ -42,10 +43,12 @@ class VerificationResult:
 
 class RegressionVerifier:
     def __init__(self, patcher: Optional[ASTPatcher] = None,
-                 test_cmd: Optional[List[str]] = None, timeout: float = 120):
+                 test_cmd: Optional[List[str]] = None, timeout: float = 120,
+                 isolate_network: bool = False):
         self.patcher = patcher or ASTPatcher()
         self.test_cmd = test_cmd
         self.timeout = timeout
+        self.isolate_network = isolate_network
         self.last_test_run: Optional[TestRun] = None
 
     def _execute(self, repo_path: str = "", test_target: Optional[str] = None) -> TestRun:
@@ -56,6 +59,10 @@ class RegressionVerifier:
             if self.test_cmd is None:
                 command.append('--')
             command.append(test_target)
+        try:
+            command = wrap_command(command, isolate_network=self.isolate_network)
+        except SandboxUnavailable as exc:
+            return TestRun(127, '', 0, 'sandbox-error', True, str(exc))
         return run_tests(command, cwd, self.timeout, pytest_probe=self.test_cmd is None)
 
     def execute_tests(self, repo_path: str = "", test_target: Optional[str] = None) -> Tuple[int, str, float]:

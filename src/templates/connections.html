@@ -1,27 +1,27 @@
 {% extends "base.html" %}
 {% block title %}Service Connections{% endblock %}
-{% block page_title %}<i class="ph ph-plugs-connected"></i> Service Connections{% endblock %}
+{% block page_title %}<i aria-hidden="true" class="ph ph-plugs-connected"></i> Service Connections{% endblock %}
 
 {% block content %}
 <div class="stats-grid mb-6">
   <div class="stat-card">
-    <div class="stat-icon blue"><i class="ph ph-plugs-connected"></i></div>
+    <div class="stat-icon blue"><i aria-hidden="true" class="ph ph-plugs-connected"></i></div>
     <div><div class="stat-value" id="totalCount">--</div><div class="stat-label">Registered Services</div></div>
   </div>
   <div class="stat-card">
-    <div class="stat-icon green"><i class="ph ph-plug"></i></div>
+    <div class="stat-icon green"><i aria-hidden="true" class="ph ph-plug"></i></div>
     <div><div class="stat-value" id="connCount">--</div><div class="stat-label">Connected</div></div>
   </div>
   <div class="stat-card">
-    <div class="stat-icon yellow"><i class="ph ph-plugs"></i></div>
+    <div class="stat-icon yellow"><i aria-hidden="true" class="ph ph-plugs"></i></div>
     <div><div class="stat-value" id="idleCount">--</div><div class="stat-label">Idle</div></div>
   </div>
 </div>
 
 <div class="card">
   <div class="card-header">
-    <h2><i class="ph ph-list"></i> Connection History</h2>
-    <button class="btn btn-sm btn-ghost" onclick="loadConnections()"><i class="ph ph-arrows-clockwise"></i> Refresh</button>
+    <h2><i aria-hidden="true" class="ph ph-list"></i> Connection History</h2>
+    <button class="btn btn-sm btn-ghost" onclick="loadConnections()"><i aria-hidden="true" class="ph ph-arrows-clockwise"></i> Refresh</button>
   </div>
   <div class="card-body" style="padding:0;">
     <div class="table-wrap">
@@ -38,7 +38,7 @@
           </tr>
         </thead>
         <tbody id="connTableBody">
-          <tr><td colspan="7"><div class="empty-state"><i class="ph ph-plugs-connected"></i><p>No services registered yet. Register a service to see connection history.</p></div></td></tr>
+          <tr><td colspan="7"><div class="empty-state"><i aria-hidden="true" class="ph ph-plugs-connected"></i><p>No services registered yet. Register a service to see connection history.</p></div></td></tr>
         </tbody>
       </table>
     </div>
@@ -80,7 +80,7 @@ async function loadConnections() {
 
     var tbody = document.getElementById('connTableBody');
     if (services.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="7"><div class="empty-state"><i class="ph ph-plugs-connected"></i><p>No services registered yet.</p></div></td></tr>';
+      tbody.innerHTML = '<tr><td colspan="7"><div class="empty-state"><i aria-hidden="true" class="ph ph-plugs-connected"></i><p>No services registered yet.</p></div></td></tr>';
       return;
     }
     tbody.innerHTML = services.map(function(svc) {
@@ -107,7 +107,7 @@ async function loadConnections() {
         '<td>' + svc.total_reports + '</td>' +
         '<td style="text-align:right">' +
           (svc.report_id
-            ? '<a href="' + svc.report_url + '" target="_blank" class="btn btn-sm btn-primary"><i class="ph ph-eye"></i> View Report</a>'
+            ? '<a href="' + svc.report_url + '" target="_blank" class="btn btn-sm btn-primary"><i aria-hidden="true" class="ph ph-eye"></i> View Report</a>'
             : '') +
         '</td>' +
       '</tr>';

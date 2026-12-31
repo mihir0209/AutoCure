@@ -16,11 +16,6 @@ from .ast_service import ASTService, get_ast_service
 from .github_service import GitHubService, get_github_service
 from .error_replicator import ErrorReplicator, get_error_replicator
 from .ai_analyzer import AIAnalyzer, get_ai_analyzer
-try:
-    from .autogen_analyzer import AutoGenAnalyzer, get_autogen_analyzer
-except ImportError:
-    AutoGenAnalyzer = None  # type: ignore
-    get_autogen_analyzer = None  # type: ignore
 from .email_service import EmailService, get_email_service
 from .ast_trace_service import ASTTraceService, get_ast_trace_service
 from .confidence_validator import ConfidenceValidator, get_confidence_validator
@@ -43,7 +38,6 @@ __all__ = [
     "GitHubService",
     "ErrorReplicator",
     "AIAnalyzer",
-    "AutoGenAnalyzer",
     "EmailService",
     "ASTTraceService",
     "ConfidenceValidator",

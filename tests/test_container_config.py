@@ -19,10 +19,12 @@ def test_build_context_is_an_allowlist():
              if line and not line.startswith('#')]
     tracked = subprocess.check_output(['git', 'ls-files', '-z', '--', 'src'], cwd=ROOT, timeout=10)
     runtime = re.compile(
-        r'src/(?:(?:(?:database|healing|services|utils|websocket_client)/)?[\w-]+\.py'
-        r'|database/schema\.sql|templates/[\w-]+\.html|static/(?:css/[\w-][\w.-]*\.css'
+        r'src/(?:(?:(?:api|database|healing|services|utils|websocket_client)/)?[\w-]+\.py'
+        r'|database/schema\.sql|templates/[\w-]+\.html'
+        r'|static/(?:css/[\w-][\w.-]*\.css'
         r'|js/[\w-][\w.-]*\.js|visualizer/(?:[\w-][\w.-]*\.(?:html|svg)'
-        r'|assets/[\w-][\w.-]*\.(?:js|css))))')
+        r'|assets/[\w-][\w.-]*\.(?:js|css))'
+        r'|vendor/(?:tailwind\.js|TAILWIND-LICENSE|phosphor/[\w.-]+)))')
     sources = {name for name in tracked.decode().split('\0')
                if runtime.fullmatch(name) and not name.endswith('.test.js')}
     assert {'src/main.py', 'src/static/js/app.js', 'src/database/schema.sql',

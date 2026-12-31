@@ -75,10 +75,12 @@ def setup_logger(
     """
     logger = logging.getLogger(name)
     logger.setLevel(level)
-    
-    # Clear existing handlers
-    logger.handlers.clear()
-    
+    for existing in logger.handlers[:]:
+        logger.removeHandler(existing)
+        try:
+            existing.close()
+        except Exception:
+            pass
     # Create formatter
     formatter = logging.Formatter(
         fmt="%(asctime)s | %(name)s | %(levelname)s | %(message)s",
@@ -155,22 +157,35 @@ def setup_colored_logger(name: str, level: int = logging.INFO) -> logging.Logger
     """Set up a logger with colored console output + file logging."""
     logger = logging.getLogger(name)
     logger.setLevel(level)
-    logger.handlers.clear()
+    for existing in logger.handlers[:]:
+        logger.removeHandler(existing)
+        try:
+            existing.close()
+        except Exception:
+            pass
+
+    from observability import JsonFormatter, json_logging_enabled
+    if json_logging_enabled():
+        console_formatter = JsonFormatter()
+        file_formatter = JsonFormatter()
+    else:
+        console_formatter = ColoredFormatter(
+            fmt="%(asctime)s | %(name)s | %(levelname)s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S"
+        )
+        file_formatter = logging.Formatter(
+            fmt="%(asctime)s | %(name)s | %(levelname)s | %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S"
+        )
     
     handler = FlushingStreamHandler()
-    handler.setFormatter(ColoredFormatter(
-        fmt="%(asctime)s | %(name)s | %(levelname)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S"
-    ))
+    handler.setFormatter(console_formatter)
     logger.addHandler(handler)
     
     # Always log to file as well
     file_handler = logging.FileHandler(_APP_LOG_FILE, encoding="utf-8")
     file_handler.setLevel(level)
-    file_handler.setFormatter(logging.Formatter(
-        fmt="%(asctime)s | %(name)s | %(levelname)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S"
-    ))
+    file_handler.setFormatter(file_formatter)
     logger.addHandler(file_handler)
 
     # WebSocket broadcast handler (real-time dashboard)
