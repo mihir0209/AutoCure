@@ -19,7 +19,6 @@ _UUID_RE = re.compile(r"\b[0-9a-fA-F]{8}-[0-9a-fA-F-]{27,}\b")
 _ISO_TIME_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[t ]\d{2}:\d{2}:\d{2}(?:\.\d+)?z?\b",
                           re.IGNORECASE)
 _HEX_RE = re.compile(r"\b[0-9a-fA-F]{8,}\b")
-_QUOTED_RE = re.compile(r"(['\"])(?:\\.|(?!\1).)*\1")
 _NUMBER_RE = re.compile(r"\b\d+(?:\.\d+)?\b")
 _SPACE_RE = re.compile(r"\s+")
 
@@ -40,10 +39,39 @@ def normalize_message(message: str) -> str:
     text = _UUID_RE.sub("<uuid>", text)
     text = _ISO_TIME_RE.sub("<time>", text)
     text = _HEX_RE.sub("<hex>", text)
-    text = _QUOTED_RE.sub("<value>", text)
+    text = _replace_quoted_values(text)
     text = _NUMBER_RE.sub("<n>", text)
     text = _SPACE_RE.sub(" ", text).strip().lower()
     return text[:180]
+
+
+def _replace_quoted_values(text: str) -> str:
+    """Replace quoted spans without regex backtracking on escaped characters."""
+    parts = []
+    index = 0
+    while index < len(text):
+        quote = text[index]
+        if quote not in ("'", '"'):
+            parts.append(quote)
+            index += 1
+            continue
+        start = index
+        index += 1
+        escaped = False
+        while index < len(text):
+            char = text[index]
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                parts.append("<value>")
+                index += 1
+                break
+            index += 1
+        else:
+            parts.append(text[start:])
+    return "".join(parts)
 
 
 def fingerprint_log(service_id: str, log_entry: LogEntry) -> str:
