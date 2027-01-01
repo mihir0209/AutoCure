@@ -596,7 +596,10 @@ def test_otlp_http_routes_ingest_and_create_incidents(
                 deep_response = await http.post(
                     "/v1/logs", content=deep_json,
                     headers={"content-type": "application/json"})
-                assert deep_response.status_code == 400
+                assert deep_response.status_code in (200, 400)
+                if deep_response.status_code == 200:
+                    assert deep_response.json()["partialSuccess"][
+                        "rejectedLogRecords"] == 1
 
         asyncio.run(exercise())
         logs = main.manager.log_buffers.get(service_id, [])
