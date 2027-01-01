@@ -35,8 +35,12 @@ def check_prerequisites():
         modules.append('psycopg2')
     elif backend != 'sqlite':
         issues.append('DB_TYPE must be sqlite or postgres')
-    if os.environ['AI_PROVIDER'] not in ('mock', 'groq', 'cerebras', 'azure'):
-        issues.append('AI_PROVIDER must be mock, groq, cerebras or azure')
+    allowed_providers = (
+        'mock', 'groq', 'cerebras', 'azure', 'openai', 'openrouter',
+        'ollama', 'anthropic', 'gemini',
+    )
+    if os.environ['AI_PROVIDER'].lower() not in allowed_providers:
+        issues.append('AI_PROVIDER must be one of ' + ', '.join(allowed_providers))
     try:
         if not 1 <= int(os.getenv('SERVER_PORT', '9292')) <= 65535:
             raise ValueError

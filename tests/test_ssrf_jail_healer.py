@@ -1,3 +1,6 @@
+import sys
+import types
+
 import pytest
 from healing.ssrf_jail_healer import SSRFJailHealer, ssrf_jail
 
@@ -35,7 +38,7 @@ def test_ssrf_jail_allows_valid_public_urls():
     assert res == url
 
 
-def test_heals_dynamic_requests_get(healer):
+def test_heals_dynamic_requests_get(healer, monkeypatch):
     vulnerable_code = """
 import requests
 
@@ -47,6 +50,11 @@ def fetch_feed(feed_url):
     assert count == 1
     assert "_autocure_ssrf_jail(feed_url)" in healed
     assert "def _autocure_ssrf_jail" in healed
+
+    fake_requests = types.ModuleType("requests")
+    fake_requests.get = lambda *args, **kwargs: pytest.fail(
+        "the request must be blocked before dispatch")
+    monkeypatch.setitem(sys.modules, "requests", fake_requests)
 
     # Execute the synthesized healed code in isolation
     scope = {}

@@ -369,9 +369,11 @@ Keep access to their directories restricted to the operator.
   before the app serves; restore the matching key, a pre-H3 backup, or
   clean/restore affected registration rows. DB files remain intact but
   token-dependent HTTP data is unavailable until recovery.
-- Backups: a full trusted-local data-root backup includes `data/token.key` and
-  must be protected as credentials; DB-only backups/dumps omit the key and are
-  unreadable for tokens without it. Rolling H3 code back to H2b cannot read
+- Backups: `scripts/backup_restore.py` archives include `data/token.key` when
+  present (`credentials_included` in its result and mode 0600 best effort) and
+  must be protected as credentials; a full trusted-local data-root backup also
+  includes it, while DB-only backups/dumps omit the key and are unreadable for
+  tokens without it. Rolling H3 code back to H2b cannot read
   `enc:v1:` rows: restore a pre-H3 backup or keep H3 code with the key. Legacy
   migration bytes may remain in SQLite WAL/free pages or PostgreSQL dead tuples;
   run offline checkpoint/`VACUUM` (SQLite) or `VACUUM FULL`/secure delete

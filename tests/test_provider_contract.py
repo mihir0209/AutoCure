@@ -332,10 +332,18 @@ async def test_five_tool_batches_and_one_final_response(provider, execute, reque
     assert history[-1] == dict(EMPTY if request_more else OK, role='assistant')
     for i, (_, request) in enumerate(http.requests[1:]):
         assistant, read, tree = request['json']['messages'][-3:]
-        assert assistant['role'] == 'assistant'
-        assert [tc['id'] for tc in assistant['tool_calls']] == [f'read{i}', f'tree{i}']
-        assert read == dict(role='tool', tool_call_id=f'read{i}', content='fixture text')
-        assert tree == dict(role='tool', tool_call_id=f'tree{i}', content='fixture text')
+        expected_calls = [tool(f'read{i}'), tool(f'tree{i}', 'dir_tree', '{}')]
+        assert assistant == {'role': 'assistant', 'tool_calls': expected_calls}
+        expected_read = {
+            'role': 'tool', 'tool_call_id': f'read{i}',
+            'content': '<untrusted_tool_result>\nfixture text\n</untrusted_tool_result>',
+        }
+        expected_tree = {
+            'role': 'tool', 'tool_call_id': f'tree{i}',
+            'content': '<untrusted_tool_result>\nfixture text\n</untrusted_tool_result>',
+        }
+        assert read == expected_read
+        assert tree == expected_tree
 
 
 async def test_logs_only_report_status_attempts_and_classes(provider, execute, caplog):

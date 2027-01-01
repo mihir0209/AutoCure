@@ -1,24 +1,24 @@
 {% extends "base.html" %}
 {% block title %}Dashboard{% endblock %}
-{% block page_title %}<i class="ph ph-chart-line-up"></i> Dashboard{% endblock %}
+{% block page_title %}<i aria-hidden="true" class="ph ph-chart-line-up"></i> Dashboard{% endblock %}
 
 {% block content %}
 <!-- Stats -->
 <div class="stats-grid mb-6">
   <div class="stat-card">
-    <div class="stat-icon blue"><i class="ph ph-plugs-connected"></i></div>
+    <div class="stat-icon blue"><i aria-hidden="true" class="ph ph-plugs-connected"></i></div>
     <div><div class="stat-value" id="statConnections">--</div><div class="stat-label">Registered Services</div></div>
   </div>
   <div class="stat-card">
-    <div class="stat-icon green"><i class="ph ph-users"></i></div>
+    <div class="stat-icon green"><i aria-hidden="true" class="ph ph-users"></i></div>
     <div><div class="stat-value" id="statUsers">--</div><div class="stat-label">Registered Users</div></div>
   </div>
   <div class="stat-card">
-    <div class="stat-icon red"><i class="ph ph-warning-circle"></i></div>
+    <div class="stat-icon red"><i aria-hidden="true" class="ph ph-warning-circle"></i></div>
     <div><div class="stat-value" id="statErrors">--</div><div class="stat-label">Total Errors</div></div>
   </div>
   <div class="stat-card">
-    <div class="stat-icon yellow"><i class="ph ph-file-text"></i></div>
+    <div class="stat-icon yellow"><i aria-hidden="true" class="ph ph-file-text"></i></div>
     <div><div class="stat-value" id="statReports">--</div><div class="stat-label">Reports Generated</div></div>
   </div>
 </div>
@@ -26,12 +26,12 @@
 <!-- Repository AST Visualization -->
 <div class="card mb-6">
   <div class="card-header">
-    <h2><i class="ph ph-tree-structure"></i> Repository AST Visualization</h2>
+    <h2><i aria-hidden="true" class="ph ph-tree-structure"></i> Repository AST Visualization</h2>
   </div>
   <div class="card-body" style="padding:0;">
     <div id="repoListEmpty">
       <div class="empty-state">
-        <i class="ph ph-tree-structure"></i>
+        <i aria-hidden="true" class="ph ph-tree-structure"></i>
         <p>No repositories registered yet. Register a service with a repo_url to enable AST visualization.</p>
       </div>
     </div>
@@ -57,8 +57,8 @@
 <!-- Recent Code Reviews -->
 <div class="card mb-6">
   <div class="card-header">
-    <h2><i class="ph ph-code"></i> Recent Code Reviews</h2>
-    <a href="/reports" class="btn btn-sm btn-ghost"><i class="ph ph-arrow-square-out"></i> All Reports</a>
+    <h2><i aria-hidden="true" class="ph ph-code"></i> Recent Code Reviews</h2>
+    <a href="/reports" class="btn btn-sm btn-ghost"><i aria-hidden="true" class="ph ph-arrow-square-out"></i> All Reports</a>
   </div>
   <div class="card-body" style="padding:0;">
     <div class="table-wrap">
@@ -74,7 +74,7 @@
           </tr>
         </thead>
         <tbody id="reviewTableBody">
-          <tr><td colspan="6"><div class="empty-state"><i class="ph ph-code"></i><p>No code reviews yet.</p></div></td></tr>
+          <tr><td colspan="6"><div class="empty-state"><i aria-hidden="true" class="ph ph-code"></i><p>No code reviews yet.</p></div></td></tr>
         </tbody>
       </table>
     </div>
@@ -129,10 +129,10 @@ async function loadRepos() {
         ? '<span class="badge badge-success">Ready</span>'
         : '<span class="badge badge-warning">Not ready</span>';
       var vizBtn = r.status === 'ready'
-        ? '<a href="/visualizer?repo=' + encodeURIComponent(r.user_id) + '" class="btn btn-sm btn-primary" target="_blank"><i class="ph ph-eye"></i> Visualize</a>'
+        ? '<a href="/visualizer?repo=' + encodeURIComponent(r.user_id) + '" class="btn btn-sm btn-primary" target="_blank"><i aria-hidden="true" class="ph ph-eye"></i> Visualize</a>'
         : '';
       return '<tr>' +
-        '<td class="text-sm"><i class="ph ph-github-logo" style="color:var(--text-muted);margin-right:6px;"></i>' + escapeHtml(r.repo_url.replace('https://github.com/', '')) + '</td>' +
+        '<td class="text-sm"><i aria-hidden="true" class="ph ph-github-logo" style="color:var(--text-muted);margin-right:6px;"></i>' + escapeHtml(r.repo_url.replace('https://github.com/', '')) + '</td>' +
         '<td class="text-sm text-muted">' + escapeHtml(r.user_id) + '</td>' +
         '<td>' + statusBadge + '</td>' +
         '<td class="text-sm text-muted">' + escapeHtml(r.current_branch || '--') + '</td>' +
@@ -155,7 +155,7 @@ async function loadReviews() {
     var reviews = data.reports || [];
     var tbody = document.getElementById('reviewTableBody');
     if (reviews.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="6"><div class="empty-state"><i class="ph ph-code"></i><p>No code reviews yet.</p></div></td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6"><div class="empty-state"><i aria-hidden="true" class="ph ph-code"></i><p>No code reviews yet.</p></div></td></tr>';
       return;
     }
     tbody.innerHTML = reviews.map(function(r) {
@@ -166,7 +166,7 @@ async function loadReviews() {
         '<td class="text-sm text-muted">' + escapeHtml(r.user_id) + '</td>' +
         '<td>' + r.proposals_count + '</td>' +
         '<td class="text-sm text-muted">' + timeAgo(r.created_at) + '</td>' +
-        '<td style="text-align:right"><a href="' + r.view_url + '" target="_blank" class="btn btn-sm btn-primary"><i class="ph ph-eye"></i> View</a></td>' +
+        '<td style="text-align:right"><a href="' + r.view_url + '" target="_blank" class="btn btn-sm btn-primary"><i aria-hidden="true" class="ph ph-eye"></i> View</a></td>' +
       '</tr>';
     }).join('');
   } catch(e) { console.error('Failed to load reviews:', e); }

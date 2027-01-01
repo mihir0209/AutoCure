@@ -1,6 +1,6 @@
 {% extends "base.html" %}
 {% block title %}Logs{% endblock %}
-{% block page_title %}<i class="ph ph-terminal-window"></i> Logs{% endblock %}
+{% block page_title %}<i aria-hidden="true" class="ph ph-terminal-window"></i> Logs{% endblock %}
 
 {% block content %}
 <div class="filter-bar mb-4">
@@ -19,13 +19,13 @@
   <label style="display:flex;align-items:center;gap:6px;font-size:13px;color:var(--text-secondary);margin-left:auto;">
     <input type="checkbox" id="autoScroll" checked> Auto-scroll
   </label>
-  <button class="btn btn-sm" id="btnClear" onclick="clearLogsServer()"><i class="ph ph-trash"></i> Clear Logs</button>
-  <button class="btn btn-sm btn-ghost" onclick="loadLogs()"><i class="ph ph-arrows-clockwise"></i> Refresh</button>
+  <button class="btn btn-sm" id="btnClear" onclick="clearLogsServer()"><i aria-hidden="true" class="ph ph-trash"></i> Clear Logs</button>
+  <button class="btn btn-sm btn-ghost" onclick="loadLogs()"><i aria-hidden="true" class="ph ph-arrows-clockwise"></i> Refresh</button>
 </div>
 
 <!-- Error-retention banner (shown when buffer has errors) -->
 <div class="alert" id="errorRetainBanner" style="display:none;margin-bottom:12px;background:var(--bg-danger);border:1px solid #da363040;border-radius:8px;padding:10px 16px;font-size:13px;color:var(--text-secondary);display:none;align-items:center;gap:8px;">
-  <i class="ph ph-warning-circle" style="color:var(--danger);font-size:18px;"></i>
+  <i aria-hidden="true" class="ph ph-warning-circle" style="color:var(--danger);font-size:18px;"></i>
   <span>Error logs detected &mdash; auto-flush is paused for this user. Use <strong>Clear Logs</strong> to remove them manually.</span>
 </div>
 
@@ -33,7 +33,7 @@
   <div class="card-body" style="padding:0;">
     <div class="log-stream" id="logStream">
       <div class="empty-state" id="logEmpty">
-        <i class="ph ph-terminal-window"></i>
+        <i aria-hidden="true" class="ph ph-terminal-window"></i>
         <p>No logs yet. Connect a service to start streaming.</p>
       </div>
     </div>
@@ -96,7 +96,7 @@ async function loadLogs() {
     logStream.innerHTML = '';
     var logs = data.logs || [];
     if (logs.length === 0) {
-      logStream.innerHTML = '<div class="empty-state" id="logEmpty"><i class="ph ph-terminal-window"></i><p>No logs available.</p></div>';
+      logStream.innerHTML = '<div class="empty-state" id="logEmpty"><i aria-hidden="true" class="ph ph-terminal-window"></i><p>No logs available.</p></div>';
     } else {
       logs.forEach(function(l){ appendLog(l); });
     }

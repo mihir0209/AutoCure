@@ -1,0 +1,14 @@
+AutoCure is installed.
+
+1. Provide a Kubernetes Secret containing these production keys (or let the
+   chart create one from .Values.secrets for local/smoke tests):
+   AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD, AUTOCURE_TOKEN_KEY, DB_PASSWORD,
+   REDIS_PASSWORD, GITHUB_WEBHOOK_SECRET, and AI provider keys.
+2. Enable ingress/TLS or put AutoCure behind the nginx example in
+   deploy/nginx/autocure.conf.
+3. Scrape /metrics (with AUTOCURE_METRICS_TOKEN or an authenticated session in
+   production) and probe /readyz and /health.
+4. Back up the state volume mounted at /app/state using
+   scripts/backup_restore.py. The archive includes SQLite data, reports, and
+   data/token.key when present; it is credential-bearing, so keep it encrypted
+   and access-restricted, and test restores.

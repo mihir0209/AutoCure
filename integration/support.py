@@ -58,7 +58,8 @@ class _DrillHTTP:
             end = min(end, deadline)
         if end <= start:
             raise TimeoutError('HTTP operation deadline expired')
-        response = method(path, timeout=end - start, **kwargs)
+        phase_timeout = min(15.0, end - start)
+        response = method(path, timeout=phase_timeout, **kwargs)
         if time.monotonic() > end:
             raise TimeoutError('HTTP response exceeded deadline')
         return response

@@ -1,0 +1,84 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/mihir0209/autocure
+  tag: ""
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 9292
+
+ingress:
+  enabled: false
+  className: nginx
+  annotations: {}
+  hosts:
+    - host: autocure.local
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+persistence:
+  enabled: true
+  size: 10Gi
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: ""
+
+env:
+  AUTOCURE_PROFILE: production
+  AUTOCURE_DATA_ROOT: /app/state
+  SERVER_HOST: "0.0.0.0"
+  SERVER_PORT: "9292"
+  AUTOCURE_BIND_NON_LOOPBACK: "1"
+  AUTOCURE_COOKIE_SECURE: "1"
+  DB_TYPE: postgres
+  DB_HOST: postgres
+  DB_PORT: "5432"
+  REDIS_HOST: redis
+  REDIS_PORT: "6379"
+  REDIS_DB: "0"
+  AI_PROVIDER: mock
+  GIT_PULL_INTERVAL: "0"
+
+# Production deployments should set existingSecret to a pre-created Secret
+# containing AUTOCURE_BOOTSTRAP_ADMIN_PASSWORD, AUTOCURE_TOKEN_KEY,
+# DB_PASSWORD, REDIS_PASSWORD, GITHUB_WEBHOOK_SECRET and any AI provider keys.
+# The inline secrets map below is for local rendering/smoke tests only.
+existingSecret: ""
+secretName: autocure-secrets
+secrets: {}
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+  limits:
+    cpu: "1"
+    memory: 1Gi
+
+securityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+postgres:
+  enabled: true
+  image: postgres:16-alpine
+  database: selfhealer
+  user: postgres
+  persistence:
+    size: 5Gi
+
+redis:
+  enabled: true
+  image: redis:7.4-alpine
+  persistence:
+    size: 2Gi

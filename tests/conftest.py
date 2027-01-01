@@ -67,12 +67,30 @@ def _clear_active_job_store_rows():
 
 def pytest_unconfigure(config):
     # Windows requires log handles to close before the temporary directory is removed.
+    seen = set()
     for logger in list(logging.Logger.manager.loggerDict.values()):
         if isinstance(logger, logging.Logger):
             for handler in logger.handlers[:]:
+                seen.add(id(handler))
                 if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename).resolve().is_relative_to(_root_path):
                     logger.removeHandler(handler)
                     handler.close()
+    for ref in list(getattr(logging, "_handlerList", [])):
+        handler = ref()
+        if handler is None or id(handler) in seen:
+            continue
+        if isinstance(handler, logging.FileHandler) and Path(handler.baseFilename).resolve().is_relative_to(_root_path):
+            try:
+                handler.close()
+            except Exception:
+                pass
+    try:
+        import sys
+        incident_module = sys.modules.get('database.incident_store')
+        if incident_module is not None:
+            incident_module.close_incident_store()
+    except Exception:
+        pass
     _root.cleanup()
 
 

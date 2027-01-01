@@ -22,7 +22,8 @@ _VIEWER_POST_PATHS = frozenset({
     "/api/v1/parse/code", "/api/v1/parse/file", "/api/v1/visualize/repo",
 })
 _PUBLIC_PATHS = frozenset({
-    "/health", "/login", "/logout", "/signup", "/favicon.ico", "/api/v1/webhook/github",
+    "/health", "/readyz", "/login", "/logout", "/signup",
+    "/favicon.ico", "/api/v1/webhook/github",
 })
 
 

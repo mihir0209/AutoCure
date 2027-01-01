@@ -147,7 +147,8 @@ async def _workflow(peer, provider, analyzer, error, source, code, messages):
         'function': {'name': 'read_file', 'arguments': json.dumps({'file_path': 'processor.py'})},
     }]}
     numbered = '\n'.join(f'{n:>4} | {line}' for n, line in enumerate(code.splitlines(), 1))
-    history = messages + [read, {'role': 'tool', 'tool_call_id': 'read-processor', 'content': numbered}]
+    tool_result = f'<untrusted_tool_result>\n{numbered}\n</untrusted_tool_result>'
+    history = messages + [read, {'role': 'tool', 'tool_call_id': 'read-processor', 'content': tool_result}]
     answer = _answer({**ANALYSIS, 'error_pin': PIN})
     conversation = []
     with peer.expect(provider, (_body(provider, messages, tools=True), _success(read)),

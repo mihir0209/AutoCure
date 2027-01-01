@@ -3,11 +3,12 @@ Configuration module for the Self-Healing Software System v2.0
 WebSocket-based log streaming, AST analysis, and code review system.
 """
 
+import math
 import os
 import re
 from pathlib import Path
 from typing import Optional, Dict, List
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from dotenv import load_dotenv
 from access_control import parse_cors_origins, parse_cookie_secure
 from request_limits import parse_limit
@@ -25,14 +26,38 @@ load_dotenv()
 
 
 class AIConfig(BaseModel):
-    """AI Provider Configuration"""
-    provider: str = "groq"  # 'groq', 'cerebras', or 'azure'
+    """AI Provider Configuration.
+
+    All hosted presets except Azure use the OpenAI-compatible chat-completions
+    wire format. ``provider`` selects a preset; explicit fields and generic
+    ``AI_BASE_URL``/``AI_MODEL``/``AI_API_KEY`` overrides take precedence.
+    """
+    provider: str = "groq"  # groq, cerebras, azure, openai, openrouter, ollama, anthropic, gemini, mock
     groq_api_key: Optional[str] = None
     cerebras_api_key: Optional[str] = None
     groq_base_url: str = "https://api.groq.com/openai/v1"
     cerebras_base_url: str = "https://api.cerebras.ai/v1"
     groq_model: str = "llama-3.3-70b-versatile"
     cerebras_model: str = "llama-3.3-70b"
+    # OpenAI-compatible hosted/local presets
+    openai_api_key: Optional[str] = None
+    openai_base_url: str = "https://api.openai.com/v1"
+    openai_model: str = "gpt-4.1-mini"
+    openrouter_api_key: Optional[str] = None
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+    openrouter_model: str = "openai/gpt-4.1-mini"
+    ollama_base_url: str = "http://localhost:11434/v1"
+    ollama_model: str = "llama3.2"
+    anthropic_api_key: Optional[str] = None
+    anthropic_base_url: str = "https://api.anthropic.com/v1"
+    anthropic_model: str = "claude-sonnet-4-5"
+    gemini_api_key: Optional[str] = None
+    gemini_base_url: str = "https://generativelanguage.googleapis.com/v1beta/openai"
+    gemini_model: str = "gemini-2.5-flash"
+    # Generic overrides (AI_API_KEY / AI_BASE_URL / AI_MODEL)
+    api_key: Optional[str] = None
+    base_url: Optional[str] = None
+    model: Optional[str] = None
     # Azure OpenAI
     azure_openai_endpoint: Optional[str] = None
     azure_openai_api_key: Optional[str] = None
@@ -41,17 +66,40 @@ class AIConfig(BaseModel):
     max_retries: int = 5
     initial_retry_delay: float = 2.0
     max_tokens: int = 8192
+    request_timeout_seconds: float = 120.0
+    max_cost_usd: float = 0.0
+
+    @field_validator("provider")
+    @classmethod
+    def _normalize_provider(cls, value):
+        if isinstance(value, str):
+            return value.strip().lower()
+        return value
     
     @property
     def active_api_key(self) -> str:
         """Get the API key for the active provider"""
         if self.provider == "mock":
             return "mock-api-key"
+        if self.api_key:
+            return self.api_key
+        if self.provider == "ollama":
+            return "ollama"
         if self.provider == "azure":
             return self.azure_openai_api_key or ""
         if self.provider == "groq":
             return self.groq_api_key or ""
-        return self.cerebras_api_key or ""
+        if self.provider == "cerebras":
+            return self.cerebras_api_key or ""
+        if self.provider == "openai":
+            return self.openai_api_key or ""
+        if self.provider == "openrouter":
+            return self.openrouter_api_key or ""
+        if self.provider == "anthropic":
+            return self.anthropic_api_key or ""
+        if self.provider == "gemini":
+            return self.gemini_api_key or ""
+        return ""
     
     @property
     def active_base_url(self) -> str:
@@ -61,20 +109,38 @@ class AIConfig(BaseModel):
         if self.provider == "azure":
             ep = (self.azure_openai_endpoint or "").rstrip("/")
             return f"{ep}/openai/deployments/{self.azure_openai_deployment}"
-        if self.provider == "groq":
-            return self.groq_base_url
-        return self.cerebras_base_url
+        if self.base_url:
+            return self.base_url.rstrip("/")
+        mapping = {
+            "groq": self.groq_base_url,
+            "cerebras": self.cerebras_base_url,
+            "openai": self.openai_base_url,
+            "openrouter": self.openrouter_base_url,
+            "ollama": self.ollama_base_url,
+            "anthropic": self.anthropic_base_url,
+            "gemini": self.gemini_base_url,
+        }
+        return mapping.get(self.provider, self.cerebras_base_url).rstrip("/")
     
     @property
     def active_model(self) -> str:
         """Get the model for the active provider"""
         if self.provider == "mock":
             return "mock-llama-3.3"
+        if self.model:
+            return self.model
         if self.provider == "azure":
             return self.azure_openai_deployment
-        if self.provider == "groq":
-            return self.groq_model
-        return self.cerebras_model
+        mapping = {
+            "groq": self.groq_model,
+            "cerebras": self.cerebras_model,
+            "openai": self.openai_model,
+            "openrouter": self.openrouter_model,
+            "ollama": self.ollama_model,
+            "anthropic": self.anthropic_model,
+            "gemini": self.gemini_model,
+        }
+        return mapping.get(self.provider, self.cerebras_model)
 
 
 class DatabaseConfig(BaseModel):
@@ -147,6 +213,8 @@ class RateLimitConfig(BaseModel):
     webhook_requests_per_minute: int = 120
     analysis_requests_per_minute: int = 10
     api_mutations_per_minute: int = 60
+    otlp_requests_per_minute: int = 600
+    otlp_analysis_jobs_per_minute: int = 30
 
 
 class SystemConfig(BaseModel):
@@ -181,6 +249,23 @@ class SystemConfig(BaseModel):
     workers: int = 1
     
     model_config = {'arbitrary_types_allowed': True}
+
+
+def _parse_nonnegative_float(raw, default: float = 0.0) -> float:
+    if raw is None or str(raw).strip() == "":
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value) or value < 0:
+        return default
+    return value
+
+
+def _parse_positive_float(raw, default: float) -> float:
+    value = _parse_nonnegative_float(raw, default)
+    return value if value > 0 else default
 
 
 def load_config() -> SystemConfig:
@@ -238,13 +323,34 @@ def load_config() -> SystemConfig:
         cerebras_api_key=os.getenv("CEREBRAS_API_KEY"),
         groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
         cerebras_model=os.getenv("CEREBRAS_MODEL", "llama3.1-8b"),
+        openai_api_key=os.getenv("OPENAI_API_KEY"),
+        openai_base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+        openai_model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
+        openrouter_api_key=os.getenv("OPENROUTER_API_KEY"),
+        openrouter_base_url=os.getenv("OPENROUTER_BASE_URL", "https://openrouter.ai/api/v1"),
+        openrouter_model=os.getenv("OPENROUTER_MODEL", "openai/gpt-4.1-mini"),
+        ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434/v1"),
+        ollama_model=os.getenv("OLLAMA_MODEL", "llama3.2"),
+        anthropic_api_key=os.getenv("ANTHROPIC_API_KEY"),
+        anthropic_base_url=os.getenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com/v1"),
+        anthropic_model=os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-5"),
+        gemini_api_key=os.getenv("GEMINI_API_KEY"),
+        gemini_base_url=os.getenv("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai"),
+        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        api_key=os.getenv("AI_API_KEY"),
+        base_url=os.getenv("AI_BASE_URL"),
+        model=os.getenv("AI_MODEL"),
         azure_openai_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
         azure_openai_api_key=os.getenv("AZURE_OPENAI_API_KEY"),
         azure_openai_deployment=os.getenv("AZURE_OPENAI_DEPLOYMENT", "gpt-4.1-mini"),
         azure_api_version=os.getenv("API_VERSION", "2024-12-01-preview"),
         max_retries=int(os.getenv("AI_MAX_RETRIES", "5")),
-        initial_retry_delay=float(os.getenv("AI_INITIAL_RETRY_DELAY", "2.0")),
+        initial_retry_delay=_parse_nonnegative_float(
+            os.getenv("AI_INITIAL_RETRY_DELAY"), 2.0),
         max_tokens=int(os.getenv("AI_MAX_TOKENS", "8192")),
+        request_timeout_seconds=_parse_positive_float(
+            os.getenv("AI_TIMEOUT_SECONDS"), 120.0),
+        max_cost_usd=_parse_nonnegative_float(os.getenv("AI_MAX_COST_USD"), 0.0),
     )
     
     database_config = DatabaseConfig(
@@ -321,6 +427,9 @@ def load_config() -> SystemConfig:
         logs_per_second=int(os.getenv("RATE_LIMIT_LOGS_PER_SEC", "100")),
         prs_per_hour=int(os.getenv("RATE_LIMIT_PRS_PER_HOUR", "10")),
         api_calls_per_minute=int(os.getenv("RATE_LIMIT_API_PER_MIN", "60")),
+        otlp_requests_per_minute=int(os.getenv("RATE_LIMIT_OTLP_PER_MIN", "600")),
+        otlp_analysis_jobs_per_minute=int(
+            os.getenv("RATE_LIMIT_OTLP_ANALYSIS_PER_MIN", "30")),
     )
     
     return SystemConfig(
