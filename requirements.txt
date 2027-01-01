@@ -1,7 +1,7 @@
 # Self-Healing Software System v2.0 - Python Dependencies
 
 # Web Framework
-fastapi>=0.109.0
+fastapi>=0.170.1
 uvicorn[standard]>=0.36.0
 
 # Template engine & form parsing (for HTML dashboard)
@@ -29,7 +29,7 @@ python-jose[cryptography]>=3.3.0  # JWT tokens
 aiofiles>=24.1.0
 
 # Environment variable management
-python-dotenv>=1.0.0
+python-dotenv>=1.2.5
 
 # Data validation and serialization
 pydantic>=2.5.0
@@ -41,7 +41,7 @@ rich>=13.7.0
 typing-extensions>=4.9.0
 
 # AST parsing - tree-sitter with language grammars
-tree-sitter==0.21.3  # pinned for tree-sitter-languages compatibility across platforms
+tree-sitter==0.27.0  # pinned for tree-sitter-languages compatibility across platforms
 tree-sitter-languages==1.10.2  # pinned to avoid resolver drift on Linux/CI
 # Individual language packages (optional, tree-sitter-languages covers most)
 tree-sitter-python>=0.21.0
